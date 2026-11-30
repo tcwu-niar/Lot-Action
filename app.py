@@ -210,10 +210,7 @@ def build_log_hold_note_map(df_logs):
     return hold_map
 
 # =========================================================================
-# 1.5 純向量無背景無標題 Process Flow SVG 產生器 (圓圈內皆不顯示數字)
-# =========================================================================
-# =========================================================================
-# 1.5 純向量無背景無標題 Process Flow SVG 產生器 (連續多邊形合併圖案版)
+# 1.5 純向量無背景 Process Flow SVG 產生器 (W2W 含 POR / BKM 上下雙流程)
 # =========================================================================
 def build_process_flow_svgs():
     C_SI = "#4A90D9"
@@ -228,6 +225,7 @@ def build_process_flow_svgs():
     C_STUD = "#F8CBAD"
     C_SN = "#BFBFBF"
     C_TAPE = "#66CCFF"
+    C_BLUE_TXT = "#0000EE"
 
     def rct(x, y, w, h, fill, sw=1.2, dash=""):
         d = f' stroke-dasharray="{dash}"' if dash else ""
@@ -237,10 +235,10 @@ def build_process_flow_svgs():
         pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
         return f'<polygon points="{pts_str}" fill="{fill}" stroke="#000" stroke-width="{sw}" stroke-linejoin="miter"/>'
 
-    def txt(x, y, s, sz=10, col="#000", bold=True, rot=0):
+    def txt(x, y, s, sz=10, col="#000", bold=True, rot=0, anchor="middle"):
         fw = "bold" if bold else "normal"
         tf = f' transform="rotate({rot} {x:.1f} {y:.1f})"' if rot else ""
-        return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="middle" dominant-baseline="central" font-size="{sz}" font-weight="{fw}" fill="{col}" font-family="sans-serif"{tf}>{s}</text>'
+        return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}" dominant-baseline="central" font-size="{sz}" font-weight="{fw}" fill="{col}" font-family="sans-serif"{tf}>{s}</text>'
 
     def sub_txt(x, y, prefix, sub, suffix, sz=14):
         return (
@@ -270,7 +268,6 @@ def build_process_flow_svgs():
             ])
         return "".join(s)
 
-    # 3 柱 2 孔 TSV 結構基底 (總寬 170: 柱寬 42 * 3 + 孔寬 22 * 2 = 170)
     def tsv_pillars_ox_si(cx, y_top, top_ox=True, si_etch=True, bot_ox_etch=True, ox_col_txt="#fff", bot_ox_col="#fff", si_col="#fff"):
         x0 = cx - 85.0
         pxs = [x0, x0 + 64.0, x0 + 128.0]
@@ -302,11 +299,10 @@ def build_process_flow_svgs():
                 p.append(txt(px + 21, y_ox1 + 7, "OX", sz=9.5, col=ox_col_txt))
         return "".join(p), pxs, vxs, y_ox1, y_si, y_ox2
 
-    # 已填滿且平坦化後的 3 柱 2 孔標準基底 (Liner 與 U 型 Seed 皆合併無多餘接縫線)
     def filled_tsv_core(cx, y_top, has_glass=True, over_cu_h=0):
         x0 = cx - 85.0
         pxs = [x0, x0 + 64.0, x0 + 128.0]
-        vxs = [x0 + 42.0, x0 + 106.0]  # 每個孔總寬 22: Liner(3) + Seed(2) + Cu(12) + Seed(2) + Liner(3)
+        vxs = [x0 + 42.0, x0 + 106.0]
         p = []
         y_lt = y_top
         y_ox1 = y_top + 6.0
@@ -314,7 +310,6 @@ def build_process_flow_svgs():
         y_ox2 = y_si + 40.0
         y_m1 = y_ox2 + 13.0
 
-        # 合併繪製左(倒L)、中(ㄇ型)、右(倒L)三塊連續黃色 Liner
         p.append(poly([
             (x0, y_lt), (x0 + 45, y_lt), (x0 + 45, y_m1),
             (x0 + 42, y_m1), (x0 + 42, y_ox1), (x0, y_ox1)
@@ -328,7 +323,6 @@ def build_process_flow_svgs():
             (x0 + 128, y_ox1), (x0 + 128, y_m1), (x0 + 125, y_m1)
         ], C_LINER, sw=1.0))
 
-        # 3 根柱子的 OX / Si / OX
         for px in pxs:
             p.append(rct(px, y_ox1, 42, 13, C_OX))
             p.append(txt(px + 21, y_ox1 + 6.5, "OX", sz=9, col="#fff"))
@@ -338,10 +332,8 @@ def build_process_flow_svgs():
             p.append(txt(px + 21, y_ox2 + 6.5, "OX", sz=9, col="#fff"))
 
         if over_cu_h > 0:
-            # 若有上方連續銅層 (如 Cu ECP Over 或 Cu CMP)，將橘色 Seed 與黃橘色 TSV Cu 連同頂部一起合併成單一圖案！
             y_seed_top = y_lt - 2.5
             y_cu_top = y_seed_top - over_cu_h
-            # 連續橘色 Seed 層
             p.append(poly([
                 (x0, y_seed_top), (x0 + 47, y_seed_top), (x0 + 47, y_m1 - 2.5), (x0 + 59, y_m1 - 2.5),
                 (x0 + 59, y_seed_top), (x0 + 111, y_seed_top), (x0 + 111, y_m1 - 2.5), (x0 + 123, y_m1 - 2.5),
@@ -350,7 +342,6 @@ def build_process_flow_svgs():
                 (x0 + 109, y_lt), (x0 + 61, y_lt), (x0 + 61, y_m1), (x0 + 45, y_m1),
                 (x0 + 45, y_lt), (x0, y_lt)
             ], C_SEED, sw=0.9))
-            # 連續頂部 + 雙孔一體成型的 TSV Cu 銅層
             p.append(poly([
                 (x0, y_cu_top), (x0 + 170, y_cu_top), (x0 + 170, y_seed_top),
                 (x0 + 123, y_seed_top), (x0 + 123, y_m1 - 2.5), (x0 + 111, y_m1 - 2.5), (x0 + 111, y_seed_top),
@@ -360,7 +351,6 @@ def build_process_flow_svgs():
             if over_cu_h >= 14:
                 p.append(txt(cx, y_cu_top + over_cu_h / 2.0, "TSV Cu (Over)", sz=9.5, col="#000"))
         else:
-            # 標準平坦化後：每個孔內各自是連續 U 型橘色 Seed + 完整 TSV Cu 柱
             for vx in vxs:
                 p.append(poly([
                     (vx + 3.0, y_lt), (vx + 5.0, y_lt), (vx + 5.0, y_m1 - 2.2),
@@ -379,63 +369,149 @@ def build_process_flow_svgs():
     )
 
     # ---------------------------------------------------------------------
-    # 1. W2W Bonding & Grinding
+    # 1. W2W Bonding & Grinding (上下雙流程：上 Process of Record / 下 Best Known Method)
     # ---------------------------------------------------------------------
     xs5 = [145, 370, 595, 820, 1045]
-    s1 = [f'<svg viewBox="0 0 1190 275" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
-    s1.append(timeline_row(48, [
-        (xs5[0], txt(xs5[0], 20, "305 Glue on Wafer", sz=14)),
-        (xs5[1], txt(xs5[1], 20, "701 Glue on Glass", sz=14)),
-        (xs5[2], txt(xs5[2], 20, "W2W Bonding", sz=14)),
-        (xs5[3], txt(xs5[3], 20, "Wafer Edge Trim", sz=14)),
-        (xs5[4], txt(xs5[4], 20, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
+    s1 = [f'<svg viewBox="0 0 1190 560" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+
+    # === [上方] Process of Record ===
+    s1.append(txt(45, 18, "Process of Record", sz=16, col="#b30000", anchor="start"))
+    s1.append(timeline_row(76, [
+        (xs5[0], txt(xs5[0], 48, "Wafer Edge Trim", sz=14)),
+        (xs5[1], txt(xs5[1], 48, "305 Glue on Wafer", sz=14)),
+        (xs5[2], txt(xs5[2], 48, "701 Glue on Glass", sz=14)),
+        (xs5[3], txt(xs5[3], 48, "W2W Bonding", sz=14)),
+        (xs5[4], txt(xs5[4], 48, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
     ]))
+
+    # POR Node 1: Wafer Edge Trim (窄 Device/OX + 階梯狀 Si)
+    cx = xs5[0]
+    x0 = cx - 85
+    s1.extend([
+        rct(x0 + 7, 118, 156, 18, C_M1), txt(cx, 127, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x0 + 7, 136, 156, 12, C_OX), txt(cx, 142, "OX", sz=9.5, col="#fff"),
+        poly([
+            (x0 + 7, 148), (x0 + 163, 148), (x0 + 163, 170), (x0 + 170, 170),
+            (x0 + 170, 204), (x0, 204), (x0, 170), (x0 + 7, 170)
+        ], C_SI),
+        txt(cx, 178, "Si", sz=10, col="#fff")
+    ])
+
+    # POR Node 2 & 3: 305 Glue 包覆側邊階梯 (Node 2 藍字 / Node 3 黑字 + 下方 701 Glue on Glass)
+    for idx, glue_col in [(1, C_BLUE_TXT), (2, "#000")]:
+        cx = xs5[idx]
+        x0 = cx - 85
+        s1.extend([
+            poly([
+                (x0, 102), (x0 + 170, 102), (x0 + 170, 170), (x0 + 163, 170),
+                (x0 + 163, 118), (x0 + 7, 118), (x0 + 7, 170), (x0, 170)
+            ], C_GLUE),
+            txt(cx, 110, "305 Glue", sz=9.5, col=glue_col),
+            rct(x0 + 7, 118, 156, 18, C_M1), txt(cx, 127, "Device (T18-M1)", sz=9.5, col="#000"),
+            rct(x0 + 7, 136, 156, 12, C_OX), txt(cx, 142, "OX", sz=9.5, col="#fff"),
+            poly([
+                (x0 + 7, 148), (x0 + 163, 148), (x0 + 163, 170), (x0 + 170, 170),
+                (x0 + 170, 204), (x0, 204), (x0, 170), (x0 + 7, 170)
+            ], C_SI),
+            txt(cx, 178, "Si", sz=10, col="#fff")
+        ])
+    cx3 = xs5[2]
+    s1.extend([
+        rct(cx3 - 85, 224, 170, 16, C_GLUE), txt(cx3, 232, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(cx3 - 85, 240, 170, 16, C_GLASS), txt(cx3, 248, "Glass", sz=9.5, col="#000")
+    ])
+
+    # POR Node 4: W2W Bonding (倒置階梯狀 Si + U 型 305 Glue 包覆)
+    cx4 = xs5[3]
+    x4 = cx4 - 85
+    s1.extend([
+        poly([
+            (x4, 102), (x4 + 170, 102), (x4 + 170, 134), (x4 + 163, 134),
+            (x4 + 163, 156), (x4 + 7, 156), (x4 + 7, 134), (x4, 134)
+        ], C_SI),
+        txt(cx4, 126, "Si", sz=10, col="#fff"),
+        rct(x4 + 7, 156, 156, 12, C_OX), txt(cx4, 162, "OX", sz=9.5, col="#fff"),
+        rct(x4 + 7, 168, 156, 18, C_M1), txt(cx4, 177, "Device (T18-M1)", sz=9.5, col="#000"),
+        poly([
+            (x4, 134), (x4 + 7, 134), (x4 + 7, 186), (x4 + 163, 186),
+            (x4 + 163, 134), (x4 + 170, 134), (x4 + 170, 202), (x4, 202)
+        ], C_GLUE),
+        txt(cx4, 194, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4, 202, 170, 15, C_GLUE), txt(cx4, 209.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4, 217, 170, 16, C_GLASS), txt(cx4, 225, "Glass", sz=9.5, col="#000")
+    ])
+
+    # POR Node 5: Wafer Grinding & CMP(拋光)
+    cx5 = xs5[4]
+    s1.extend([
+        rct(cx5 - 85, 122, 170, 34, C_SI), txt(cx5, 139, "Si", sz=10, col="#fff"),
+        rct(cx5 - 85, 156, 170, 12, C_OX), txt(cx5, 162, "OX", sz=9.5, col="#fff"),
+        base_stack(cx5, 168, w=170, has_glass=True)
+    ])
+
+    # 分隔虛線
+    s1.append('<line x1="45" y1="280" x2="1145" y2="280" stroke="#dee2e6" stroke-width="1.5" stroke-dasharray="6,4"/>')
+
+    # === [下方] Best Known Method ===
+    s1.append(txt(45, 306, "Best Known Method", sz=16, col="#0b7285", anchor="start"))
+    s1.append(timeline_row(364, [
+        (xs5[0], txt(xs5[0], 336, "305 Glue on Wafer", sz=14)),
+        (xs5[1], txt(xs5[1], 336, "701 Glue on Glass", sz=14)),
+        (xs5[2], txt(xs5[2], 336, "W2W Bonding", sz=14)),
+        (xs5[3], txt(xs5[3], 336, "Wafer Edge Trim", sz=14)),
+        (xs5[4], txt(xs5[4], 336, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
+    ]))
+
+    # BKM Node 1 & 2: 全平面塗佈 305 Glue
     for idx in [0, 1]:
         cx = xs5[idx]
         x0 = cx - 85
         s1.extend([
-            rct(x0, 82, 170, 16, C_GLUE), txt(cx, 90, "305 Glue", sz=9.5, col="#002080"),
-            rct(x0, 98, 170, 20, C_M1), txt(cx, 108, "Device (T18-M1)", sz=9.5, col="#000"),
-            rct(x0, 118, 170, 13, C_OX), txt(cx, 124.5, "OX", sz=9.5, col="#fff"),
-            rct(x0, 131, 170, 38, C_SI), txt(cx, 150, "Si", sz=10, col="#fff")
+            rct(x0, 394, 170, 16, C_GLUE), txt(cx, 402, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+            rct(x0, 410, 170, 19, C_M1), txt(cx, 419.5, "Device (T18-M1)", sz=9.5, col="#000"),
+            rct(x0, 429, 170, 12, C_OX), txt(cx, 435, "OX", sz=9.5, col="#fff"),
+            rct(x0, 441, 170, 38, C_SI), txt(cx, 460, "Si", sz=10, col="#fff")
         ])
-    cx2 = xs5[1]
+    cx2_b = xs5[1]
     s1.extend([
-        rct(cx2 - 85, 205, 170, 18, C_GLUE), txt(cx2, 214, "701 Glue", sz=9.5, col="#002080"),
-        rct(cx2 - 85, 223, 170, 18, C_GLASS), txt(cx2, 232, "Glass", sz=9.5, col="#000")
+        rct(cx2_b - 85, 506, 170, 16, C_GLUE), txt(cx2_b, 514, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(cx2_b - 85, 522, 170, 16, C_GLASS), txt(cx2_b, 530, "Glass", sz=9.5, col="#000")
     ])
-    cx3 = xs5[2]
+
+    # BKM Node 3: W2W Bonding (全平面貼合)
+    cx3_b = xs5[2]
+    x3_b = cx3_b - 85
     s1.extend([
-        rct(cx3 - 85, 82, 170, 36, C_SI), txt(cx3, 100, "Si", sz=10, col="#fff"),
-        rct(cx3 - 85, 118, 170, 13, C_OX), txt(cx3, 124.5, "OX", sz=9.5, col="#fff"),
-        rct(cx3 - 85, 131, 170, 20, C_M1), txt(cx3, 141, "Device (T18-M1)", sz=9.5, col="#000"),
-        rct(cx3 - 85, 151, 170, 15, C_GLUE), txt(cx3, 158.5, "305 Glue", sz=9.5, col="#002080"),
-        rct(cx3 - 85, 166, 170, 15, C_GLUE), txt(cx3, 173.5, "701 Glue", sz=9.5, col="#002080"),
-        rct(cx3 - 85, 181, 170, 16, C_GLASS), txt(cx3, 189, "Glass", sz=9.5, col="#000")
+        rct(x3_b, 394, 170, 36, C_SI), txt(cx3_b, 412, "Si", sz=10, col="#fff"),
+        rct(x3_b, 430, 170, 12, C_OX), txt(cx3_b, 436, "OX", sz=9.5, col="#fff"),
+        rct(x3_b, 442, 170, 19, C_M1), txt(cx3_b, 451.5, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x3_b, 461, 170, 15, C_GLUE), txt(cx3_b, 468.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x3_b, 476, 170, 15, C_GLUE), txt(cx3_b, 483.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x3_b, 491, 170, 16, C_GLASS), txt(cx3_b, 499, "Glass", sz=9.5, col="#000")
     ])
-    cx4 = xs5[3]
-    x4 = cx4 - 85
-    s1.append(poly([
-        (x4 + 7, 82), (x4 + 163, 82), (x4 + 163, 105), (x4 + 170, 105),
-        (x4 + 170, 118), (x4, 118), (x4, 105), (x4 + 7, 105)
-    ], C_SI))
-    s1.append(txt(cx4, 100, "Si", sz=10, col="#fff"))
+
+    # BKM Node 4: Wafer Edge Trim (僅上層 Si 形成階梯，其餘下層皆為全寬平面)
+    cx4_b = xs5[3]
+    x4_b = cx4_b - 85
     s1.extend([
-        rct(x4 + 7, 118, 156, 13, C_OX), txt(cx4, 124.5, "OX", sz=9.5, col="#fff"),
-        rct(x4 + 7, 131, 156, 20, C_M1), txt(cx4, 141, "Device (T18-M1)", sz=9.5, col="#000"),
         poly([
-            (x4, 105), (x4 + 7, 105), (x4 + 7, 151), (x4 + 163, 151),
-            (x4 + 163, 105), (x4 + 170, 105), (x4 + 170, 166), (x4, 166)
-        ], C_GLUE),
-        txt(cx4, 158.5, "305 Glue", sz=9.5, col="#002080"),
-        rct(x4, 166, 170, 15, C_GLUE), txt(cx4, 173.5, "701 Glue", sz=9.5, col="#002080"),
-        rct(x4, 181, 170, 16, C_GLASS), txt(cx4, 189, "Glass", sz=9.5, col="#000")
+            (x4_b + 7, 394), (x4_b + 163, 394), (x4_b + 163, 417), (x4_b + 170, 417),
+            (x4_b + 170, 430), (x4_b, 430), (x4_b, 417), (x4_b + 7, 417)
+        ], C_SI),
+        txt(cx4_b, 412, "Si", sz=10, col="#fff"),
+        rct(x4_b, 430, 170, 12, C_OX), txt(cx4_b, 436, "OX", sz=9.5, col="#fff"),
+        rct(x4_b, 442, 170, 19, C_M1), txt(cx4_b, 451.5, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x4_b, 461, 170, 15, C_GLUE), txt(cx4_b, 468.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4_b, 476, 170, 15, C_GLUE), txt(cx4_b, 483.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4_b, 491, 170, 16, C_GLASS), txt(cx4_b, 499, "Glass", sz=9.5, col="#000")
     ])
-    cx5 = xs5[4]
+
+    # BKM Node 5: Wafer Grinding & CMP(拋光)
+    cx5_b = xs5[4]
     s1.extend([
-        rct(cx5 - 85, 104, 170, 34, C_SI), txt(cx5, 121, "Si", sz=10, col="#fff"),
-        rct(cx5 - 85, 138, 170, 12, C_OX), txt(cx5, 144, "OX", sz=9.5, col="#fff"),
-        base_stack(cx5, 150, w=170, has_glass=True)
+        rct(cx5_b - 85, 412, 170, 34, C_SI), txt(cx5_b, 429, "Si", sz=10, col="#fff"),
+        rct(cx5_b - 85, 446, 170, 12, C_OX), txt(cx5_b, 452, "OX", sz=9.5, col="#fff"),
+        base_stack(cx5_b, 458, w=170, has_glass=True)
     ])
     s1.append("</svg>")
     svg_bonding = "".join(s1)
@@ -473,7 +549,7 @@ def build_process_flow_svgs():
     svg_etch = "".join(s2)
 
     # ---------------------------------------------------------------------
-    # 3. TSV Cu ECP (TSV Cu Section) - 連續合併多邊形設計 (完全對齊右圖)
+    # 3. TSV Cu ECP (連續合併多邊形設計)
     # ---------------------------------------------------------------------
     xs4 = [210, 465, 720, 975]
     s3 = [f'<svg viewBox="0 0 1190 235" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
@@ -490,12 +566,10 @@ def build_process_flow_svgs():
 
     for i, cx in enumerate(xs4):
         x0 = cx - 85.0
-        # 柱寬 42 * 3 + 溝槽寬 22 * 2 = 170；側壁 Liner 寬 4，中央孔洞淨寬 14
         pxs = [x0, x0 + 64.0, x0 + 128.0]
         y_lt, y_ox1, y_si, y_ox2, y_m1 = 88.0, 102.0, 115.0, 153.0, 166.0
 
         if i == 0:
-            # 第 1 圖 (Liner SiO2 CVD)：整片黃色 Liner 從柱頂、側壁到溝底完全合併為單一連續多邊形！
             y_bot_open = y_m1 - 8.0
             s3.append(poly([
                 (x0, y_lt), (x0 + 46, y_lt), (x0 + 46, y_bot_open), (x0 + 60, y_bot_open),
@@ -506,7 +580,6 @@ def build_process_flow_svgs():
                 (x0 + 42, y_m1), (x0 + 42, y_ox1), (x0, y_ox1)
             ], C_LINER, sw=1.2))
         else:
-            # 第 2~4 圖：底部蝕刻打通後，左(倒L型)、中(ㄇ字型)、右(倒L型) 三塊連續無接縫黃色 Liner
             s3.append(poly([
                 (x0, y_lt), (x0 + 46, y_lt), (x0 + 46, y_m1),
                 (x0 + 42, y_m1), (x0 + 42, y_ox1), (x0, y_ox1)
@@ -520,7 +593,6 @@ def build_process_flow_svgs():
                 (x0 + 128, y_ox1), (x0 + 128, y_m1), (x0 + 124, y_m1)
             ], C_LINER, sw=1.2))
 
-        # 繪製 3 根柱子的 OX / Si / OX 與柱頂 Liner 字樣
         for px in pxs:
             s3.append(txt(px + 21, y_lt + 7, "Liner", sz=9.5, col="#000"))
             s3.append(rct(px, y_ox1, 42, 13, C_OX))
@@ -531,11 +603,9 @@ def build_process_flow_svgs():
             s3.append(txt(px + 21, y_ox2 + 6.5, "OX", sz=9, col="#fff"))
 
         if i == 1:
-            # 2nd Bottom SiO2 Etch：溝槽內藍色虛線
             s3.append(f'<line x1="{x0+46:.1f}" y1="{y_ox2:.1f}" x2="{x0+60:.1f}" y2="{y_ox2:.1f}" stroke="#0000ff" stroke-width="2" stroke-dasharray="2.5,2"/>')
             s3.append(f'<line x1="{x0+110:.1f}" y1="{y_ox2:.1f}" x2="{x0+124:.1f}" y2="{y_ox2:.1f}" stroke="#0000ff" stroke-width="2" stroke-dasharray="2.5,2"/>')
         elif i in [2, 3]:
-            # 第 3 & 4 圖：連續一體成型的橘色共形 Ti/Cu seed layer 多邊形 (厚 2.5px)
             y_sd = y_lt - 2.8
             s3.append(poly([
                 (x0, y_sd), (x0 + 48.5, y_sd), (x0 + 48.5, y_m1 - 2.8), (x0 + 57.5, y_m1 - 2.8),
@@ -547,7 +617,6 @@ def build_process_flow_svgs():
             ], C_SEED, sw=1.0))
 
         if i == 3:
-            # 第 4 圖 (TSV Cu ECP)：填滿兩處凹槽的 TSV Cu 銅柱
             for vx_cu in [x0 + 48.5, x0 + 112.5]:
                 cu_h = (y_m1 - 2.8) - (y_lt - 2.8)
                 s3.append(rct(vx_cu, y_lt - 2.8, 9.0, cu_h, C_CU, sw=1.1))
@@ -558,7 +627,7 @@ def build_process_flow_svgs():
     svg_cu_ecp = "".join(s3)
 
     # ---------------------------------------------------------------------
-    # 4. Cu Pad (RDL) - 合併 Overburden 銅層與包覆式氧化層
+    # 4. Cu Pad (RDL)
     # ---------------------------------------------------------------------
     s4 = [f'<svg viewBox="0 0 1190 455" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
     s4.append(timeline_row(44, [
@@ -572,7 +641,7 @@ def build_process_flow_svgs():
         over_h = 16 if i == 0 else (6 if i in [1, 2] else 0)
         core_svg, pxs, vxs, y_lt, _ = filled_tsv_core(cx, 104, has_glass=True, over_cu_h=over_h)
         s4.append(core_svg)
-        pads_x = [vxs[0] - 8.0, vxs[1] - 8.0]  # 寬 38 居中於 22px 孔位
+        pads_x = [vxs[0] - 8.0, vxs[1] - 8.0]
         if i == 2:
             for pdx in pads_x:
                 s4.append(rct(pdx, 81.5, 38, 14, C_PR))
@@ -650,7 +719,6 @@ def build_process_flow_svgs():
             s5.append(rct(pdx, 115.5, 38, 8, C_CU))
             s5.append(txt(pdx + 19, 119.5, "Cu", sz=8, col="#000"))
         if i in [0, 1, 2]:
-            # 連續共形橘色 Seed 多邊形帶
             s5.append(poly([
                 (x0, 105.5), (x0 + 39, 105.5), (x0 + 39, 113), (x0 + 69, 113),
                 (x0 + 69, 105.5), (x0 + 101, 105.5), (x0 + 101, 113), (x0 + 131, 113),
@@ -698,7 +766,7 @@ def build_process_flow_svgs():
             s6.append(txt(cx, 84, "Blue Tape", sz=9.5, col="#002080" if i == 2 else "#000"))
         s6.append(core_svg)
         for vx in vxs:
-            bx = vx - 7.0  # 寬 36 居中於 22px 孔位
+            bx = vx - 7.0
             s6.append(rct(bx, 123, 36, 3.0, C_SEED, sw=0.7))
             s6.append(rct(bx + 2, 111, 32, 12, C_STUD))
             s6.append(txt(bx + 18, 117, "Cu", sz=8.5, col="#000"))
