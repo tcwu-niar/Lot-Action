@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import requests
 import datetime
@@ -6,6 +7,7 @@ import time
 import re
 import concurrent.futures
 import html as html_lib
+import inspect
 
 # =========================================================================
 # 1. 系統全域基礎配置、RWD 響應式樣式與資料載入
@@ -16,7 +18,10 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# 全域 RWD 響應式 CSS：確保電腦滿版美觀、手機維持正常比例與順暢觸控滑動
+# 偵測當前 Streamlit 版本是否原生支援 st.dialog 的 on_dismiss 參數 (Streamlit >= 1.49)
+_HAS_DIALOG_ON_DISMISS = "on_dismiss" in inspect.signature(st.dialog).parameters
+
+# 全域 RWD 響應式 CSS 與雙重表格殘影消除規則
 st.markdown("""
 <style>
 div[data-baseweb="tab-list"] {
@@ -30,6 +35,18 @@ div[data-baseweb="tab-list"] {
 div[data-baseweb="tab-list"] button {
     white-space: nowrap !important;
     flex-shrink: 0 !important;
+}
+
+/* 消除 Ongoing Wafer 重置勾選更換 Key 時瞬間出現的重複舊表格 (stale) 閃爍現象 */
+div[data-testid="stVerticalBlock"]:has(.ongoing-table-guard) > div:has([data-testid="stDataFrame"]) ~ div[data-stale="true"]:has([data-testid="stDataFrame"]),
+div[data-testid="stVerticalBlock"]:has(.ongoing-table-guard) > div[data-stale="true"]:has([data-testid="stDataFrame"]):has(~ div [data-testid="stDataFrame"]) {
+    display: none !important;
+}
+
+/* 隱藏舊版 Streamlit 備援用的觸發按鈕 */
+.stElementContainer:has(.fallback-reset-marker),
+.stElementContainer:has(.fallback-reset-marker) + .stElementContainer {
+    display: none !important;
 }
 
 .rwd-table-scroll {
@@ -129,10 +146,13 @@ div[data-baseweb="tab-list"] button {
 """, unsafe_allow_html=True)
 
 if "search_wafer_id_history" not in st.session_state:
-    st.session_state.search_wafer_id_history = ""
+    st.session_state.search_wafer_id_history = "LOT4-11F0"
 
 if "ongoing_table_ver" not in st.session_state:
     st.session_state.ongoing_table_ver = 0
+
+if "ongoing_dialog_open" not in st.session_state:
+    st.session_state.ongoing_dialog_open = False
 
 st.markdown("<div class='app-main-title' style='font-size: 20px; font-weight: bold; padding-top: 1rem; padding-bottom: 1rem;'>TSRI Lot Tracing System</div>", unsafe_allow_html=True)
 
@@ -368,13 +388,11 @@ def build_process_flow_svgs():
         '<path d="M 0 1 L 10 5 L 0 9 z" fill="#000"/></marker></defs>'
     )
 
-    # ---------------------------------------------------------------------
     # 1. W2W Bonding & Grinding (上下雙流程：上 Process of Record / 下 Best Known Method)
-    # ---------------------------------------------------------------------
     xs5 = [145, 370, 595, 820, 1045]
     s1 = [f'<svg viewBox="0 0 1190 560" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
 
-    # === [上方] Process of Record ===
+    # [上方] Process of Record
     s1.append(txt(45, 18, "Process of Record", sz=16, col="#b30000", anchor="start"))
     s1.append(timeline_row(76, [
         (xs5[0], txt(xs5[0], 48, "Wafer Edge Trim", sz=14)),
@@ -384,7 +402,6 @@ def build_process_flow_svgs():
         (xs5[4], txt(xs5[4], 48, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
     ]))
 
-    # POR Node 1: Wafer Edge Trim (窄 Device/OX + 階梯狀 Si)
     cx = xs5[0]
     x0 = cx - 85
     s1.extend([
@@ -397,7 +414,6 @@ def build_process_flow_svgs():
         txt(cx, 178, "Si", sz=10, col="#fff")
     ])
 
-    # POR Node 2 & 3: 305 Glue 包覆側邊階梯 (Node 2 藍字 / Node 3 黑字 + 下方 701 Glue on Glass)
     for idx, glue_col in [(1, C_BLUE_TXT), (2, "#000")]:
         cx = xs5[idx]
         x0 = cx - 85
@@ -421,7 +437,6 @@ def build_process_flow_svgs():
         rct(cx3 - 85, 240, 170, 16, C_GLASS), txt(cx3, 248, "Glass", sz=9.5, col="#000")
     ])
 
-    # POR Node 4: W2W Bonding (倒置階梯狀 Si + U 型 305 Glue 包覆)
     cx4 = xs5[3]
     x4 = cx4 - 85
     s1.extend([
@@ -441,7 +456,6 @@ def build_process_flow_svgs():
         rct(x4, 217, 170, 16, C_GLASS), txt(cx4, 225, "Glass", sz=9.5, col="#000")
     ])
 
-    # POR Node 5: Wafer Grinding & CMP(拋光)
     cx5 = xs5[4]
     s1.extend([
         rct(cx5 - 85, 122, 170, 34, C_SI), txt(cx5, 139, "Si", sz=10, col="#fff"),
@@ -449,10 +463,9 @@ def build_process_flow_svgs():
         base_stack(cx5, 168, w=170, has_glass=True)
     ])
 
-    # 分隔虛線
     s1.append('<line x1="45" y1="280" x2="1145" y2="280" stroke="#dee2e6" stroke-width="1.5" stroke-dasharray="6,4"/>')
 
-    # === [下方] Best Known Method ===
+    # [下方] Best Known Method
     s1.append(txt(45, 306, "Best Known Method", sz=16, col="#0b7285", anchor="start"))
     s1.append(timeline_row(364, [
         (xs5[0], txt(xs5[0], 336, "305 Glue on Wafer", sz=14)),
@@ -462,7 +475,6 @@ def build_process_flow_svgs():
         (xs5[4], txt(xs5[4], 336, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
     ]))
 
-    # BKM Node 1 & 2: 全平面塗佈 305 Glue
     for idx in [0, 1]:
         cx = xs5[idx]
         x0 = cx - 85
@@ -478,7 +490,6 @@ def build_process_flow_svgs():
         rct(cx2_b - 85, 522, 170, 16, C_GLASS), txt(cx2_b, 530, "Glass", sz=9.5, col="#000")
     ])
 
-    # BKM Node 3: W2W Bonding (全平面貼合)
     cx3_b = xs5[2]
     x3_b = cx3_b - 85
     s1.extend([
@@ -490,7 +501,6 @@ def build_process_flow_svgs():
         rct(x3_b, 491, 170, 16, C_GLASS), txt(cx3_b, 499, "Glass", sz=9.5, col="#000")
     ])
 
-    # BKM Node 4: Wafer Edge Trim (僅上層 Si 形成階梯，其餘下層皆為全寬平面)
     cx4_b = xs5[3]
     x4_b = cx4_b - 85
     s1.extend([
@@ -506,7 +516,6 @@ def build_process_flow_svgs():
         rct(x4_b, 491, 170, 16, C_GLASS), txt(cx4_b, 499, "Glass", sz=9.5, col="#000")
     ])
 
-    # BKM Node 5: Wafer Grinding & CMP(拋光)
     cx5_b = xs5[4]
     s1.extend([
         rct(cx5_b - 85, 412, 170, 34, C_SI), txt(cx5_b, 429, "Si", sz=10, col="#fff"),
@@ -516,9 +525,7 @@ def build_process_flow_svgs():
     s1.append("</svg>")
     svg_bonding = "".join(s1)
 
-    # ---------------------------------------------------------------------
     # 2. TSV Etch Section
-    # ---------------------------------------------------------------------
     s2 = [f'<svg viewBox="0 0 1190 225" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
     s2.append(timeline_row(48, [
         (xs5[0], sub_txt(xs5[0], 20, "Top SiO", "2", " CVD")),
@@ -548,9 +555,7 @@ def build_process_flow_svgs():
     s2.append("</svg>")
     svg_etch = "".join(s2)
 
-    # ---------------------------------------------------------------------
     # 3. TSV Cu ECP (連續合併多邊形設計)
-    # ---------------------------------------------------------------------
     xs4 = [210, 465, 720, 975]
     s3 = [f'<svg viewBox="0 0 1190 235" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
     n2_lbl = (
@@ -626,9 +631,7 @@ def build_process_flow_svgs():
     s3.append("</svg>")
     svg_cu_ecp = "".join(s3)
 
-    # ---------------------------------------------------------------------
     # 4. Cu Pad (RDL)
-    # ---------------------------------------------------------------------
     s4 = [f'<svg viewBox="0 0 1190 455" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
     s4.append(timeline_row(44, [
         (xs5[0], txt(xs5[0], 18, "Cu ECP (Over)", sz=14)),
@@ -694,9 +697,7 @@ def build_process_flow_svgs():
     s4.append("</svg>")
     svg_cu_pad = "".join(s4)
 
-    # ---------------------------------------------------------------------
     # 5. Bumping Section
-    # ---------------------------------------------------------------------
     xb4 = [175, 425, 675, 925]
     s5 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
     s5.append(timeline_row(48, [
@@ -743,9 +744,7 @@ def build_process_flow_svgs():
     s5.append("</svg>")
     svg_bump = "".join(s5)
 
-    # ---------------------------------------------------------------------
     # 6. Dicing Section
-    # ---------------------------------------------------------------------
     s6 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
     s6.append(timeline_row(48, [
         (xs5[0], txt(xs5[0], 20, "Cu/Ti seed layer Etch", sz=14)),
@@ -783,12 +782,51 @@ def build_process_flow_svgs():
         "bump": svg_bump,
         "dicing": svg_dicing,
     }
+
 # =========================================================================
-# 2. 將所有彈出視窗定義在全域
+# 2. 將所有彈出視窗定義在全域 (支援關閉視窗自動觸發重整並取消勾選)
 # =========================================================================
 
-@st.dialog(" ", width="large")
+_ongoing_dialog_decorator = (
+    st.dialog(" ", width="large", on_dismiss="rerun")
+    if _HAS_DIALOG_ON_DISMISS
+    else st.dialog(" ", width="large")
+)
+
+@_ongoing_dialog_decorator
 def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
+    # 若執行環境為舊版 Streamlit (< 1.49 無 on_dismiss 參數)，透過 0px 監聽器偵測 ESC / X 關閉並自動取消勾選
+    if not _HAS_DIALOG_ON_DISMISS:
+        components.html("""
+        <script>
+        (function() {
+            const pDoc = window.parent.document;
+            let submitClicked = false;
+            const dlg = pDoc.querySelector('div[role="dialog"]');
+            if (dlg) {
+                dlg.addEventListener('mousedown', (e) => {
+                    if (e.target && e.target.innerText && e.target.innerText.includes('Confirm and Submit')) {
+                        submitClicked = true;
+                    }
+                }, true);
+            }
+            const obs = new MutationObserver(() => {
+                if (!pDoc.querySelector('div[role="dialog"]') && !submitClicked) {
+                    obs.disconnect();
+                    const btns = pDoc.querySelectorAll('button');
+                    for (const b of btns) {
+                        if (b.innerText.includes('_fallback_reset_ongoing')) {
+                            b.click();
+                            break;
+                        }
+                    }
+                }
+            });
+            obs.observe(pDoc.body, { childList: true, subtree: true });
+        })();
+        </script>
+        """, height=0)
+
     safe_ts_no = clean_step(ts_no)
     st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_ts_no}`")
     st.caption("*(💡 This Wafer ID has been synced to the Wafer History tab)*")
@@ -1055,6 +1093,18 @@ all_tabs = st.tabs([
 # =========================================================================
 with all_tabs[0]:
     st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.5rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
+
+    # 無論使用者是點擊 Confirm 送出，或是未編輯直接按 ESC / X / 點擊空白處關閉視窗，
+    # 只要回到主畫面重繪，一律自動推進表格版本號，清除勾選狀態！
+    if st.session_state.get("ongoing_dialog_open", False):
+        old_tkey = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+        st.session_state.ongoing_table_ver += 1
+        st.session_state.pop(old_tkey, None)
+        st.session_state.ongoing_dialog_open = False
+
+    if not _HAS_DIALOG_ON_DISMISS:
+        st.markdown('<div class="fallback-reset-marker"></div>', unsafe_allow_html=True)
+        st.button("_fallback_reset_ongoing", key="_btn_fallback_reset_ongoing")
     
     if "ongoing_action" in st.session_state:
         pa = st.session_state.ongoing_action
@@ -1172,7 +1222,6 @@ with all_tabs[0]:
                     time.sleep(1.2)
                     
                 st.cache_data.clear()
-                st.session_state.ongoing_table_ver += 1
                 st.rerun()
 
     df_route, conn_status = fetch_route_data_via_csv("route_template")
@@ -1288,17 +1337,19 @@ with all_tabs[0]:
                 display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe"]]
                 styled_df = display_df.style.set_properties(**{'text-align': 'center'})
                 
-                table_placeholder = st.empty()
                 curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
                 
-                selection = table_placeholder.dataframe(
-                    styled_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                    key=curr_table_key
-                )
+                # 包裹於專屬守護容器內，透過 CSS 徹底阻擋舊表格殘影
+                with st.container():
+                    st.markdown('<div class="ongoing-table-guard" style="display:none;"></div>', unsafe_allow_html=True)
+                    selection = st.dataframe(
+                        styled_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key=curr_table_key
+                    )
                 
                 curr_sel = selection.get("selection", {}).get("rows", [])
                 
@@ -1307,10 +1358,7 @@ with all_tabs[0]:
                     selected_item = wip_data_list[selected_idx]
                     
                     st.session_state.search_wafer_id_history = str(selected_item['ID (Wafer)']).strip()
-                    
-                    st.session_state.ongoing_table_ver += 1
-                    if curr_table_key in st.session_state:
-                        del st.session_state[curr_table_key]
+                    st.session_state.ongoing_dialog_open = True
                     
                     show_ongoing_action_dialog(
                         selected_item['ID (Wafer)'], 
@@ -2010,7 +2058,7 @@ with all_tabs[4]:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR) - 點擊區間名稱直接顯示無背景無標題 Process Flow
+# 📈 頁籤 6: Key Stage Report (KSR) - 點擊區間名稱直接顯示無背景 Process Flow
 # =========================================================================
 with all_tabs[5]:
     st.markdown(
