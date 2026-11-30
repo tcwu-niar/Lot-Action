@@ -1317,6 +1317,7 @@ with all_tabs[0]:
                     s_tool = str(active_row.get(tool_col, active_row.get("Process Tool", "")))
                     s_recipe = str(active_row.get(recipe_col, active_row.get("Recipe", "")))
                     s_module = str(active_row.get(module_col, ""))
+                    is_hold_status = (str(active_row.get(fco_col, "")).strip().upper() == "HOLD")
                     
                     wip_data_list.append({
                         "Lot Owner": lot_owner,
@@ -1327,6 +1328,7 @@ with all_tabs[0]:
                         "Step Description": s_desc,
                         "Process Tool": s_tool,
                         "Recipe": s_recipe,
+                        "_is_hold": is_hold_status,
                         "_raw_step": raw_step,
                         "_avail_steps": [clean_step(x) for x in w_group[step_col].tolist()],
                         "_row_dict": active_row.to_dict()
@@ -1335,7 +1337,16 @@ with all_tabs[0]:
             if wip_data_list:
                 df_wip = pd.DataFrame(wip_data_list)
                 display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe"]]
-                styled_df = display_df.style.set_properties(**{'text-align': 'center'})
+                
+                # 若該筆晶圓處於 HOLD 狀態，整列顯示淺紅色底色與深紅粗體字
+                hold_row_indices = {idx for idx, item in enumerate(wip_data_list) if item.get("_is_hold", False)}
+                
+                def highlight_ongoing_rows(row):
+                    if row.name in hold_row_indices:
+                        return ['background-color: #f8d7da; color: #721c24; font-weight: bold; text-align: center;'] * len(row)
+                    return ['text-align: center;'] * len(row)
+                
+                styled_df = display_df.style.apply(highlight_ongoing_rows, axis=1)
                 
                 curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
                 
