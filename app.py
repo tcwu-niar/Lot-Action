@@ -1,5 +1,4 @@
 import streamlit as st
-import streamlit.components.v1 as components
 import pandas as pd
 import requests
 import datetime
@@ -7,7 +6,6 @@ import time
 import re
 import concurrent.futures
 import html as html_lib
-import inspect
 
 # =========================================================================
 # 1. 系統全域基礎配置、RWD 響應式樣式與資料載入
@@ -18,10 +16,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# 偵測當前 Streamlit 版本是否原生支援 st.dialog 的 on_dismiss 參數 (Streamlit >= 1.49)
-_HAS_DIALOG_ON_DISMISS = "on_dismiss" in inspect.signature(st.dialog).parameters
-
-# 全域 RWD 響應式 CSS 與雙重表格殘影消除規則
+# 全域 RWD 響應式 CSS + 消除表格重繪殘影樣式
 st.markdown("""
 <style>
 div[data-baseweb="tab-list"] {
@@ -37,15 +32,8 @@ div[data-baseweb="tab-list"] button {
     flex-shrink: 0 !important;
 }
 
-/* 消除 Ongoing Wafer 重置勾選更換 Key 時瞬間出現的重複舊表格 (stale) 閃爍現象 */
-div[data-testid="stVerticalBlock"]:has(.ongoing-table-guard) > div:has([data-testid="stDataFrame"]) ~ div[data-stale="true"]:has([data-testid="stDataFrame"]),
-div[data-testid="stVerticalBlock"]:has(.ongoing-table-guard) > div[data-stale="true"]:has([data-testid="stDataFrame"]):has(~ div [data-testid="stDataFrame"]) {
-    display: none !important;
-}
-
-/* 隱藏舊版 Streamlit 備援用的觸發按鈕 */
-.stElementContainer:has(.fallback-reset-marker),
-.stElementContainer:has(.fallback-reset-marker) + .stElementContainer {
+/* 隱藏 Streamlit 切換表格 Key 時瞬間產生的半透明舊元件殘影 */
+[data-stale="true"] {
     display: none !important;
 }
 
@@ -223,11 +211,18 @@ def build_log_hold_note_map(df_logs):
             k = (str(lrow.get(lw_col, "")).strip().upper(), clean_step(lrow.get(ls_col, "")))
             act_v = str(lrow.get(la_col, "")).strip().upper()
             note_v = str(lrow.get(lh_col, "")).strip()
-            if act_v == "HOLD" and note_v:
+            if act_v in ["HOLD", "SCRAP", "SCRP"] and note_v:
                 hold_map[k] = note_v
-            elif act_v == "UNHOLD":
+            elif act_v in ["UNHOLD", "UNSCRAP"]:
                 hold_map.pop(k, None)
     return hold_map
+
+# 相容各版本 Streamlit 的 Dialog 裝飾器（支援 on_dismiss="rerun" 自動觸發關閉重置）
+def make_auto_dismiss_dialog(title, width="large"):
+    try:
+        return st.dialog(title, width=width, on_dismiss="rerun")
+    except TypeError:
+        return st.dialog(title, width=width)
 
 # =========================================================================
 # 1.5 純向量無背景 Process Flow SVG 產生器 (W2W 含 POR / BKM 上下雙流程)
@@ -388,11 +383,10 @@ def build_process_flow_svgs():
         '<path d="M 0 1 L 10 5 L 0 9 z" fill="#000"/></marker></defs>'
     )
 
-    # 1. W2W Bonding & Grinding (上下雙流程：上 Process of Record / 下 Best Known Method)
+    # 1. W2W Bonding & Grinding (上 Process of Record / 下 Best Known Method)
     xs5 = [145, 370, 595, 820, 1045]
     s1 = [f'<svg viewBox="0 0 1190 560" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
 
-    # [上方] Process of Record
     s1.append(txt(45, 18, "Process of Record", sz=16, col="#b30000", anchor="start"))
     s1.append(timeline_row(76, [
         (xs5[0], txt(xs5[0], 48, "Wafer Edge Trim", sz=14)),
@@ -465,7 +459,6 @@ def build_process_flow_svgs():
 
     s1.append('<line x1="45" y1="280" x2="1145" y2="280" stroke="#dee2e6" stroke-width="1.5" stroke-dasharray="6,4"/>')
 
-    # [下方] Best Known Method
     s1.append(txt(45, 306, "Best Known Method", sz=16, col="#0b7285", anchor="start"))
     s1.append(timeline_row(364, [
         (xs5[0], txt(xs5[0], 336, "305 Glue on Wafer", sz=14)),
@@ -784,59 +777,42 @@ def build_process_flow_svgs():
     }
 
 # =========================================================================
-# 2. 將所有彈出視窗定義在全域 (支援關閉視窗自動觸發重整並取消勾選)
+# 2. 將所有彈出視窗定義在全域
 # =========================================================================
 
-_ongoing_dialog_decorator = (
-    st.dialog(" ", width="large", on_dismiss="rerun")
-    if _HAS_DIALOG_ON_DISMISS
-    else st.dialog(" ", width="large")
-)
-
-@_ongoing_dialog_decorator
+@make_auto_dismiss_dialog(" ", width="large")
 def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
-    # 若執行環境為舊版 Streamlit (< 1.49 無 on_dismiss 參數)，透過 0px 監聽器偵測 ESC / X 關閉並自動取消勾選
-    if not _HAS_DIALOG_ON_DISMISS:
-        components.html("""
-        <script>
-        (function() {
-            const pDoc = window.parent.document;
-            let submitClicked = false;
-            const dlg = pDoc.querySelector('div[role="dialog"]');
-            if (dlg) {
-                dlg.addEventListener('mousedown', (e) => {
-                    if (e.target && e.target.innerText && e.target.innerText.includes('Confirm and Submit')) {
-                        submitClicked = true;
-                    }
-                }, true);
-            }
-            const obs = new MutationObserver(() => {
-                if (!pDoc.querySelector('div[role="dialog"]') && !submitClicked) {
-                    obs.disconnect();
-                    const btns = pDoc.querySelectorAll('button');
-                    for (const b of btns) {
-                        if (b.innerText.includes('_fallback_reset_ongoing')) {
-                            b.click();
-                            break;
-                        }
-                    }
-                }
-            });
-            obs.observe(pDoc.body, { childList: true, subtree: true });
-        })();
-        </script>
-        """, height=0)
-
     safe_ts_no = clean_step(ts_no)
     st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_ts_no}`")
     st.caption("*(💡 This Wafer ID has been synced to the Wafer History tab)*")
     
-    current_status = str(target_row_dict.get("Check out Time", "")).strip().upper()
+    # 預先讀取母表與紀錄表，供頂端 Hold Note 警示框與下方歷史表共用
+    df_route_hist, _ = fetch_route_data_via_csv("route_template")
+    df_logs_hist, _ = fetch_route_data_via_csv("wafer_status")
+    hold_map_hist = build_log_hold_note_map(df_logs_hist) if not df_logs_hist.empty else {}
+
+    fco_key = next((k for k in target_row_dict.keys() if "check out" in str(k).lower()), "Check out Time")
+    current_status = str(target_row_dict.get(fco_key, "")).strip().upper()
     is_held = (current_status == "HOLD")
     is_scrap = (current_status == "SCRP")
     
-    if is_scrap: st.error("This wafer is currently SCRAPPED.")
-    elif is_held: st.warning("This wafer is currently on HOLD.")
+    # 智慧抓取 Hold Note（優先抓母表欄位，若空則從 wafer_status 歷史紀錄補齊）
+    hn_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() == "hold note"), "Hold Note")
+    active_hold_note = str(target_row_dict.get(hn_key, "")).strip()
+    if not active_hold_note:
+        active_hold_note = hold_map_hist.get((str(tw_id).strip().upper(), safe_ts_no), "")
+
+    # 🎯 在彈出視窗頂端醒目顯示 Hold Note（以及 Scrap 備註）
+    if is_scrap:
+        if active_hold_note:
+            st.error(f"This wafer is currently SCRAPPED.\n\n**Scrap Note:** {active_hold_note}")
+        else:
+            st.error("This wafer is currently SCRAPPED.")
+    elif is_held:
+        if active_hold_note:
+            st.warning(f"This wafer is currently on HOLD.\n\n**Hold Note:** {active_hold_note}")
+        else:
+            st.warning("This wafer is currently on HOLD. *(No Hold Note recorded)*")
     
     st.markdown("**Process Parameters**")
     c1, c2, c3 = st.columns(3)
@@ -894,6 +870,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
         elif action_type == "Scrap": action_name = "Scrap"
         elif action_type == "Unscrap": action_name = "Unscrap"
         
+        st.session_state.ongoing_dialog_open = False
         st.session_state.ongoing_action = {
             "name": action_name, 
             "w_id": tw_id, 
@@ -912,8 +889,6 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
 
     st.markdown("---")
     with st.expander("📜 View Wafer History", expanded=True):
-        df_route_hist, _ = fetch_route_data_via_csv("route_template")
-        df_logs_hist, _ = fetch_route_data_via_csv("wafer_status")
         if not df_route_hist.empty:
             wafer_col_list = [c for c in df_route_hist.columns if "Wafer" in c or "wafer" in c]
             if wafer_col_list:
@@ -925,8 +900,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                         display_route["Step"] = display_route["Step"].apply(clean_step)
                     
                     hn_col_hist = next((c for c in display_route.columns if str(c).strip().lower() == "hold note"), None)
-                    if hn_col_hist and not df_logs_hist.empty:
-                        hold_map_hist = build_log_hold_note_map(df_logs_hist)
+                    if hn_col_hist and hold_map_hist:
                         wid_upper = str(tw_id).strip().upper()
                         for idx, r in display_route.iterrows():
                             if not str(r.get(hn_col_hist, "")).strip():
@@ -1093,22 +1067,18 @@ all_tabs = st.tabs([
 # =========================================================================
 with all_tabs[0]:
     st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.5rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
-
-    # 無論使用者是點擊 Confirm 送出，或是未編輯直接按 ESC / X / 點擊空白處關閉視窗，
-    # 只要回到主畫面重繪，一律自動推進表格版本號，清除勾選狀態！
-    if st.session_state.get("ongoing_dialog_open", False):
-        old_tkey = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
-        st.session_state.ongoing_table_ver += 1
-        st.session_state.pop(old_tkey, None)
-        st.session_state.ongoing_dialog_open = False
-
-    if not _HAS_DIALOG_ON_DISMISS:
-        st.markdown('<div class="fallback-reset-marker"></div>', unsafe_allow_html=True)
-        st.button("_fallback_reset_ongoing", key="_btn_fallback_reset_ongoing")
     
+    # 若彈出視窗剛被關閉（未送出直接按 ESC / X / 點外圍），立即遞增表格版本號以自動清除勾選
+    if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
+        st.session_state.ongoing_dialog_open = False
+        old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+        st.session_state.ongoing_table_ver += 1
+        st.session_state.pop(old_key, None)
+
     if "ongoing_action" in st.session_state:
         pa = st.session_state.ongoing_action
         del st.session_state["ongoing_action"]
+        st.session_state.ongoing_dialog_open = False
         
         tw_tz = datetime.timezone(datetime.timedelta(hours=8))
         now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
@@ -1161,8 +1131,12 @@ with all_tabs[0]:
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Check%20out&comment={enc_comment}&time={enc_time}")
         elif act == "Scrap":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Scrap&comment={enc_comment}&time={enc_time}")
+            if hn_actual_col and raw_comment_str:
+                urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value={enc_comment}")
         elif act == "Unscrap":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Unscrap&comment={enc_comment}&time={enc_time}")
+            if hn_actual_col:
+                urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value=%20")
         elif act == "Hold":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Hold&comment={enc_comment}&time={enc_time}")
             if hn_actual_col and raw_comment_str:
@@ -1222,6 +1196,9 @@ with all_tabs[0]:
                     time.sleep(1.2)
                     
                 st.cache_data.clear()
+                old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+                st.session_state.ongoing_table_ver += 1
+                st.session_state.pop(old_key, None)
                 st.rerun()
 
     df_route, conn_status = fetch_route_data_via_csv("route_template")
@@ -1285,6 +1262,7 @@ with all_tabs[0]:
                 
                 if active_row is not None:
                     raw_step = clean_step(active_row.get(step_col, ""))
+                    active_fco = str(active_row.get(fco_col, "")).strip().upper()
                     
                     sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
                     has_sub_route = len(sub_steps) > 0
@@ -1317,7 +1295,6 @@ with all_tabs[0]:
                     s_tool = str(active_row.get(tool_col, active_row.get("Process Tool", "")))
                     s_recipe = str(active_row.get(recipe_col, active_row.get("Recipe", "")))
                     s_module = str(active_row.get(module_col, ""))
-                    is_hold_status = (str(active_row.get(fco_col, "")).strip().upper() == "HOLD")
                     
                     wip_data_list.append({
                         "Lot Owner": lot_owner,
@@ -1328,7 +1305,7 @@ with all_tabs[0]:
                         "Step Description": s_desc,
                         "Process Tool": s_tool,
                         "Recipe": s_recipe,
-                        "_is_hold": is_hold_status,
+                        "_is_hold": (active_fco == "HOLD"),
                         "_raw_step": raw_step,
                         "_avail_steps": [clean_step(x) for x in w_group[step_col].tolist()],
                         "_row_dict": active_row.to_dict()
@@ -1337,30 +1314,26 @@ with all_tabs[0]:
             if wip_data_list:
                 df_wip = pd.DataFrame(wip_data_list)
                 display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe"]]
-                
-                # 若該筆晶圓處於 HOLD 狀態，整列顯示淺紅色底色與深紅粗體字
-                hold_row_indices = {idx for idx, item in enumerate(wip_data_list) if item.get("_is_hold", False)}
-                
-                def highlight_ongoing_rows(row):
-                    if row.name in hold_row_indices:
+                hold_flags = df_wip["_is_hold"].tolist()
+
+                # Hold 狀態的晶圓整列顯示淺紅色底色 (#f8d7da)
+                def style_ongoing_rows(row):
+                    if hold_flags[row.name]:
                         return ['background-color: #f8d7da; color: #721c24; font-weight: bold; text-align: center;'] * len(row)
                     return ['text-align: center;'] * len(row)
-                
-                styled_df = display_df.style.apply(highlight_ongoing_rows, axis=1)
+
+                styled_df = display_df.style.apply(style_ongoing_rows, axis=1)
                 
                 curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
                 
-                # 包裹於專屬守護容器內，透過 CSS 徹底阻擋舊表格殘影
-                with st.container():
-                    st.markdown('<div class="ongoing-table-guard" style="display:none;"></div>', unsafe_allow_html=True)
-                    selection = st.dataframe(
-                        styled_df,
-                        use_container_width=True,
-                        hide_index=True,
-                        on_select="rerun",
-                        selection_mode="single-row",
-                        key=curr_table_key
-                    )
+                selection = st.dataframe(
+                    styled_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key=curr_table_key
+                )
                 
                 curr_sel = selection.get("selection", {}).get("rows", [])
                 
@@ -2069,7 +2042,7 @@ with all_tabs[4]:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR) - 點擊區間名稱直接顯示無背景 Process Flow
+# 📈 頁籤 6: Key Stage Report (KSR)
 # =========================================================================
 with all_tabs[5]:
     st.markdown(
