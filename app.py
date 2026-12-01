@@ -17,7 +17,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# 全域 RWD 響應式 CSS + 消除表格重繪殘影樣式
+# 全域 RWD 響應式 CSS + 消除表格重繪殘影樣式 + KSR 右上角小巧下拉選單樣式
 st.markdown("""
 <style>
 div[data-baseweb="tab-list"] {
@@ -47,31 +47,35 @@ div[data-baseweb="tab-list"] button {
     border-radius: 6px;
 }
 
-.ksr-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-end;
-    border-bottom: 3px solid #b8860b;
-    padding-bottom: 8px;
-    margin-bottom: 16px;
-    gap: 12px;
-}
 .ksr-legend {
     font-size: 13px;
     line-height: 1.6;
     font-weight: bold;
-    min-width: 150px;
 }
 .ksr-title {
     font-size: 30px;
     font-weight: bold;
     color: #b30000;
     text-align: center;
-    flex-grow: 1;
+    line-height: 1.2;
+    padding-bottom: 2px;
 }
-.ksr-spacer {
-    min-width: 150px;
+.ksr-divider {
+    border-bottom: 3px solid #b8860b;
+    margin-top: 4px;
+    margin-bottom: 16px;
 }
+
+/* 縮小 KSR 右上角下拉式選單尺寸 */
+div[data-testid="stSelectbox"]:has(input[aria-label="ksr_shuttle_filter"]) div[data-baseweb="select"] > div,
+.ksr-compact-filter div[data-baseweb="select"] > div {
+    min-height: 32px !important;
+    height: 32px !important;
+    font-size: 13px !important;
+    padding-top: 0px !important;
+    padding-bottom: 0px !important;
+}
+
 .mobile-swipe-hint {
     display: none;
     font-size: 12px;
@@ -104,27 +108,18 @@ div[data-baseweb="tab-list"] button {
         gap: 8px !important;
         flex-wrap: wrap !important;
     }
-    .ksr-header {
-        flex-direction: column-reverse;
-        align-items: center;
-        text-align: center;
-        gap: 6px;
-    }
     .ksr-title {
         font-size: 22px;
+        margin: 4px 0;
     }
     .ksr-legend {
         display: flex;
         gap: 12px;
         flex-wrap: wrap;
         justify-content: center;
-        min-width: unset;
         font-size: 12px;
     }
     .ksr-legend br {
-        display: none;
-    }
-    .ksr-spacer {
         display: none;
     }
     .mobile-swipe-hint {
@@ -173,8 +168,7 @@ def gas_safe_step(val):
     except:
         return s
 
-# 🎯 修正版 Google Sheets 下載器：
-# 母表 route_template 強制使用 /export?format=csv&gid=0，保留混合欄位的 "BANK"、"HOLD"、"SCRP" 原始文字不被 gviz 清空！
+# 強韌版 Google Sheets 下載器：母表強制使用 /export?format=csv&gid=0 保留 BANK / HOLD / SCRP 原始文字
 @st.cache_data(ttl=25, show_spinner=False)
 def _download_sheet_from_google(sheet_name="route_template"):
     headers = {
@@ -182,7 +176,6 @@ def _download_sheet_from_google(sheet_name="route_template"):
     }
     enc_sheet = requests.utils.quote(sheet_name)
     if sheet_name == "route_template":
-        # 絕對優先走原生 export，避免 gviz 把日期欄內的 BANK / HOLD / SCRP 當成非日期型態而清空
         candidate_urls = [
             f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0"
         ]
@@ -1884,7 +1877,7 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview
+# 📊 頁籤 5: Wafer Overview (Step 92 未完成 Check out 時上限判定為 99%)
 # =========================================================================
 with all_tabs[4]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
@@ -1976,6 +1969,9 @@ with all_tabs[4]:
                     sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
                     has_sub_route = len(sub_steps) > 0
                     
+                    # 🎯 若尚未結站出貨 (如 Step 92 Check out Time 為空白/INPR/HOLD)，主進度最高僅顯示 99%
+                    max_main_cap = 100 if is_shipped else 99
+                    
                     curr_main_val = 0
                     curr_sub_val = 0
                     
@@ -1987,14 +1983,15 @@ with all_tabs[4]:
                         sub_total = sum(1 for s in w_group[step_col] if str(s).strip().startswith(f"{curr_main_val}."))
                         if sub_total == 0: sub_total = 24 
                         
-                        main_pct = min(int((curr_main_val / 92) * 100), 100)
-                        sub_pct = min(int((curr_sub_val / sub_total) * 100), 100)
+                        main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
+                        # 支線最後一站尚未 Check out 時也上限 99%
+                        sub_pct = min(int((curr_sub_val / sub_total) * 100), 99)
                         
                         step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
                         prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
                     else:
                         curr_main_val = int(re.findall(r'\d+', wip_step_no)[0]) if re.findall(r'\d+', wip_step_no) else 0
-                        main_pct = min(int((curr_main_val / 92) * 100), 100)
+                        main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
                         
                         if has_sub_route:
                             sub_main_str = sub_steps[0].split(".")[0]
@@ -2093,25 +2090,70 @@ with all_tabs[4]:
             st.rerun()
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR) - 防擠字上下交錯標籤 + 動態感應區 + Process Flow
+# 📈 頁籤 6: Key Stage Report (KSR) - 右上角小巧 Shuttle(Lot) 篩選 + 防擠字圖表
 # =========================================================================
 with all_tabs[5]:
-    st.markdown(
-        '<div class="ksr-header">'
-        '<div class="ksr-legend">'
-        '<span style="color: #009944;">■ 綠: Normal Run</span><br>'
-        '<span style="color: #92278f;">■ 紫: Hold Wafer</span><br>'
-        '<span style="color: #d9534f;">■ 紅: 報廢 (SCRP)</span>'
-        '</div>'
-        '<div class="ksr-title">Wafer in Process by Stage</div>'
-        '<div class="ksr-spacer"></div>'
-        '</div>',
-        unsafe_allow_html=True
-    )
-
     df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
     df_ksr_logs, _ = fetch_route_data_via_csv("wafer_status")
-    
+
+    B_POS = {
+        1: 0.0,
+        27: 15.5,
+        37: 25.0,
+        61: 45.5,
+        68: 56.0,
+        69: 71.0,
+        88: 88.5,
+        92: 100.0
+    }
+
+    def step_to_x_pos(step_str):
+        if "." in step_str:
+            parts = step_str.split(".")
+            s_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 1
+            s_val = max(1, min(s_val, 24))
+            span = B_POS[69] - B_POS[68]
+            return B_POS[68] + (s_val / 25.0) * span
+        else:
+            m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
+            m_val = max(1, min(m_val, 92))
+            if m_val <= 27:
+                return B_POS[1] + ((m_val - 1) / 26.0) * (B_POS[27] - B_POS[1])
+            elif m_val <= 37:
+                return B_POS[27] + ((m_val - 27) / 10.0) * (B_POS[37] - B_POS[27])
+            elif m_val <= 61:
+                return B_POS[37] + ((m_val - 37) / 24.0) * (B_POS[61] - B_POS[37])
+            elif m_val <= 68:
+                return B_POS[61] + ((m_val - 61) / 7.0) * (B_POS[68] - B_POS[61])
+            elif m_val == 69:
+                return B_POS[69]
+            elif m_val <= 88:
+                return B_POS[69] + ((m_val - 69) / 19.0) * (B_POS[88] - B_POS[69])
+            else:
+                return B_POS[88] + ((m_val - 88) / 4.0) * (B_POS[92] - B_POS[88])
+
+    def format_step_label(step_str):
+        if "." in step_str:
+            parts = step_str.split(".")
+            s_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 1
+            return f"C{s_val}"
+        return step_str
+
+    def get_section_name(step_str):
+        if "." in step_str:
+            return "Cu Pad (RDL)"
+        m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
+        if m_val < 27: return "W2W Bonding"
+        elif m_val < 37: return "Grinding"
+        elif m_val < 61: return "TSV Etch Section"
+        elif m_val <= 68: return "TSV Cu ECP"
+        elif m_val < 88: return "Bumping Section"
+        else: return "Dicing"
+
+    # 先解析目前在製晶圓，以產生右上角 Shuttle (Lot) 篩選清單
+    ksr_records = []
+    has_wafer_col = False
+
     if not df_ksr.empty:
         wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
         step_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
@@ -2122,63 +2164,8 @@ with all_tabs[5]:
 
         log_hold_map = build_log_hold_note_map(df_ksr_logs)
 
-        B_POS = {
-            1: 0.0,
-            27: 15.5,
-            37: 25.0,
-            61: 45.5,
-            68: 56.0,
-            69: 71.0,
-            88: 88.5,
-            92: 100.0
-        }
-
-        def step_to_x_pos(step_str):
-            if "." in step_str:
-                parts = step_str.split(".")
-                s_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 1
-                s_val = max(1, min(s_val, 24))
-                span = B_POS[69] - B_POS[68]
-                return B_POS[68] + (s_val / 25.0) * span
-            else:
-                m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
-                m_val = max(1, min(m_val, 92))
-                if m_val <= 27:
-                    return B_POS[1] + ((m_val - 1) / 26.0) * (B_POS[27] - B_POS[1])
-                elif m_val <= 37:
-                    return B_POS[27] + ((m_val - 27) / 10.0) * (B_POS[37] - B_POS[27])
-                elif m_val <= 61:
-                    return B_POS[37] + ((m_val - 37) / 24.0) * (B_POS[61] - B_POS[37])
-                elif m_val <= 68:
-                    return B_POS[61] + ((m_val - 61) / 7.0) * (B_POS[68] - B_POS[61])
-                elif m_val == 69:
-                    return B_POS[69]
-                elif m_val <= 88:
-                    return B_POS[69] + ((m_val - 69) / 19.0) * (B_POS[88] - B_POS[69])
-                else:
-                    return B_POS[88] + ((m_val - 88) / 4.0) * (B_POS[92] - B_POS[88])
-
-        def format_step_label(step_str):
-            if "." in step_str:
-                parts = step_str.split(".")
-                s_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 1
-                return f"C{s_val}"
-            return step_str
-
-        def get_section_name(step_str):
-            if "." in step_str:
-                return "Cu Pad (RDL)"
-            m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
-            if m_val < 27: return "W2W Bonding"
-            elif m_val < 37: return "Grinding"
-            elif m_val < 61: return "TSV Etch Section"
-            elif m_val <= 68: return "TSV Cu ECP"
-            elif m_val < 88: return "Bumping Section"
-            else: return "Dicing"
-
         if wafer_col in df_ksr.columns:
-            ksr_records = []
-            
+            has_wafer_col = True
             for wid, w_group in df_ksr.groupby(wafer_col, sort=False):
                 if not str(wid).strip():
                     continue
@@ -2238,9 +2225,15 @@ with all_tabs[5]:
                         status_cat = "Normal Run"
                         bar_color = "#009944"
 
+                    lot_m = re.search(r'(lot\s*\d+)', str(wid), re.IGNORECASE)
+                    lot_tag = lot_m.group(1).replace(" ", "").capitalize() if lot_m else ""
+                    lot_num_sort = int(re.findall(r'\d+', lot_tag)[0]) if lot_tag else 999999
+
                     ksr_records.append({
                         "Wafer ID": str(wid).strip(),
                         "Shuttle": shuttle_val,
+                        "Lot_Tag": lot_tag,
+                        "Lot_Sort": lot_num_sort,
                         "Step": step_str,
                         "Step_Label": axis_lbl,
                         "Section": get_section_name(step_str),
@@ -2251,8 +2244,55 @@ with all_tabs[5]:
                         "x_pos": step_to_x_pos(step_str)
                     })
 
-            if ksr_records:
-                df_items = pd.DataFrame(ksr_records)
+    # 組裝右上角小巧的 Shuttle (Lot) 篩選清單 (例如 "T18-C13A (Lot2)" 或 "T18-115A (Lot9)")
+    filter_options = ["All Shuttles (全部)"]
+    opt_to_shuttle = {}
+    if ksr_records:
+        df_tmp_opt = pd.DataFrame(ksr_records).sort_values("Lot_Sort")
+        for sh_name, sh_grp in df_tmp_opt.groupby("Shuttle", sort=False):
+            lots_in_sh = []
+            for lt in sh_grp["Lot_Tag"]:
+                if lt and lt not in lots_in_sh:
+                    lots_in_sh.append(lt)
+            opt_label = f"{sh_name} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_name
+            filter_options.append(opt_label)
+            opt_to_shuttle[opt_label] = sh_name
+
+    # 🎯 頂部三欄式排版：左側狀態圖例 ｜ 中央紅字大標題 ｜ 右上角小巧下拉篩選選單
+    h_col1, h_col2, h_col3 = st.columns([1.6, 4.8, 1.6], vertical_alignment="bottom")
+    with h_col1:
+        st.markdown(
+            '<div class="ksr-legend">'
+            '<span style="color: #009944;">■ 綠: Normal Run</span><br>'
+            '<span style="color: #92278f;">■ 紫: Hold Wafer</span><br>'
+            '<span style="color: #d9534f;">■ 紅: 報廢 (SCRP)</span>'
+            '</div>',
+            unsafe_allow_html=True
+        )
+    with h_col2:
+        st.markdown('<div class="ksr-title">Wafer in Process by Stage</div>', unsafe_allow_html=True)
+    with h_col3:
+        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+        selected_ksr_opt = st.selectbox(
+            "ksr_shuttle_filter",
+            options=filter_options,
+            index=0,
+            label_visibility="collapsed"
+        )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="ksr-divider"></div>', unsafe_allow_html=True)
+
+    if not df_ksr.empty:
+        if has_wafer_col:
+            # 依右上角下拉選單過濾要顯示的 Shuttle
+            filtered_ksr_records = ksr_records
+            if selected_ksr_opt in opt_to_shuttle:
+                target_sh = opt_to_shuttle[selected_ksr_opt]
+                filtered_ksr_records = [r for r in ksr_records if r["Shuttle"] == target_sh]
+
+            if filtered_ksr_records:
+                df_items = pd.DataFrame(filtered_ksr_records)
 
                 step_totals = []
                 for (step_s, step_lbl, x_p, sec_s), grp in df_items.groupby(["Step", "Step_Label", "x_pos", "Section"], sort=False):
@@ -2313,7 +2353,7 @@ with all_tabs[5]:
                     ("92", B_POS[92]),
                 ]
 
-                # 1. 站點 X 座標防碰撞微調：同一區間內若相鄰站點過近 (如 81, 82)，自動推開保持至少 14px 間距
+                # 1. 站點 X 座標防碰撞微調
                 raw_records = df_totals.to_dict("records")
                 min_bar_gap = 14.0
                 bar_w = 9.0
@@ -2336,7 +2376,7 @@ with all_tabs[5]:
                             if grp_recs[idx_g + 1]["draw_px"] - grp_recs[idx_g]["draw_px"] < min_bar_gap:
                                 grp_recs[idx_g]["draw_px"] = max(left_lim, grp_recs[idx_g + 1]["draw_px"] - min_bar_gap)
 
-                # 2. 計算底部 Step No. 上下交錯層級：若相鄰文字距離 < 24px，自動切換到第 2 層並加長引線
+                # 2. 計算底部 Step No. 上下交錯層級
                 last_tier_px = [-999.0, -999.0]
                 for r in raw_records:
                     px = r["draw_px"]
@@ -2358,7 +2398,6 @@ with all_tabs[5]:
                     '</defs>'
                 )
 
-                # 3. 灰色區間邊界數字：將避讓距離放寬至 22px，避免 67 與灰色 68 貼太近
                 active_px_list = [r["draw_px"] for r in raw_records]
                 for b_lbl, bx in boundaries:
                     px = to_px_x(bx)
@@ -2424,7 +2463,6 @@ with all_tabs[5]:
                         svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 43:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
                         hit_bot_y = base_y + 48.0
 
-                    # 4. 動態計算不重疊的滑鼠感應區寬度，讓相鄰站點如 81 與 82 都能精準各自觸發 Tooltip
                     left_half = 13.0
                     right_half = 13.0
                     if idx_r > 0:
@@ -2560,7 +2598,7 @@ with all_tabs[5]:
 
                 st.markdown(ksr_interactive_html, unsafe_allow_html=True)
             else:
-                st.info("目前產線上沒有任何在製中 (WIP) 的晶圓可供繪製圖表。")
+                st.info("目前所選的篩選條件下，產線沒有任何在製中 (WIP) 的晶圓。")
         else:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
     else:
