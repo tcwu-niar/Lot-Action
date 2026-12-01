@@ -6,6 +6,7 @@ import time
 import re
 import concurrent.futures
 import html as html_lib
+from io import StringIO
 
 # =========================================================================
 # 1. 系統全域基礎配置、RWD 響應式樣式與資料載入
@@ -172,30 +173,64 @@ def gas_safe_step(val):
     except:
         return s
 
-@st.cache_data(ttl=15)
-def fetch_route_data_via_csv(sheet_name="route_template"):
+# 強韌版 Google Sheets 資料下載器：雙端點備援 + 自動重試 + 絕不快取錯誤空表
+@st.cache_data(ttl=20, show_spinner=False)
+def _download_sheet_from_google(sheet_name="route_template"):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    enc_sheet = requests.utils.quote(sheet_name)
+    # 優先使用 gviz 依分頁名稱精準抓取，即使調整工作表順序也不怕；母表額外附帶 export gid=0 雙重備援
+    candidate_urls = [
+        f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={enc_sheet}",
+    ]
     if sheet_name == "route_template":
-        csv_url = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0"
-    else:
-        csv_url = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={sheet_name}"
-        
+        candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0")
+
+    last_err = ""
+    for url in candidate_urls:
+        for _ in range(2):  # 每個端點最多重試 2 次
+            try:
+                response = requests.get(url, headers=headers, timeout=15)
+                if response.status_code == 200:
+                    # 僅檢查前 300 字元是否為 HTML 登入頁，避免被儲存格內的文字誤觸攔截
+                    head_sample = response.text[:300].lstrip().lower()
+                    if head_sample.startswith("<!doctype html") or head_sample.startswith("<html"):
+                        last_err = "試算表共用權限受阻（回傳了 Google 登入頁），請確認試算表權限設為「知道連結的任何人皆可檢視」"
+                        break
+                    
+                    df_data = pd.read_csv(StringIO(response.text), dtype=str)
+                    if df_data.empty and len(df_data.columns) <= 1:
+                        last_err = f"分頁 `{sheet_name}` 目前無資料或分頁名稱不符"
+                        continue
+
+                    df_data.columns = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
+                    df_data = df_data.fillna("")
+                    for col in df_data.columns:
+                        df_data[col] = df_data[col].astype(str).str.strip()
+                        df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
+                    return df_data
+                else:
+                    last_err = f"Google 伺服器回傳 HTTP {response.status_code}"
+            except Exception as e:
+                last_err = f"網路連線逾時或異常 ({e})"
+            time.sleep(0.5)
+
+    # 拋出例外以確保 @st.cache_data 不會把失敗的空表格快取起來
+    raise RuntimeError(last_err)
+
+def fetch_route_data_via_csv(sheet_name="route_template"):
+    backup_key = f"_last_good_df_{sheet_name}"
     try:
-        response = requests.get(csv_url, timeout=8)
-        if response.status_code == 200:
-            if "<html" in response.text.lower() or "<doctype" in response.text.lower():
-                return pd.DataFrame(), "權限受阻，請確保試算表已開啟連結共用"
-            from io import StringIO
-            df_data = pd.read_csv(StringIO(response.text), dtype=str)
-            df_data.columns = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
-            df_data = df_data.fillna("")
-            for col in df_data.columns:
-                df_data[col] = df_data[col].astype(str).str.strip()
-                df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
-            return df_data, "Connected"
-        else:
-            return pd.DataFrame(), f"HTTP {response.status_code}"
+        df = _download_sheet_from_google(sheet_name)
+        st.session_state[backup_key] = df
+        return df, "Connected"
     except Exception as e:
-        return pd.DataFrame(), str(e)
+        err_msg = str(e)
+        # 若雲端瞬間網路抖動，自動使用最近一次成功讀取的快取資料，避免畫面突然全空
+        if backup_key in st.session_state and not st.session_state[backup_key].empty:
+            return st.session_state[backup_key], f"Cached ({err_msg})"
+        return pd.DataFrame(), err_msg
 
 def build_log_hold_note_map(df_logs):
     hold_map = {}
@@ -217,7 +252,6 @@ def build_log_hold_note_map(df_logs):
                 hold_map.pop(k, None)
     return hold_map
 
-# 相容各版本 Streamlit 的 Dialog 裝飾器（支援 on_dismiss="rerun" 自動觸發關閉重置）
 def make_auto_dismiss_dialog(title, width="large"):
     try:
         return st.dialog(title, width=width, on_dismiss="rerun")
@@ -786,7 +820,6 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_ts_no}`")
     st.caption("*(💡 This Wafer ID has been synced to the Wafer History tab)*")
     
-    # 預先讀取母表與紀錄表，供頂端 Hold Note 警示框與下方歷史表共用
     df_route_hist, _ = fetch_route_data_via_csv("route_template")
     df_logs_hist, _ = fetch_route_data_via_csv("wafer_status")
     hold_map_hist = build_log_hold_note_map(df_logs_hist) if not df_logs_hist.empty else {}
@@ -796,13 +829,12 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     is_held = (current_status == "HOLD")
     is_scrap = (current_status == "SCRP")
     
-    # 智慧抓取 Hold Note（優先抓母表欄位，若空則從 wafer_status 歷史紀錄補齊）
     hn_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() == "hold note"), "Hold Note")
     active_hold_note = str(target_row_dict.get(hn_key, "")).strip()
     if not active_hold_note:
         active_hold_note = hold_map_hist.get((str(tw_id).strip().upper(), safe_ts_no), "")
 
-    # 🎯 在彈出視窗頂端醒目顯示 Hold Note（以及 Scrap 備註）
+    # 在彈出視窗頂端醒目顯示 Hold Note（以及 Scrap 備註）
     if is_scrap:
         if active_hold_note:
             st.error(f"This wafer is currently SCRAPPED.\n\n**Scrap Note:** {active_hold_note}")
@@ -1068,7 +1100,6 @@ all_tabs = st.tabs([
 with all_tabs[0]:
     st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.5rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
     
-    # 若彈出視窗剛被關閉（未送出直接按 ESC / X / 點外圍），立即遞增表格版本號以自動清除勾選
     if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
         st.session_state.ongoing_dialog_open = False
         old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
@@ -1316,7 +1347,6 @@ with all_tabs[0]:
                 display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe"]]
                 hold_flags = df_wip["_is_hold"].tolist()
 
-                # Hold 狀態的晶圓整列顯示淺紅色底色 (#f8d7da)
                 def style_ongoing_rows(row):
                     if hold_flags[row.name]:
                         return ['background-color: #f8d7da; color: #721c24; font-weight: bold; text-align: center;'] * len(row)
@@ -1354,6 +1384,11 @@ with all_tabs[0]:
                 st.info("No Ongoing Wafers at this moment.")
         else:
             st.warning("⚠️ Wafer ID column not found in database.")
+    else:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_ongoing_btn"):
+            st.cache_data.clear()
+            st.rerun()
 
 # =========================================================================
 # 📜 頁籤 2: Wafer History
@@ -1448,7 +1483,9 @@ with all_tabs[1]:
     df_route, route_status = fetch_route_data_via_csv("route_template")
     df_logs, log_status = fetch_route_data_via_csv("wafer_status")
     
-    if search_id and not df_route.empty and not df_logs.empty:
+    if df_route.empty:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{route_status}")
+    elif search_id:
         wafer_col_list = [c for c in df_route.columns if "Wafer" in c or "wafer" in c]
         if wafer_col_list:
             actual_string_col = wafer_col_list[0]
@@ -1464,7 +1501,7 @@ with all_tabs[1]:
 
             original_display_route = display_route.copy()
             hn_col_main = next((c for c in display_route.columns if str(c).strip().lower() == "hold note"), None)
-            if hn_col_main:
+            if hn_col_main and not df_logs.empty:
                 hold_map_main = build_log_hold_note_map(df_logs)
                 wid_upper = str(search_id).strip().upper()
                 for idx, r in display_route.iterrows():
@@ -1550,9 +1587,13 @@ with all_tabs[1]:
                 if hc2.button("Edit Data", use_container_width=True, type="secondary"):
                     show_history_edit_dialog(search_id, target_step_no, target_row_data)
                 
-                log_wafer_col = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c][0]
-                clean_log_steps = df_logs["Step"].apply(clean_step)
-                step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
+                step_logs = pd.DataFrame()
+                if not df_logs.empty:
+                    log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c]
+                    if log_wafer_cols and "Step" in df_logs.columns:
+                        log_wafer_col = log_wafer_cols[0]
+                        clean_log_steps = df_logs["Step"].apply(clean_step)
+                        step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
                 
                 mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
                 result_html = ""
@@ -1594,6 +1635,8 @@ with all_tabs[1]:
                         st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-width: 100%; max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
                     elif mother_result_val:
                         st.markdown(f"**Saved Result Record:** {mother_result_val}")
+        else:
+            st.warning(f"找不到 Wafer ID `{search_id}` 的歷史資料。")
     else:
         st.info("請先於上方搜尋欄輸入特定 Wafer ID 並從表格中選擇特定站點。")
 
@@ -1835,7 +1878,10 @@ with all_tabs[3]:
         else:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
     else:
-        st.info("💡 目前雲端母表尚無資料。")
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status_bank}")
+        if st.button("🔄 清除快取並重新連線", key="retry_bank_btn"):
+            st.cache_data.clear()
+            st.rerun()
 
 # =========================================================================
 # 📊 頁籤 5: Wafer Overview
@@ -2040,6 +2086,11 @@ with all_tabs[4]:
                 
         else:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
+    else:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_overview_btn"):
+            st.cache_data.clear()
+            st.rerun()
 
 # =========================================================================
 # 📈 頁籤 6: Key Stage Report (KSR)
@@ -2058,7 +2109,7 @@ with all_tabs[5]:
         unsafe_allow_html=True
     )
 
-    df_ksr, _ = fetch_route_data_via_csv("route_template")
+    df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
     df_ksr_logs, _ = fetch_route_data_via_csv("wafer_status")
     
     if not df_ksr.empty:
@@ -2451,4 +2502,7 @@ with all_tabs[5]:
         else:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
     else:
-        st.info("💡 目前雲端母表尚無資料。")
+        st.error(f"⚠️ 無法連線讀取雲端母表：{ksr_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_ksr_btn"):
+            st.cache_data.clear()
+            st.rerun()
