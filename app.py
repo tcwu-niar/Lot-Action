@@ -6,6 +6,7 @@ import time
 import re
 import concurrent.futures
 import html as html_lib
+from io import StringIO
 
 # =========================================================================
 # 1. 系統全域基礎配置、RWD 響應式樣式與資料載入
@@ -172,30 +173,60 @@ def gas_safe_step(val):
     except:
         return s
 
-@st.cache_data(ttl=15)
-def fetch_route_data_via_csv(sheet_name="route_template"):
+# 強韌版 Google Sheets 資料下載器：雙端點備援 + 自動重試 + 絕不快取錯誤空表
+@st.cache_data(ttl=20, show_spinner=False)
+def _download_sheet_from_google(sheet_name="route_template"):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    enc_sheet = requests.utils.quote(sheet_name)
+    candidate_urls = [
+        f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={enc_sheet}",
+    ]
     if sheet_name == "route_template":
-        csv_url = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0"
-    else:
-        csv_url = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={sheet_name}"
-        
+        candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0")
+
+    last_err = ""
+    for url in candidate_urls:
+        for _ in range(2):
+            try:
+                response = requests.get(url, headers=headers, timeout=15)
+                if response.status_code == 200:
+                    head_sample = response.text[:300].lstrip().lower()
+                    if head_sample.startswith("<!doctype html") or head_sample.startswith("<html"):
+                        last_err = "試算表共用權限受阻（回傳了 Google 登入頁），請確認試算表權限設為「知道連結的任何人皆可檢視」"
+                        break
+                    
+                    df_data = pd.read_csv(StringIO(response.text), dtype=str)
+                    if df_data.empty and len(df_data.columns) <= 1:
+                        last_err = f"分頁 `{sheet_name}` 目前無資料或分頁名稱不符"
+                        continue
+
+                    df_data.columns = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
+                    df_data = df_data.fillna("")
+                    for col in df_data.columns:
+                        df_data[col] = df_data[col].astype(str).str.strip()
+                        df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
+                    return df_data
+                else:
+                    last_err = f"Google 伺服器回傳 HTTP {response.status_code}"
+            except Exception as e:
+                last_err = f"網路連線逾時或異常 ({e})"
+            time.sleep(0.5)
+
+    raise RuntimeError(last_err)
+
+def fetch_route_data_via_csv(sheet_name="route_template"):
+    backup_key = f"_last_good_df_{sheet_name}"
     try:
-        response = requests.get(csv_url, timeout=8)
-        if response.status_code == 200:
-            if "<html" in response.text.lower() or "<doctype" in response.text.lower():
-                return pd.DataFrame(), "權限受阻，請確保試算表已開啟連結共用"
-            from io import StringIO
-            df_data = pd.read_csv(StringIO(response.text), dtype=str)
-            df_data.columns = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
-            df_data = df_data.fillna("")
-            for col in df_data.columns:
-                df_data[col] = df_data[col].astype(str).str.strip()
-                df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
-            return df_data, "Connected"
-        else:
-            return pd.DataFrame(), f"HTTP {response.status_code}"
+        df = _download_sheet_from_google(sheet_name)
+        st.session_state[backup_key] = df
+        return df, "Connected"
     except Exception as e:
-        return pd.DataFrame(), str(e)
+        err_msg = str(e)
+        if backup_key in st.session_state and not st.session_state[backup_key].empty:
+            return st.session_state[backup_key], f"Cached ({err_msg})"
+        return pd.DataFrame(), err_msg
 
 def build_log_hold_note_map(df_logs):
     hold_map = {}
@@ -217,7 +248,6 @@ def build_log_hold_note_map(df_logs):
                 hold_map.pop(k, None)
     return hold_map
 
-# 相容各版本 Streamlit 的 Dialog 裝飾器（支援 on_dismiss="rerun" 自動觸發關閉重置）
 def make_auto_dismiss_dialog(title, width="large"):
     try:
         return st.dialog(title, width=width, on_dismiss="rerun")
@@ -786,7 +816,6 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_ts_no}`")
     st.caption("*(💡 This Wafer ID has been synced to the Wafer History tab)*")
     
-    # 預先讀取母表與紀錄表，供頂端 Hold Note 警示框與下方歷史表共用
     df_route_hist, _ = fetch_route_data_via_csv("route_template")
     df_logs_hist, _ = fetch_route_data_via_csv("wafer_status")
     hold_map_hist = build_log_hold_note_map(df_logs_hist) if not df_logs_hist.empty else {}
@@ -796,13 +825,12 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     is_held = (current_status == "HOLD")
     is_scrap = (current_status == "SCRP")
     
-    # 智慧抓取 Hold Note（優先抓母表欄位，若空則從 wafer_status 歷史紀錄補齊）
     hn_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() == "hold note"), "Hold Note")
     active_hold_note = str(target_row_dict.get(hn_key, "")).strip()
     if not active_hold_note:
         active_hold_note = hold_map_hist.get((str(tw_id).strip().upper(), safe_ts_no), "")
 
-    # 🎯 在彈出視窗頂端醒目顯示 Hold Note（以及 Scrap 備註）
+    # 在彈出視窗頂端醒目顯示 Hold Note（以及 Scrap 備註）
     if is_scrap:
         if active_hold_note:
             st.error(f"This wafer is currently SCRAPPED.\n\n**Scrap Note:** {active_hold_note}")
@@ -1068,7 +1096,6 @@ all_tabs = st.tabs([
 with all_tabs[0]:
     st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.5rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
     
-    # 若彈出視窗剛被關閉（未送出直接按 ESC / X / 點外圍），立即遞增表格版本號以自動清除勾選
     if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
         st.session_state.ongoing_dialog_open = False
         old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
@@ -1316,7 +1343,6 @@ with all_tabs[0]:
                 display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe"]]
                 hold_flags = df_wip["_is_hold"].tolist()
 
-                # Hold 狀態的晶圓整列顯示淺紅色底色 (#f8d7da)
                 def style_ongoing_rows(row):
                     if hold_flags[row.name]:
                         return ['background-color: #f8d7da; color: #721c24; font-weight: bold; text-align: center;'] * len(row)
@@ -1354,6 +1380,11 @@ with all_tabs[0]:
                 st.info("No Ongoing Wafers at this moment.")
         else:
             st.warning("⚠️ Wafer ID column not found in database.")
+    else:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_ongoing_btn"):
+            st.cache_data.clear()
+            st.rerun()
 
 # =========================================================================
 # 📜 頁籤 2: Wafer History
@@ -1448,7 +1479,9 @@ with all_tabs[1]:
     df_route, route_status = fetch_route_data_via_csv("route_template")
     df_logs, log_status = fetch_route_data_via_csv("wafer_status")
     
-    if search_id and not df_route.empty and not df_logs.empty:
+    if df_route.empty:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{route_status}")
+    elif search_id:
         wafer_col_list = [c for c in df_route.columns if "Wafer" in c or "wafer" in c]
         if wafer_col_list:
             actual_string_col = wafer_col_list[0]
@@ -1464,7 +1497,7 @@ with all_tabs[1]:
 
             original_display_route = display_route.copy()
             hn_col_main = next((c for c in display_route.columns if str(c).strip().lower() == "hold note"), None)
-            if hn_col_main:
+            if hn_col_main and not df_logs.empty:
                 hold_map_main = build_log_hold_note_map(df_logs)
                 wid_upper = str(search_id).strip().upper()
                 for idx, r in display_route.iterrows():
@@ -1550,9 +1583,13 @@ with all_tabs[1]:
                 if hc2.button("Edit Data", use_container_width=True, type="secondary"):
                     show_history_edit_dialog(search_id, target_step_no, target_row_data)
                 
-                log_wafer_col = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c][0]
-                clean_log_steps = df_logs["Step"].apply(clean_step)
-                step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
+                step_logs = pd.DataFrame()
+                if not df_logs.empty:
+                    log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c]
+                    if log_wafer_cols and "Step" in df_logs.columns:
+                        log_wafer_col = log_wafer_cols[0]
+                        clean_log_steps = df_logs["Step"].apply(clean_step)
+                        step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
                 
                 mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
                 result_html = ""
@@ -1594,6 +1631,8 @@ with all_tabs[1]:
                         st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-width: 100%; max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
                     elif mother_result_val:
                         st.markdown(f"**Saved Result Record:** {mother_result_val}")
+        else:
+            st.warning(f"找不到 Wafer ID `{search_id}` 的歷史資料。")
     else:
         st.info("請先於上方搜尋欄輸入特定 Wafer ID 並從表格中選擇特定站點。")
 
@@ -1835,7 +1874,10 @@ with all_tabs[3]:
         else:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
     else:
-        st.info("💡 目前雲端母表尚無資料。")
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status_bank}")
+        if st.button("🔄 清除快取並重新連線", key="retry_bank_btn"):
+            st.cache_data.clear()
+            st.rerun()
 
 # =========================================================================
 # 📊 頁籤 5: Wafer Overview
@@ -2040,9 +2082,14 @@ with all_tabs[4]:
                 
         else:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
+    else:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_overview_btn"):
+            st.cache_data.clear()
+            st.rerun()
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR)
+# 📈 頁籤 6: Key Stage Report (KSR) - 防擠字上下交錯標籤 + 動態感應區 + Process Flow
 # =========================================================================
 with all_tabs[5]:
     st.markdown(
@@ -2058,7 +2105,7 @@ with all_tabs[5]:
         unsafe_allow_html=True
     )
 
-    df_ksr, _ = fetch_route_data_via_csv("route_template")
+    df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
     df_ksr_logs, _ = fetch_route_data_via_csv("wafer_status")
     
     if not df_ksr.empty:
@@ -2220,12 +2267,12 @@ with all_tabs[5]:
                 df_totals = pd.DataFrame(step_totals).sort_values("x_pos")
 
                 svg_w = 1200.0
-                svg_h = 340.0
+                svg_h = 355.0
                 pad_l = 35.0
                 pad_r = 75.0
-                base_y = 265.0
+                base_y = 260.0
                 sec_y = 52.0
-                max_bar_area_h = 165.0
+                max_bar_area_h = 160.0
 
                 def to_px_x(vx):
                     return pad_l + (vx / 100.0) * (svg_w - pad_l - pad_r)
@@ -2242,6 +2289,15 @@ with all_tabs[5]:
                     ("sec_bump", "Bumping Section", B_POS[69], B_POS[88]),
                     ("sec_dicing", "Dicing", B_POS[88], B_POS[92]),
                 ]
+                sec_bounds_map = {
+                    "W2W Bonding": (B_POS[1], B_POS[27]),
+                    "Grinding": (B_POS[27], B_POS[37]),
+                    "TSV Etch Section": (B_POS[37], B_POS[61]),
+                    "TSV Cu ECP": (B_POS[61], B_POS[68]),
+                    "Cu Pad (RDL)": (B_POS[68], B_POS[69]),
+                    "Bumping Section": (B_POS[69], B_POS[88]),
+                    "Dicing": (B_POS[88], B_POS[92]),
+                }
                 boundaries = [
                     ("1", B_POS[1]),
                     ("27", B_POS[27]),
@@ -2253,6 +2309,41 @@ with all_tabs[5]:
                     ("92", B_POS[92]),
                 ]
 
+                # 1. 站點 X 座標防碰撞微調：同一區間內若相鄰站點過近 (如 81, 82)，自動推開保持至少 14px 間距
+                raw_records = df_totals.to_dict("records")
+                min_bar_gap = 14.0
+                bar_w = 9.0
+
+                for r in raw_records:
+                    r["draw_px"] = to_px_x(r["x_pos"])
+
+                for sec_name, (sb1, sb2) in sec_bounds_map.items():
+                    grp_recs = [r for r in raw_records if r["Section"] == sec_name]
+                    if len(grp_recs) <= 1:
+                        continue
+                    left_lim = to_px_x(sb1) + bar_w / 2.0 + 2.0
+                    right_lim = to_px_x(sb2) - bar_w / 2.0 - 2.0
+                    for idx_g in range(1, len(grp_recs)):
+                        if grp_recs[idx_g]["draw_px"] - grp_recs[idx_g - 1]["draw_px"] < min_bar_gap:
+                            grp_recs[idx_g]["draw_px"] = grp_recs[idx_g - 1]["draw_px"] + min_bar_gap
+                    if grp_recs[-1]["draw_px"] > right_lim:
+                        grp_recs[-1]["draw_px"] = right_lim
+                        for idx_g in range(len(grp_recs) - 2, -1, -1):
+                            if grp_recs[idx_g + 1]["draw_px"] - grp_recs[idx_g]["draw_px"] < min_bar_gap:
+                                grp_recs[idx_g]["draw_px"] = max(left_lim, grp_recs[idx_g + 1]["draw_px"] - min_bar_gap)
+
+                # 2. 計算底部 Step No. 上下交錯層級：若相鄰文字距離 < 24px，自動切換到第 2 層並加長引線
+                last_tier_px = [-999.0, -999.0]
+                for r in raw_records:
+                    px = r["draw_px"]
+                    lbl_min_dist = max(24.0, len(str(r["Step_Label"])) * 8.5 + 6.0)
+                    if px - last_tier_px[0] >= lbl_min_dist:
+                        r["lbl_tier"] = 0
+                        last_tier_px[0] = px
+                    else:
+                        r["lbl_tier"] = 1
+                        last_tier_px[1] = px
+
                 svg_parts = []
                 svg_parts.append(
                     f'<svg viewBox="0 0 {svg_w} {svg_h}" style="width: 100%; height: auto; display: block; overflow: visible;">'
@@ -2263,13 +2354,14 @@ with all_tabs[5]:
                     '</defs>'
                 )
 
-                active_px_list = [to_px_x(r["x_pos"]) for _, r in df_totals.iterrows()]
+                # 3. 灰色區間邊界數字：將避讓距離放寬至 22px，避免 67 與灰色 68 貼太近
+                active_px_list = [r["draw_px"] for r in raw_records]
                 for b_lbl, bx in boundaries:
                     px = to_px_x(bx)
-                    svg_parts.append(f'<line x1="{px:.1f}" y1="15" x2="{px:.1f}" y2="{base_y + 42:.1f}" stroke="#dcdcdc" stroke-width="1.5" stroke-dasharray="5,4" />')
-                    if all(abs(px - apx) > 10.0 for apx in active_px_list):
+                    svg_parts.append(f'<line x1="{px:.1f}" y1="15" x2="{px:.1f}" y2="{base_y + 52:.1f}" stroke="#dcdcdc" stroke-width="1.5" stroke-dasharray="5,4" />')
+                    if all(abs(px - apx) > 22.0 for apx in active_px_list):
                         svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y - 6:.1f}" x2="{px:.1f}" y2="{base_y + 6:.1f}" stroke="#999999" stroke-width="1.5" />')
-                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 24:.1f}" text-anchor="middle" font-size="13" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
+                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
 
                 sec_click_labels = []
                 for s_id, s_name, sx1, sx2 in sections_meta:
@@ -2290,14 +2382,13 @@ with all_tabs[5]:
                 axis_end_x = svg_w - pad_r + 18.0
                 svg_parts.append(f'<line x1="{pad_l - 15:.1f}" y1="{base_y:.1f}" x2="{axis_end_x:.1f}" y2="{base_y:.1f}" stroke="#000000" stroke-width="2" marker-end="url(#ksr-axis-r)" />')
                 svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y - 10:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">片數</text>')
-                svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y + 24:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">Step</text>')
+                svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y + 23:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">Step</text>')
 
-                bar_w = 10.0
                 overlay_divs = []
                 status_order = {"Normal Run": 0, "Hold Wafer": 1, "Scrap (報廢)": 2}
 
-                for _, s_row in df_totals.iterrows():
-                    px = to_px_x(s_row["x_pos"])
+                for idx_r, s_row in enumerate(raw_records):
+                    px = s_row["draw_px"]
                     items_sorted = sorted(s_row["items"], key=lambda x: status_order.get(x["Status"], 9))
                     
                     curr_bottom_y = base_y
@@ -2317,14 +2408,32 @@ with all_tabs[5]:
                     total_cnt = int(s_row["Total"])
                     top_bar_y = base_y - total_cnt * unit_h
 
-                    svg_parts.append(f'<text x="{px:.1f}" y="{top_bar_y - 8:.1f}" text-anchor="middle" font-size="15" font-weight="bold" fill="#000000" font-family="sans-serif">{total_cnt}</text>')
-                    svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 7:.1f}" stroke="#000000" stroke-width="2" />')
-                    svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 24:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
+                    svg_parts.append(f'<text x="{px:.1f}" y="{top_bar_y - 8:.1f}" text-anchor="middle" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">{total_cnt}</text>')
 
-                    left_pct = (px / svg_w) * 100.0
+                    if s_row["lbl_tier"] == 0:
+                        svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 7:.1f}" stroke="#000000" stroke-width="2" />')
+                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
+                        hit_bot_y = base_y + 30.0
+                    else:
+                        svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 27:.1f}" stroke="#555555" stroke-width="1.3" />')
+                        svg_parts.append(f'<circle cx="{px:.1f}" cy="{base_y + 27:.1f}" r="2" fill="#555555" />')
+                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 43:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
+                        hit_bot_y = base_y + 48.0
+
+                    # 4. 動態計算不重疊的滑鼠感應區寬度，讓相鄰站點如 81 與 82 都能精準各自觸發 Tooltip
+                    left_half = 13.0
+                    right_half = 13.0
+                    if idx_r > 0:
+                        left_half = min(left_half, (px - raw_records[idx_r - 1]["draw_px"]) / 2.0)
+                    if idx_r < len(raw_records) - 1:
+                        right_half = min(right_half, (raw_records[idx_r + 1]["draw_px"] - px) / 2.0)
+                    hit_left_pct = ((px - left_half) / svg_w) * 100.0
+                    hit_w_pct = ((left_half + right_half) / svg_w) * 100.0
                     top_pct = ((top_bar_y - 18.0) / svg_h) * 100.0
-                    height_pct = (((base_y + 28.0) - (top_bar_y - 18.0)) / svg_h) * 100.0
-                    tip_pos_style = "right: 0; transform: translateX(0);" if left_pct > 80 else ("left: 0; transform: translateX(0);" if left_pct < 20 else "left: 50%; transform: translateX(-50%);")
+                    height_pct = ((hit_bot_y - (top_bar_y - 18.0)) / svg_h) * 100.0
+
+                    center_pct = (px / svg_w) * 100.0
+                    tip_pos_style = "right: 0; transform: translateX(0);" if center_pct > 80 else ("left: 0; transform: translateX(0);" if center_pct < 20 else "left: 50%; transform: translateX(-50%);")
 
                     wafer_lines_list = []
                     for it in items_sorted:
@@ -2342,7 +2451,7 @@ with all_tabs[5]:
                     desc_txt = html_lib.escape(s_row["Desc"])
 
                     overlay_divs.append(
-                        f'<div class="ksr-hit" tabindex="0" style="left: calc({left_pct:.2f}% - 14px); top: {top_pct:.2f}%; height: {height_pct:.2f}%;">'
+                        f'<div class="ksr-hit" tabindex="0" style="left: {hit_left_pct:.2f}%; width: {hit_w_pct:.2f}%; top: {top_pct:.2f}%; height: {height_pct:.2f}%;">'
                         f'<div class="ksr-tip" style="{tip_pos_style}">'
                         f'<div style="font-weight: bold; font-size: 13px; color: #ffd43b; border-bottom: 1px solid #495057; padding-bottom: 4px; margin-bottom: 4px;">'
                         f'Step {html_lib.escape(s_row["Display_Step"])} ｜ {html_lib.escape(s_row["Section"])} ({total_cnt} 片)'
@@ -2406,7 +2515,7 @@ with all_tabs[5]:
                     '#pf_rad_sec_dicing:checked ~ .ksr-wrap .hit-open-sec_dicing { display: none; }'
                     '#pf_rad_sec_dicing:checked ~ .ksr-wrap .hit-close-sec_dicing { display: block; background: rgba(13, 110, 253, 0.12); }'
                     '#pf_rad_sec_dicing:checked ~ .ksr-wrap .sec-svg-txt-sec_dicing { fill: #0d6efd !important; font-weight: bold; }'
-                    '.ksr-hit { position: absolute; width: 28px; cursor: pointer; z-index: 10; outline: none; -webkit-tap-highlight-color: transparent; }'
+                    '.ksr-hit { position: absolute; cursor: pointer; z-index: 10; outline: none; -webkit-tap-highlight-color: transparent; }'
                     '.ksr-hit:hover, .ksr-hit:focus, .ksr-hit:active { background: rgba(13, 110, 253, 0.1); border-radius: 4px; }'
                     '.ksr-tip { display: none; position: absolute; bottom: 102%; min-width: 220px; max-width: 340px; background: rgba(33, 37, 41, 0.96); color: #ffffff; padding: 10px 14px; border-radius: 6px; font-size: 12.5px; white-space: nowrap; z-index: 999; box-shadow: 0 4px 14px rgba(0,0,0,0.25); pointer-events: none; line-height: 1.45; }'
                     '.ksr-hit:hover .ksr-tip, .ksr-hit:focus .ksr-tip, .ksr-hit:active .ksr-tip { display: block; }'
@@ -2451,4 +2560,7 @@ with all_tabs[5]:
         else:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
     else:
-        st.info("💡 目前雲端母表尚無資料。")
+        st.error(f"⚠️ 無法連線讀取雲端母表：{ksr_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_ksr_btn"):
+            st.cache_data.clear()
+            st.rerun()
