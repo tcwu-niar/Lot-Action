@@ -173,24 +173,29 @@ def gas_safe_step(val):
     except:
         return s
 
-# 強韌版 Google Sheets 資料下載器：雙端點備援 + 自動重試 + 絕不快取錯誤空表
-@st.cache_data(ttl=20, show_spinner=False)
+# 🎯 修正版 Google Sheets 下載器：
+# 母表 route_template 強制使用 /export?format=csv&gid=0，保留混合欄位的 "BANK"、"HOLD"、"SCRP" 原始文字不被 gviz 清空！
+@st.cache_data(ttl=25, show_spinner=False)
 def _download_sheet_from_google(sheet_name="route_template"):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
     enc_sheet = requests.utils.quote(sheet_name)
-    candidate_urls = [
-        f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={enc_sheet}",
-    ]
     if sheet_name == "route_template":
-        candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0")
+        # 絕對優先走原生 export，避免 gviz 把日期欄內的 BANK / HOLD / SCRP 當成非日期型態而清空
+        candidate_urls = [
+            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0"
+        ]
+    else:
+        candidate_urls = [
+            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={enc_sheet}"
+        ]
 
     last_err = ""
     for url in candidate_urls:
         for _ in range(2):
             try:
-                response = requests.get(url, headers=headers, timeout=15)
+                response = requests.get(url, headers=headers, timeout=25)
                 if response.status_code == 200:
                     head_sample = response.text[:300].lstrip().lower()
                     if head_sample.startswith("<!doctype html") or head_sample.startswith("<html"):
@@ -212,7 +217,7 @@ def _download_sheet_from_google(sheet_name="route_template"):
                     last_err = f"Google 伺服器回傳 HTTP {response.status_code}"
             except Exception as e:
                 last_err = f"網路連線逾時或異常 ({e})"
-            time.sleep(0.5)
+            time.sleep(0.6)
 
     raise RuntimeError(last_err)
 
@@ -830,7 +835,6 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     if not active_hold_note:
         active_hold_note = hold_map_hist.get((str(tw_id).strip().upper(), safe_ts_no), "")
 
-    # 在彈出視窗頂端醒目顯示 Hold Note（以及 Scrap 備註）
     if is_scrap:
         if active_hold_note:
             st.error(f"This wafer is currently SCRAPPED.\n\n**Scrap Note:** {active_hold_note}")
