@@ -17,7 +17,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# 全域 RWD 響應式 CSS + 消除表格重繪殘影樣式 + KSR 右上角小巧下拉選單樣式
+# 全域 RWD 響應式 CSS + 消除表格重繪殘影樣式 + 小巧下拉選單樣式
 st.markdown("""
 <style>
 div[data-baseweb="tab-list"] {
@@ -66,8 +66,9 @@ div[data-baseweb="tab-list"] button {
     margin-bottom: 16px;
 }
 
-/* 縮小 KSR 右上角下拉式選單尺寸 */
+/* 縮小 KSR 與 Bank Wafers 右上角下拉式選單尺寸 */
 div[data-testid="stSelectbox"]:has(input[aria-label="ksr_shuttle_filter"]) div[data-baseweb="select"] > div,
+div[data-testid="stSelectbox"]:has(input[aria-label="bank_shuttle_filter"]) div[data-baseweb="select"] > div,
 .ksr-compact-filter div[data-baseweb="select"] > div {
     min-height: 32px !important;
     height: 32px !important;
@@ -1088,10 +1089,19 @@ all_tabs = st.tabs([
 ])
 
 # =========================================================================
-# 🔍 頁籤 1: Ongoing Wafer 
+# 🔍 頁籤 1: Ongoing Wafer (含右上角 Refresh Data 按鈕與 Hold Note 欄位)
 # =========================================================================
 with all_tabs[0]:
-    st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.5rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
+    og_h1, og_h2 = st.columns([3, 1], vertical_alignment="center")
+    with og_h1:
+        st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.2rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
+    with og_h2:
+        if st.button("Refresh Data", use_container_width=True, key="ongoing_refresh"):
+            st.cache_data.clear()
+            old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+            st.session_state.ongoing_table_ver += 1
+            st.session_state.pop(old_key, None)
+            st.rerun()
     
     if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
         st.session_state.ongoing_dialog_open = False
@@ -1226,6 +1236,8 @@ with all_tabs[0]:
                 st.rerun()
 
     df_route, conn_status = fetch_route_data_via_csv("route_template")
+    df_ongoing_logs, _ = fetch_route_data_via_csv("wafer_status")
+    ongoing_hold_map = build_log_hold_note_map(df_ongoing_logs) if not df_ongoing_logs.empty else {}
     
     if not df_route.empty:
         wafer_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
@@ -1236,6 +1248,7 @@ with all_tabs[0]:
         tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
         recipe_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), "Recipe")
         module_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
+        hold_note_col = next((c for c in df_route.columns if "hold note" in str(c).lower() or "hold_note" in str(c).lower()), "Hold Note")
         
         if wafer_col in df_route.columns:
             def get_lot_number(wid):
@@ -1288,6 +1301,13 @@ with all_tabs[0]:
                     raw_step = clean_step(active_row.get(step_col, ""))
                     active_fco = str(active_row.get(fco_col, "")).strip().upper()
                     
+                    # 智慧撈取 Hold Note（優先讀取母表，若為空則從歷史紀錄補齊）
+                    s_hold_note = ""
+                    if active_fco in ["HOLD", "SCRP"]:
+                        s_hold_note = str(active_row.get(hold_note_col, "")).strip()
+                        if not s_hold_note:
+                            s_hold_note = ongoing_hold_map.get((str(wid).strip().upper(), raw_step), "")
+                    
                     sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
                     has_sub_route = len(sub_steps) > 0
                     
@@ -1329,6 +1349,7 @@ with all_tabs[0]:
                         "Step Description": s_desc,
                         "Process Tool": s_tool,
                         "Recipe": s_recipe,
+                        "Hold Note": s_hold_note,
                         "_is_hold": (active_fco == "HOLD"),
                         "_raw_step": raw_step,
                         "_avail_steps": [clean_step(x) for x in w_group[step_col].tolist()],
@@ -1337,7 +1358,7 @@ with all_tabs[0]:
             
             if wip_data_list:
                 df_wip = pd.DataFrame(wip_data_list)
-                display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe"]]
+                display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe", "Hold Note"]]
                 hold_flags = df_wip["_is_hold"].tolist()
 
                 def style_ongoing_rows(row):
@@ -1675,11 +1696,9 @@ with all_tabs[2]:
             st.error(f"Failed to parse file: {str(e)}")
 
 # =========================================================================
-# 📦 頁籤 4: Bank Wafers 
+# 📦 頁籤 4: Bank Wafers (含右上角小巧 Shuttle(Lot) 篩選選單，僅篩選上方 Bank 表格)
 # =========================================================================
 with all_tabs[3]:
-    st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
-
     df_route_bank, conn_status_bank = fetch_route_data_via_csv("route_template")
     
     if not df_route_bank.empty:
@@ -1730,9 +1749,18 @@ with all_tabs[3]:
                             
                 if is_banked:
                     first_row = w_group.iloc[0]
+                    sh_val = str(first_row.get(shuttle_col, "")).strip()
+                    sh_disp = sh_val if sh_val else "No Shuttle"
+                    lot_m = re.search(r'(lot\s*\d+)', str(wid), re.IGNORECASE)
+                    lot_tag = lot_m.group(1).replace(" ", "").capitalize() if lot_m else ""
+                    lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if lot_tag else 999999
+
                     banked_wafers.append({
                         "Select": False, 
-                        "Shuttle Name": str(first_row.get(shuttle_col, "")), 
+                        "Shuttle Name": sh_val, 
+                        "_Shuttle_Key": sh_disp,
+                        "_Lot_Tag": lot_tag,
+                        "_Lot_Sort": lot_sort,
                         "Owner": rep_owner, 
                         "團隊": rep_team, 
                         "ID (Wafer)": str(wid).strip(),
@@ -1740,19 +1768,54 @@ with all_tabs[3]:
                         "_Raw_Step": bank_step_no, 
                         "備註": bank_comment
                     })
-                    
+
+            # 建立右上角 Shuttle (Lot) 篩選清單 (與 KSR 完全一致的格式)
+            bank_filter_options = ["All Shuttles (全部)"]
+            bank_opt_to_shuttle = {}
             if banked_wafers:
-                df_bank = pd.DataFrame(banked_wafers)
+                df_b_opt = pd.DataFrame(banked_wafers).sort_values("_Lot_Sort")
+                for sh_k, sh_grp in df_b_opt.groupby("_Shuttle_Key", sort=False):
+                    lots_in_sh = []
+                    for lt in sh_grp["_Lot_Tag"]:
+                        if lt and lt not in lots_in_sh:
+                            lots_in_sh.append(lt)
+                    opt_lbl = f"{sh_k} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_k
+                    bank_filter_options.append(opt_lbl)
+                    bank_opt_to_shuttle[opt_lbl] = sh_k
+
+            # 頂部標題列與右上角小巧篩選選單
+            bk_h1, bk_h2 = st.columns([6.4, 1.6], vertical_alignment="bottom")
+            with bk_h1:
+                st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.3rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
+            with bk_h2:
+                st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+                selected_bank_opt = st.selectbox(
+                    "bank_shuttle_filter",
+                    options=bank_filter_options,
+                    index=0,
+                    label_visibility="collapsed"
+                )
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            # 僅針對上方 Bank Wafers 清單進行篩選，不影響下方 Status 統計表
+            filtered_banked_wafers = banked_wafers
+            if selected_bank_opt in bank_opt_to_shuttle:
+                tgt_bank_sh = bank_opt_to_shuttle[selected_bank_opt]
+                filtered_banked_wafers = [bw for bw in banked_wafers if bw["_Shuttle_Key"] == tgt_bank_sh]
+                    
+            if filtered_banked_wafers:
+                df_bank = pd.DataFrame(filtered_banked_wafers)
                 edited_bank_df = st.data_editor(
-                    df_bank.drop(columns=["_Raw_Step"]), 
+                    df_bank.drop(columns=["_Raw_Step", "_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"]), 
                     hide_index=True, 
                     use_container_width=True, 
-                    disabled=["Shuttle Name", "Owner", "團隊", "ID (Wafer)", "Bank 停留站點", "備註"]
+                    disabled=["Shuttle Name", "Owner", "團隊", "ID (Wafer)", "Bank 停留站點", "備註"],
+                    key=f"bank_editor_{selected_bank_opt}"
                 )
                 
                 selected_flags = edited_bank_df["Select"].tolist()
-                selected_wids = [banked_wafers[i]["ID (Wafer)"] for i, flag in enumerate(selected_flags) if flag]
-                selected_steps = [banked_wafers[i]["_Raw_Step"] for i, flag in enumerate(selected_flags) if flag]
+                selected_wids = [filtered_banked_wafers[i]["ID (Wafer)"] for i, flag in enumerate(selected_flags) if flag]
+                selected_steps = [filtered_banked_wafers[i]["_Raw_Step"] for i, flag in enumerate(selected_flags) if flag]
                 
                 if selected_wids:
                     st.markdown("---")
@@ -1792,7 +1855,10 @@ with all_tabs[3]:
                             st.cache_data.clear()
                             st.rerun()
             else:
-                st.success("🎉 目前產線上沒有任何晶圓處於 Bank (入庫) 狀態。")
+                if banked_wafers:
+                    st.info("目前所選的篩選條件下無處於 Bank 狀態的晶圓。")
+                else:
+                    st.success("🎉 目前產線上沒有任何晶圓處於 Bank (入庫) 狀態。")
                 
             st.markdown("---")
             st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Shuttle Wafer Status</div>", unsafe_allow_html=True)
@@ -1869,8 +1935,10 @@ with all_tabs[3]:
                 st.info("尚無有效的 Shuttle 統計資料。")
                 
         else:
+            st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
     else:
+        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
         st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status_bank}")
         if st.button("🔄 清除快取並重新連線", key="retry_bank_btn"):
             st.cache_data.clear()
@@ -1969,7 +2037,6 @@ with all_tabs[4]:
                     sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
                     has_sub_route = len(sub_steps) > 0
                     
-                    # 🎯 若尚未結站出貨 (如 Step 92 Check out Time 為空白/INPR/HOLD)，主進度最高僅顯示 99%
                     max_main_cap = 100 if is_shipped else 99
                     
                     curr_main_val = 0
@@ -1984,7 +2051,6 @@ with all_tabs[4]:
                         if sub_total == 0: sub_total = 24 
                         
                         main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
-                        # 支線最後一站尚未 Check out 時也上限 99%
                         sub_pct = min(int((curr_sub_val / sub_total) * 100), 99)
                         
                         step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
@@ -2150,7 +2216,6 @@ with all_tabs[5]:
         elif m_val < 88: return "Bumping Section"
         else: return "Dicing"
 
-    # 先解析目前在製晶圓，以產生右上角 Shuttle (Lot) 篩選清單
     ksr_records = []
     has_wafer_col = False
 
@@ -2244,7 +2309,6 @@ with all_tabs[5]:
                         "x_pos": step_to_x_pos(step_str)
                     })
 
-    # 組裝右上角小巧的 Shuttle (Lot) 篩選清單 (例如 "T18-C13A (Lot2)" 或 "T18-115A (Lot9)")
     filter_options = ["All Shuttles (全部)"]
     opt_to_shuttle = {}
     if ksr_records:
@@ -2258,7 +2322,6 @@ with all_tabs[5]:
             filter_options.append(opt_label)
             opt_to_shuttle[opt_label] = sh_name
 
-    # 🎯 頂部三欄式排版：左側狀態圖例 ｜ 中央紅字大標題 ｜ 右上角小巧下拉篩選選單
     h_col1, h_col2, h_col3 = st.columns([1.6, 4.8, 1.6], vertical_alignment="bottom")
     with h_col1:
         st.markdown(
@@ -2285,7 +2348,6 @@ with all_tabs[5]:
 
     if not df_ksr.empty:
         if has_wafer_col:
-            # 依右上角下拉選單過濾要顯示的 Shuttle
             filtered_ksr_records = ksr_records
             if selected_ksr_opt in opt_to_shuttle:
                 target_sh = opt_to_shuttle[selected_ksr_opt]
@@ -2353,7 +2415,6 @@ with all_tabs[5]:
                     ("92", B_POS[92]),
                 ]
 
-                # 1. 站點 X 座標防碰撞微調
                 raw_records = df_totals.to_dict("records")
                 min_bar_gap = 14.0
                 bar_w = 9.0
@@ -2376,7 +2437,6 @@ with all_tabs[5]:
                             if grp_recs[idx_g + 1]["draw_px"] - grp_recs[idx_g]["draw_px"] < min_bar_gap:
                                 grp_recs[idx_g]["draw_px"] = max(left_lim, grp_recs[idx_g + 1]["draw_px"] - min_bar_gap)
 
-                # 2. 計算底部 Step No. 上下交錯層級
                 last_tier_px = [-999.0, -999.0]
                 for r in raw_records:
                     px = r["draw_px"]
