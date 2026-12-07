@@ -5,28 +5,149 @@ import datetime
 import time      
 import re
 import concurrent.futures
+import html as html_lib
+from io import StringIO
 
 # =========================================================================
-# 1. 系統全域基礎配置與資料載入
+# 1. 系統全域基礎配置、RWD 響應式樣式與資料載入
 # =========================================================================
-st.set_page_config(layout="wide", page_title="TSRI Lot Tracing System")
+st.set_page_config(
+    layout="wide",
+    page_title="TSRI Lot Tracing System",
+    initial_sidebar_state="collapsed"
+)
+
+# 全域 RWD 響應式 CSS + 消除表格重繪殘影樣式 + 小巧下拉選單樣式
+st.markdown("""
+<style>
+div[data-baseweb="tab-list"] {
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    flex-wrap: nowrap !important;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+    gap: 6px;
+}
+div[data-baseweb="tab-list"] button {
+    white-space: nowrap !important;
+    flex-shrink: 0 !important;
+}
+
+/* 隱藏 Streamlit 切換表格 Key 時瞬間產生的半透明舊元件殘影 */
+[data-stale="true"] {
+    display: none !important;
+}
+
+.rwd-table-scroll {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    margin-top: 8px;
+    margin-bottom: 12px;
+    border-radius: 6px;
+}
+
+.ksr-legend {
+    font-size: 13px;
+    line-height: 1.6;
+    font-weight: bold;
+}
+.ksr-title {
+    font-size: 30px;
+    font-weight: bold;
+    color: #b30000;
+    text-align: center;
+    line-height: 1.2;
+    padding-bottom: 2px;
+}
+.ksr-divider {
+    border-bottom: 3px solid #b8860b;
+    margin-top: 4px;
+    margin-bottom: 16px;
+}
+
+/* 縮小 KSR 與 Bank Wafers 右上角下拉式選單尺寸 */
+div[data-testid="stSelectbox"]:has(input[aria-label="ksr_shuttle_filter"]) div[data-baseweb="select"] > div,
+div[data-testid="stSelectbox"]:has(input[aria-label="bank_shuttle_filter"]) div[data-baseweb="select"] > div,
+.ksr-compact-filter div[data-baseweb="select"] > div {
+    min-height: 32px !important;
+    height: 32px !important;
+    font-size: 13px !important;
+    padding-top: 0px !important;
+    padding-bottom: 0px !important;
+}
+
+.mobile-swipe-hint {
+    display: none;
+    font-size: 12px;
+    color: #6c757d;
+    margin-bottom: 6px;
+}
+
+@media screen and (max-width: 768px) {
+    .block-container {
+        padding-top: 2.2rem !important;
+        padding-left: 0.75rem !important;
+        padding-right: 0.75rem !important;
+        padding-bottom: 2rem !important;
+    }
+    .app-main-title {
+        font-size: 18px !important;
+        padding-top: 0.4rem !important;
+        padding-bottom: 0.5rem !important;
+    }
+    div[role="dialog"] {
+        width: 96vw !important;
+        max-width: 96vw !important;
+        margin: 0 auto !important;
+    }
+    .stButton > button {
+        min-height: 42px !important;
+        font-size: 15px !important;
+    }
+    div[role="radiogroup"] {
+        gap: 8px !important;
+        flex-wrap: wrap !important;
+    }
+    .ksr-title {
+        font-size: 22px;
+        margin: 4px 0;
+    }
+    .ksr-legend {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+        justify-content: center;
+        font-size: 12px;
+    }
+    .ksr-legend br {
+        display: none;
+    }
+    .mobile-swipe-hint {
+        display: block;
+    }
+}
+</style>
+""", unsafe_allow_html=True)
 
 if "search_wafer_id_history" not in st.session_state:
     st.session_state.search_wafer_id_history = ""
 
-if "clear_ongoing_selection" not in st.session_state:
-    st.session_state.clear_ongoing_selection = False
+if "ongoing_table_ver" not in st.session_state:
+    st.session_state.ongoing_table_ver = 0
 
-st.markdown("<div style='font-size: 20px; font-weight: bold; padding-top: 1rem; padding-bottom: 1rem;'>TSRI Lot Tracing System-UAT Enviornment</div>", unsafe_allow_html=True)
+if "ongoing_dialog_open" not in st.session_state:
+    st.session_state.ongoing_dialog_open = False
 
-MY_ORGANIZATION_GAS_URL = "https://script.google.com/macros/s/AKfycbx9pptKpV0dUDtGifGCbQnO33d42eUbbODnjVq_g4yitOviXtq6_8TdMo7VT7HL9dC-6w/exec"
-SPREADSHEET_ID = "1HIcyPgjoHWA3Wgj8gohyEN2s-kF5A6OGEWuR0wDqULU"
+st.markdown("<div class='app-main-title' style='font-size: 20px; font-weight: bold; padding-top: 1rem; padding-bottom: 1rem;'>TSRI Lot Tracing System</div>", unsafe_allow_html=True)
+
+MY_ORGANIZATION_GAS_URL = "https://script.google.com/macros/s/AKfycbxSpHeSlbCyMgn0cH60fh62eM_nYoaCwkSCZF1UJMTeC-3z1wQJ1RVLXge1kvzadmKM/exec"
+SPREADSHEET_ID = "1RQt29KIb4rkVo4A-Y3GouMAezYEBakb1q283d1sgdZU"
 
 def clean_step(val):
     s = str(val).strip()
     if not s or s in ["nan", "NaN", "None"]:
         return ""
-    
     try:
         f_val = float(s)
         if abs(f_val - round(f_val)) < 1e-6:
@@ -38,47 +159,686 @@ def clean_step(val):
             return s[:-2]
         return s
 
-@st.cache_data(ttl=15)
-def fetch_route_data_via_csv(sheet_name="route_template"):
-    if sheet_name == "route_template":
-        csv_url = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0"
-    else:
-        csv_url = f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={sheet_name}"
-        
+def gas_safe_step(val):
+    s = str(val).strip()
     try:
-        response = requests.get(csv_url, timeout=8)
-        if response.status_code == 200:
-            if "<html" in response.text.lower() or "<doctype" in response.text.lower():
-                return pd.DataFrame(), "權限受阻，請確保試算表已開啟連結共用"
-            from io import StringIO
-            df_data = pd.read_csv(StringIO(response.text), dtype=str)
-            df_data.columns = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
-            df_data = df_data.fillna("")
-            for col in df_data.columns:
-                df_data[col] = df_data[col].astype(str).str.strip()
-                df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
-            return df_data, "Connected"
-        else:
-            return pd.DataFrame(), f"HTTP {response.status_code}"
+        f = round(float(s), 2)
+        if f.is_integer():
+            return str(int(f))
+        return str(f)
+    except:
+        return s
+
+# 強韌版 Google Sheets 下載器：母表強制使用 /export?format=csv&gid=0 保留 BANK / HOLD / SCRP 原始文字
+@st.cache_data(ttl=25, show_spinner=False)
+def _download_sheet_from_google(sheet_name="route_template"):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    enc_sheet = requests.utils.quote(sheet_name)
+    if sheet_name == "route_template":
+        candidate_urls = [
+            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0"
+        ]
+    else:
+        candidate_urls = [
+            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={enc_sheet}"
+        ]
+
+    last_err = ""
+    for url in candidate_urls:
+        for _ in range(2):
+            try:
+                response = requests.get(url, headers=headers, timeout=25)
+                if response.status_code == 200:
+                    head_sample = response.text[:300].lstrip().lower()
+                    if head_sample.startswith("<!doctype html") or head_sample.startswith("<html"):
+                        last_err = "試算表共用權限受阻（回傳了 Google 登入頁），請確認試算表權限設為「知道連結的任何人皆可檢視」"
+                        break
+                    
+                    df_data = pd.read_csv(StringIO(response.text), dtype=str)
+                    if df_data.empty and len(df_data.columns) <= 1:
+                        last_err = f"分頁 `{sheet_name}` 目前無資料或分頁名稱不符"
+                        continue
+
+                    df_data.columns = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
+                    df_data = df_data.fillna("")
+                    for col in df_data.columns:
+                        df_data[col] = df_data[col].astype(str).str.strip()
+                        df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
+                    return df_data
+                else:
+                    last_err = f"Google 伺服器回傳 HTTP {response.status_code}"
+            except Exception as e:
+                last_err = f"網路連線逾時或異常 ({e})"
+            time.sleep(0.6)
+
+    raise RuntimeError(last_err)
+
+def fetch_route_data_via_csv(sheet_name="route_template"):
+    backup_key = f"_last_good_df_{sheet_name}"
+    try:
+        df = _download_sheet_from_google(sheet_name)
+        st.session_state[backup_key] = df
+        return df, "Connected"
     except Exception as e:
-        return pd.DataFrame(), str(e)
+        err_msg = str(e)
+        if backup_key in st.session_state and not st.session_state[backup_key].empty:
+            return st.session_state[backup_key], f"Cached ({err_msg})"
+        return pd.DataFrame(), err_msg
+
+def build_log_hold_note_map(df_logs):
+    hold_map = {}
+    if df_logs is None or df_logs.empty:
+        return hold_map
+    lw_cols = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+    ls_col = next((c for c in df_logs.columns if "step" in str(c).lower()), "Step")
+    lh_col = next((c for c in df_logs.columns if "hold note" in str(c).lower()), "Hold Note")
+    la_col = next((c for c in df_logs.columns if "action" in str(c).lower()), "Action")
+    if lw_cols and ls_col in df_logs.columns and lh_col in df_logs.columns:
+        lw_col = lw_cols[0]
+        for _, lrow in df_logs.iterrows():
+            k = (str(lrow.get(lw_col, "")).strip().upper(), clean_step(lrow.get(ls_col, "")))
+            act_v = str(lrow.get(la_col, "")).strip().upper()
+            note_v = str(lrow.get(lh_col, "")).strip()
+            if act_v in ["HOLD", "SCRAP", "SCRP"] and note_v:
+                hold_map[k] = note_v
+            elif act_v in ["UNHOLD", "UNSCRAP"]:
+                hold_map.pop(k, None)
+    return hold_map
+
+def make_auto_dismiss_dialog(title, width="large"):
+    try:
+        return st.dialog(title, width=width, on_dismiss="rerun")
+    except TypeError:
+        return st.dialog(title, width=width)
 
 # =========================================================================
-# 2. 🎯 將所有彈出視窗定義在全域
+# 1.5 純向量無背景 Process Flow SVG 產生器 (W2W 含 POR / BKM 上下雙流程)
+# =========================================================================
+def build_process_flow_svgs():
+    C_SI = "#4A90D9"
+    C_OX = "#92D050"
+    C_M1 = "#BFBFBF"
+    C_GLUE = "#D9D9D9"
+    C_GLASS = "#DDEBF7"
+    C_PR = "#F49AC1"
+    C_LINER = "#FFFF00"
+    C_SEED = "#ED7D31"
+    C_CU = "#FFC000"
+    C_STUD = "#F8CBAD"
+    C_SN = "#BFBFBF"
+    C_TAPE = "#66CCFF"
+    C_BLUE_TXT = "#0000EE"
+
+    def rct(x, y, w, h, fill, sw=1.2, dash=""):
+        d = f' stroke-dasharray="{dash}"' if dash else ""
+        return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" fill="{fill}" stroke="#000" stroke-width="{sw}"{d}/>'
+
+    def poly(pts, fill, sw=1.2):
+        pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
+        return f'<polygon points="{pts_str}" fill="{fill}" stroke="#000" stroke-width="{sw}" stroke-linejoin="miter"/>'
+
+    def txt(x, y, s, sz=10, col="#000", bold=True, rot=0, anchor="middle"):
+        fw = "bold" if bold else "normal"
+        tf = f' transform="rotate({rot} {x:.1f} {y:.1f})"' if rot else ""
+        return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}" dominant-baseline="central" font-size="{sz}" font-weight="{fw}" fill="{col}" font-family="sans-serif"{tf}>{s}</text>'
+
+    def sub_txt(x, y, prefix, sub, suffix, sz=14):
+        return (
+            f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="middle" font-size="{sz}" font-weight="bold" fill="#000" font-family="sans-serif">'
+            f'{prefix}<tspan dy="4" font-size="{int(sz*0.72)}">{sub}</tspan><tspan dy="-4">{suffix}</tspan></text>'
+        )
+
+    def timeline_row(y_line, nodes, x1=45, x2=1145, arr_id="pf-arr"):
+        p = [f'<line x1="{x1}" y1="{y_line}" x2="{x2}" y2="{y_line}" stroke="#000" stroke-width="2.5" marker-end="url(#{arr_id})"/>']
+        for nx, title_html in nodes:
+            p.append(title_html)
+            p.append(f'<circle cx="{nx}" cy="{y_line}" r="11" fill="#fff" stroke="#000" stroke-width="2"/>')
+        return "".join(p)
+
+    def base_stack(cx, y_m1, w=170, has_glass=True):
+        x0 = cx - w / 2.0
+        s = [
+            rct(x0, y_m1, w, 11, C_M1),
+            txt(cx, y_m1 + 5.5, "T18-M1", sz=8.5, col="#fff")
+        ]
+        if has_glass:
+            s.extend([
+                rct(x0, y_m1 + 11, w, 9, C_GLUE),
+                txt(cx, y_m1 + 15.5, "Glue", sz=8, col="#000"),
+                rct(x0, y_m1 + 20, w, 11, C_GLASS),
+                txt(cx, y_m1 + 25.5, "Glass", sz=8.5, col="#000")
+            ])
+        return "".join(s)
+
+    def tsv_pillars_ox_si(cx, y_top, top_ox=True, si_etch=True, bot_ox_etch=True, ox_col_txt="#fff", bot_ox_col="#fff", si_col="#fff"):
+        x0 = cx - 85.0
+        pxs = [x0, x0 + 64.0, x0 + 128.0]
+        vxs = [x0 + 42.0, x0 + 106.0]
+        y_ox1 = y_top
+        y_si = y_top + 14.0
+        y_ox2 = y_si + 38.0
+        p = []
+        if not bot_ox_etch:
+            p.append(rct(x0, y_ox2, 170, 13, C_OX))
+            p.append(txt(cx, y_ox2 + 6.5, "OX", sz=9.5, col=bot_ox_col))
+        else:
+            for px in pxs:
+                p.append(rct(px, y_ox2, 42, 13, C_OX))
+                p.append(txt(px + 21, y_ox2 + 6.5, "OX", sz=9.5, col=bot_ox_col))
+        if not si_etch:
+            p.append(rct(x0, y_si, 170, 38, C_SI))
+            p.append(txt(cx, y_si + 19, "Si", sz=10, col=si_col))
+        else:
+            for px in pxs:
+                p.append(rct(px, y_si, 42, 38, C_SI))
+                p.append(txt(px + 21, y_si + 19, "Si", sz=10, col=si_col))
+        if top_ox == "full":
+            p.append(rct(x0, y_ox1, 170, 14, C_OX))
+            p.append(txt(cx, y_ox1 + 7, "OX", sz=9.5, col=ox_col_txt))
+        elif top_ox == "pillars":
+            for px in pxs:
+                p.append(rct(px, y_ox1, 42, 14, C_OX))
+                p.append(txt(px + 21, y_ox1 + 7, "OX", sz=9.5, col=ox_col_txt))
+        return "".join(p), pxs, vxs, y_ox1, y_si, y_ox2
+
+    def filled_tsv_core(cx, y_top, has_glass=True, over_cu_h=0):
+        x0 = cx - 85.0
+        pxs = [x0, x0 + 64.0, x0 + 128.0]
+        vxs = [x0 + 42.0, x0 + 106.0]
+        p = []
+        y_lt = y_top
+        y_ox1 = y_top + 6.0
+        y_si = y_ox1 + 13.0
+        y_ox2 = y_si + 40.0
+        y_m1 = y_ox2 + 13.0
+
+        p.append(poly([
+            (x0, y_lt), (x0 + 45, y_lt), (x0 + 45, y_m1),
+            (x0 + 42, y_m1), (x0 + 42, y_ox1), (x0, y_ox1)
+        ], C_LINER, sw=1.0))
+        p.append(poly([
+            (x0 + 61, y_lt), (x0 + 109, y_lt), (x0 + 109, y_m1), (x0 + 106, y_m1),
+            (x0 + 106, y_ox1), (x0 + 64, y_ox1), (x0 + 64, y_m1), (x0 + 61, y_m1)
+        ], C_LINER, sw=1.0))
+        p.append(poly([
+            (x0 + 125, y_lt), (x0 + 170, y_lt), (x0 + 170, y_ox1),
+            (x0 + 128, y_ox1), (x0 + 128, y_m1), (x0 + 125, y_m1)
+        ], C_LINER, sw=1.0))
+
+        for px in pxs:
+            p.append(rct(px, y_ox1, 42, 13, C_OX))
+            p.append(txt(px + 21, y_ox1 + 6.5, "OX", sz=9, col="#fff"))
+            p.append(rct(px, y_si, 42, 40, C_SI))
+            p.append(txt(px + 21, y_si + 20, "Si", sz=9.5, col="#fff"))
+            p.append(rct(px, y_ox2, 42, 13, C_OX))
+            p.append(txt(px + 21, y_ox2 + 6.5, "OX", sz=9, col="#fff"))
+
+        if over_cu_h > 0:
+            y_seed_top = y_lt - 2.5
+            y_cu_top = y_seed_top - over_cu_h
+            p.append(poly([
+                (x0, y_seed_top), (x0 + 47, y_seed_top), (x0 + 47, y_m1 - 2.5), (x0 + 59, y_m1 - 2.5),
+                (x0 + 59, y_seed_top), (x0 + 111, y_seed_top), (x0 + 111, y_m1 - 2.5), (x0 + 123, y_m1 - 2.5),
+                (x0 + 123, y_seed_top), (x0 + 170, y_seed_top),
+                (x0 + 170, y_lt), (x0 + 125, y_lt), (x0 + 125, y_m1), (x0 + 109, y_m1),
+                (x0 + 109, y_lt), (x0 + 61, y_lt), (x0 + 61, y_m1), (x0 + 45, y_m1),
+                (x0 + 45, y_lt), (x0, y_lt)
+            ], C_SEED, sw=0.9))
+            p.append(poly([
+                (x0, y_cu_top), (x0 + 170, y_cu_top), (x0 + 170, y_seed_top),
+                (x0 + 123, y_seed_top), (x0 + 123, y_m1 - 2.5), (x0 + 111, y_m1 - 2.5), (x0 + 111, y_seed_top),
+                (x0 + 59, y_seed_top), (x0 + 59, y_m1 - 2.5), (x0 + 47, y_m1 - 2.5), (x0 + 47, y_seed_top),
+                (x0, y_seed_top)
+            ], C_CU, sw=1.1))
+            if over_cu_h >= 14:
+                p.append(txt(cx, y_cu_top + over_cu_h / 2.0, "TSV Cu (Over)", sz=9.5, col="#000"))
+        else:
+            for vx in vxs:
+                p.append(poly([
+                    (vx + 3.0, y_lt), (vx + 5.0, y_lt), (vx + 5.0, y_m1 - 2.2),
+                    (vx + 17.0, y_m1 - 2.2), (vx + 17.0, y_lt), (vx + 19.0, y_lt),
+                    (vx + 19.0, y_m1), (vx + 3.0, y_m1)
+                ], C_SEED, sw=0.8))
+                p.append(rct(vx + 5.0, y_lt, 12.0, y_m1 - 2.2 - y_lt, C_CU, sw=1.0))
+                p.append(txt(vx + 11.0, y_lt + 36, "TSV Cu", sz=8.5, col="#000", rot=90))
+
+        p.append(base_stack(cx, y_m1, w=170, has_glass=has_glass))
+        return "".join(p), pxs, vxs, y_lt, y_m1
+
+    defs = (
+        '<defs><marker id="pf-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">'
+        '<path d="M 0 1 L 10 5 L 0 9 z" fill="#000"/></marker></defs>'
+    )
+
+    # 1. W2W Bonding & Grinding (上 Process of Record / 下 Best Known Method)
+    xs5 = [145, 370, 595, 820, 1045]
+    s1 = [f'<svg viewBox="0 0 1190 560" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+
+    s1.append(txt(45, 18, "Process of Record", sz=16, col="#b30000", anchor="start"))
+    s1.append(timeline_row(76, [
+        (xs5[0], txt(xs5[0], 48, "Wafer Edge Trim", sz=14)),
+        (xs5[1], txt(xs5[1], 48, "305 Glue on Wafer", sz=14)),
+        (xs5[2], txt(xs5[2], 48, "701 Glue on Glass", sz=14)),
+        (xs5[3], txt(xs5[3], 48, "W2W Bonding", sz=14)),
+        (xs5[4], txt(xs5[4], 48, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
+    ]))
+
+    cx = xs5[0]
+    x0 = cx - 85
+    s1.extend([
+        rct(x0 + 7, 118, 156, 18, C_M1), txt(cx, 127, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x0 + 7, 136, 156, 12, C_OX), txt(cx, 142, "OX", sz=9.5, col="#fff"),
+        poly([
+            (x0 + 7, 148), (x0 + 163, 148), (x0 + 163, 170), (x0 + 170, 170),
+            (x0 + 170, 204), (x0, 204), (x0, 170), (x0 + 7, 170)
+        ], C_SI),
+        txt(cx, 178, "Si", sz=10, col="#fff")
+    ])
+
+    for idx, glue_col in [(1, C_BLUE_TXT), (2, "#000")]:
+        cx = xs5[idx]
+        x0 = cx - 85
+        s1.extend([
+            poly([
+                (x0, 102), (x0 + 170, 102), (x0 + 170, 170), (x0 + 163, 170),
+                (x0 + 163, 118), (x0 + 7, 118), (x0 + 7, 170), (x0, 170)
+            ], C_GLUE),
+            txt(cx, 110, "305 Glue", sz=9.5, col=glue_col),
+            rct(x0 + 7, 118, 156, 18, C_M1), txt(cx, 127, "Device (T18-M1)", sz=9.5, col="#000"),
+            rct(x0 + 7, 136, 156, 12, C_OX), txt(cx, 142, "OX", sz=9.5, col="#fff"),
+            poly([
+                (x0 + 7, 148), (x0 + 163, 148), (x0 + 163, 170), (x0 + 170, 170),
+                (x0 + 170, 204), (x0, 204), (x0, 170), (x0 + 7, 170)
+            ], C_SI),
+            txt(cx, 178, "Si", sz=10, col="#fff")
+        ])
+    cx3 = xs5[2]
+    s1.extend([
+        rct(cx3 - 85, 224, 170, 16, C_GLUE), txt(cx3, 232, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(cx3 - 85, 240, 170, 16, C_GLASS), txt(cx3, 248, "Glass", sz=9.5, col="#000")
+    ])
+
+    cx4 = xs5[3]
+    x4 = cx4 - 85
+    s1.extend([
+        poly([
+            (x4, 102), (x4 + 170, 102), (x4 + 170, 134), (x4 + 163, 134),
+            (x4 + 163, 156), (x4 + 7, 156), (x4 + 7, 134), (x4, 134)
+        ], C_SI),
+        txt(cx4, 126, "Si", sz=10, col="#fff"),
+        rct(x4 + 7, 156, 156, 12, C_OX), txt(cx4, 162, "OX", sz=9.5, col="#fff"),
+        rct(x4 + 7, 168, 156, 18, C_M1), txt(cx4, 177, "Device (T18-M1)", sz=9.5, col="#000"),
+        poly([
+            (x4, 134), (x4 + 7, 134), (x4 + 7, 186), (x4 + 163, 186),
+            (x4 + 163, 134), (x4 + 170, 134), (x4 + 170, 202), (x4, 202)
+        ], C_GLUE),
+        txt(cx4, 194, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4, 202, 170, 15, C_GLUE), txt(cx4, 209.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4, 217, 170, 16, C_GLASS), txt(cx4, 225, "Glass", sz=9.5, col="#000")
+    ])
+
+    cx5 = xs5[4]
+    s1.extend([
+        rct(cx5 - 85, 122, 170, 34, C_SI), txt(cx5, 139, "Si", sz=10, col="#fff"),
+        rct(cx5 - 85, 156, 170, 12, C_OX), txt(cx5, 162, "OX", sz=9.5, col="#fff"),
+        base_stack(cx5, 168, w=170, has_glass=True)
+    ])
+
+    s1.append('<line x1="45" y1="280" x2="1145" y2="280" stroke="#dee2e6" stroke-width="1.5" stroke-dasharray="6,4"/>')
+
+    s1.append(txt(45, 306, "Best Known Method", sz=16, col="#0b7285", anchor="start"))
+    s1.append(timeline_row(364, [
+        (xs5[0], txt(xs5[0], 336, "305 Glue on Wafer", sz=14)),
+        (xs5[1], txt(xs5[1], 336, "701 Glue on Glass", sz=14)),
+        (xs5[2], txt(xs5[2], 336, "W2W Bonding", sz=14)),
+        (xs5[3], txt(xs5[3], 336, "Wafer Edge Trim", sz=14)),
+        (xs5[4], txt(xs5[4], 336, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
+    ]))
+
+    for idx in [0, 1]:
+        cx = xs5[idx]
+        x0 = cx - 85
+        s1.extend([
+            rct(x0, 394, 170, 16, C_GLUE), txt(cx, 402, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+            rct(x0, 410, 170, 19, C_M1), txt(cx, 419.5, "Device (T18-M1)", sz=9.5, col="#000"),
+            rct(x0, 429, 170, 12, C_OX), txt(cx, 435, "OX", sz=9.5, col="#fff"),
+            rct(x0, 441, 170, 38, C_SI), txt(cx, 460, "Si", sz=10, col="#fff")
+        ])
+    cx2_b = xs5[1]
+    s1.extend([
+        rct(cx2_b - 85, 506, 170, 16, C_GLUE), txt(cx2_b, 514, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(cx2_b - 85, 522, 170, 16, C_GLASS), txt(cx2_b, 530, "Glass", sz=9.5, col="#000")
+    ])
+
+    cx3_b = xs5[2]
+    x3_b = cx3_b - 85
+    s1.extend([
+        rct(x3_b, 394, 170, 36, C_SI), txt(cx3_b, 412, "Si", sz=10, col="#fff"),
+        rct(x3_b, 430, 170, 12, C_OX), txt(cx3_b, 436, "OX", sz=9.5, col="#fff"),
+        rct(x3_b, 442, 170, 19, C_M1), txt(cx3_b, 451.5, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x3_b, 461, 170, 15, C_GLUE), txt(cx3_b, 468.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x3_b, 476, 170, 15, C_GLUE), txt(cx3_b, 483.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x3_b, 491, 170, 16, C_GLASS), txt(cx3_b, 499, "Glass", sz=9.5, col="#000")
+    ])
+
+    cx4_b = xs5[3]
+    x4_b = cx4_b - 85
+    s1.extend([
+        poly([
+            (x4_b + 7, 394), (x4_b + 163, 394), (x4_b + 163, 417), (x4_b + 170, 417),
+            (x4_b + 170, 430), (x4_b, 430), (x4_b, 417), (x4_b + 7, 417)
+        ], C_SI),
+        txt(cx4_b, 412, "Si", sz=10, col="#fff"),
+        rct(x4_b, 430, 170, 12, C_OX), txt(cx4_b, 436, "OX", sz=9.5, col="#fff"),
+        rct(x4_b, 442, 170, 19, C_M1), txt(cx4_b, 451.5, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x4_b, 461, 170, 15, C_GLUE), txt(cx4_b, 468.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4_b, 476, 170, 15, C_GLUE), txt(cx4_b, 483.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4_b, 491, 170, 16, C_GLASS), txt(cx4_b, 499, "Glass", sz=9.5, col="#000")
+    ])
+
+    cx5_b = xs5[4]
+    s1.extend([
+        rct(cx5_b - 85, 412, 170, 34, C_SI), txt(cx5_b, 429, "Si", sz=10, col="#fff"),
+        rct(cx5_b - 85, 446, 170, 12, C_OX), txt(cx5_b, 452, "OX", sz=9.5, col="#fff"),
+        base_stack(cx5_b, 458, w=170, has_glass=True)
+    ])
+    s1.append("</svg>")
+    svg_bonding = "".join(s1)
+
+    # 2. TSV Etch Section
+    s2 = [f'<svg viewBox="0 0 1190 225" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    s2.append(timeline_row(48, [
+        (xs5[0], sub_txt(xs5[0], 20, "Top SiO", "2", " CVD")),
+        (xs5[1], txt(xs5[1], 20, "LIT Patterning", sz=14)),
+        (xs5[2], sub_txt(xs5[2], 20, "Surface SiO", "2", " Etch")),
+        (xs5[3], txt(xs5[3], 20, "Bosch Si Etch", sz=14)),
+        (xs5[4], sub_txt(xs5[4], 20, "1st BT SiO", "2", " Etch"))
+    ]))
+    configs_etch = [
+        (xs5[0], False, "full", False, False, "#002080", "#fff", "#fff"),
+        (xs5[1], True, "full", False, False, "#fff", "#fff", "#fff"),
+        (xs5[2], True, "pillars", False, False, "#002080", "#fff", "#fff"),
+        (xs5[3], True, "pillars", True, False, "#fff", "#fff", "#002080"),
+        (xs5[4], True, "pillars", True, True, "#fff", "#002080", "#fff"),
+    ]
+    for cx, has_pr, t_ox, s_et, b_et, t_col, b_col, s_col in configs_etch:
+        body_svg, pxs, _, y_ox1, _, y_ox2 = tsv_pillars_ox_si(
+            cx, 102, top_ox=t_ox, si_etch=s_et, bot_ox_etch=b_et,
+            ox_col_txt=t_col, bot_ox_col=b_col, si_col=s_col
+        )
+        if has_pr:
+            for px in pxs:
+                s2.append(rct(px, 82, 42, 20, C_PR))
+                s2.append(txt(px + 21, 92, "PR", sz=9.5, col="#000"))
+        s2.append(body_svg)
+        s2.append(base_stack(cx, y_ox2 + 13, w=170, has_glass=True))
+    s2.append("</svg>")
+    svg_etch = "".join(s2)
+
+    # 3. TSV Cu ECP (連續合併多邊形設計)
+    xs4 = [210, 465, 720, 975]
+    s3 = [f'<svg viewBox="0 0 1190 235" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
+    n2_lbl = (
+        sub_txt(xs4[1], 14, "2nd Bottom SiO", "2", " Etch", sz=13.5).replace('fill="#000"', 'fill="#1c3faa"') +
+        txt(xs4[1], 32, "(蝕刻完M1會裸露)", sz=12.5, col="#1c3faa")
+    )
+    s3.append(timeline_row(56, [
+        (xs4[0], sub_txt(xs4[0], 24, "Liner SiO", "2", " CVD")),
+        (xs4[1], n2_lbl),
+        (xs4[2], txt(xs4[2], 24, "Ti/Cu seed layer", sz=14)),
+        (xs4[3], txt(xs4[3], 24, "TSV Cu ECP", sz=14))
+    ], x1=90, x2=1110))
+
+    for i, cx in enumerate(xs4):
+        x0 = cx - 85.0
+        pxs = [x0, x0 + 64.0, x0 + 128.0]
+        y_lt, y_ox1, y_si, y_ox2, y_m1 = 88.0, 102.0, 115.0, 153.0, 166.0
+
+        if i == 0:
+            y_bot_open = y_m1 - 8.0
+            s3.append(poly([
+                (x0, y_lt), (x0 + 46, y_lt), (x0 + 46, y_bot_open), (x0 + 60, y_bot_open),
+                (x0 + 60, y_lt), (x0 + 110, y_lt), (x0 + 110, y_bot_open), (x0 + 124, y_bot_open),
+                (x0 + 124, y_lt), (x0 + 170, y_lt),
+                (x0 + 170, y_ox1), (x0 + 128, y_ox1), (x0 + 128, y_m1),
+                (x0 + 106, y_m1), (x0 + 106, y_ox1), (x0 + 64, y_ox1), (x0 + 64, y_m1),
+                (x0 + 42, y_m1), (x0 + 42, y_ox1), (x0, y_ox1)
+            ], C_LINER, sw=1.2))
+        else:
+            s3.append(poly([
+                (x0, y_lt), (x0 + 46, y_lt), (x0 + 46, y_m1),
+                (x0 + 42, y_m1), (x0 + 42, y_ox1), (x0, y_ox1)
+            ], C_LINER, sw=1.2))
+            s3.append(poly([
+                (x0 + 60, y_lt), (x0 + 110, y_lt), (x0 + 110, y_m1), (x0 + 106, y_m1),
+                (x0 + 106, y_ox1), (x0 + 64, y_ox1), (x0 + 64, y_m1), (x0 + 60, y_m1)
+            ], C_LINER, sw=1.2))
+            s3.append(poly([
+                (x0 + 124, y_lt), (x0 + 170, y_lt), (x0 + 170, y_ox1),
+                (x0 + 128, y_ox1), (x0 + 128, y_m1), (x0 + 124, y_m1)
+            ], C_LINER, sw=1.2))
+
+        for px in pxs:
+            s3.append(txt(px + 21, y_lt + 7, "Liner", sz=9.5, col="#000"))
+            s3.append(rct(px, y_ox1, 42, 13, C_OX))
+            s3.append(txt(px + 21, y_ox1 + 6.5, "OX", sz=9, col="#fff"))
+            s3.append(rct(px, y_si, 42, 38, C_SI))
+            s3.append(txt(px + 21, y_si + 19, "Si", sz=9.5, col="#fff"))
+            s3.append(rct(px, y_ox2, 42, 13, C_OX))
+            s3.append(txt(px + 21, y_ox2 + 6.5, "OX", sz=9, col="#fff"))
+
+        if i == 1:
+            s3.append(f'<line x1="{x0+46:.1f}" y1="{y_ox2:.1f}" x2="{x0+60:.1f}" y2="{y_ox2:.1f}" stroke="#0000ff" stroke-width="2" stroke-dasharray="2.5,2"/>')
+            s3.append(f'<line x1="{x0+110:.1f}" y1="{y_ox2:.1f}" x2="{x0+124:.1f}" y2="{y_ox2:.1f}" stroke="#0000ff" stroke-width="2" stroke-dasharray="2.5,2"/>')
+        elif i in [2, 3]:
+            y_sd = y_lt - 2.8
+            s3.append(poly([
+                (x0, y_sd), (x0 + 48.5, y_sd), (x0 + 48.5, y_m1 - 2.8), (x0 + 57.5, y_m1 - 2.8),
+                (x0 + 57.5, y_sd), (x0 + 112.5, y_sd), (x0 + 112.5, y_m1 - 2.8), (x0 + 121.5, y_m1 - 2.8),
+                (x0 + 121.5, y_sd), (x0 + 170, y_sd),
+                (x0 + 170, y_lt), (x0 + 124, y_lt), (x0 + 124, y_m1), (x0 + 110, y_m1),
+                (x0 + 110, y_lt), (x0 + 60, y_lt), (x0 + 60, y_m1), (x0 + 46, y_m1),
+                (x0 + 46, y_lt), (x0, y_lt)
+            ], C_SEED, sw=1.0))
+
+        if i == 3:
+            for vx_cu in [x0 + 48.5, x0 + 112.5]:
+                cu_h = (y_m1 - 2.8) - (y_lt - 2.8)
+                s3.append(rct(vx_cu, y_lt - 2.8, 9.0, cu_h, C_CU, sw=1.1))
+                s3.append(txt(vx_cu + 4.5, y_lt + 37, "TSV Cu", sz=8.5, col="#002080", rot=90))
+
+        s3.append(base_stack(cx, y_m1, w=170, has_glass=True))
+    s3.append("</svg>")
+    svg_cu_ecp = "".join(s3)
+
+    # 4. T-Pad (原 Cu Pad / RDL)
+    s4 = [f'<svg viewBox="0 0 1190 455" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    s4.append(timeline_row(44, [
+        (xs5[0], txt(xs5[0], 18, "Cu ECP (Over)", sz=14)),
+        (xs5[1], txt(xs5[1], 18, "Cu CMP", sz=14)),
+        (xs5[2], txt(xs5[2], 18, "RDL Pattern by C4 Mask", sz=13.5)),
+        (xs5[3], txt(xs5[3], 18, "Cu Etch", sz=14)),
+        (xs5[4], txt(xs5[4], 18, "PR Remove", sz=14))
+    ]))
+    for i, cx in enumerate(xs5):
+        over_h = 16 if i == 0 else (6 if i in [1, 2] else 0)
+        core_svg, pxs, vxs, y_lt, _ = filled_tsv_core(cx, 104, has_glass=True, over_cu_h=over_h)
+        s4.append(core_svg)
+        pads_x = [vxs[0] - 8.0, vxs[1] - 8.0]
+        if i == 2:
+            for pdx in pads_x:
+                s4.append(rct(pdx, 81.5, 38, 14, C_PR))
+                s4.append(txt(pdx + 19, 88.5, "PR", sz=9, col="#002080"))
+        elif i == 3:
+            for pdx in pads_x:
+                s4.append(rct(pdx, 101.5, 38, 2.5, C_SEED, sw=0.7))
+                s4.append(rct(pdx, 93.5, 38, 8, C_CU))
+                s4.append(txt(pdx + 19, 97.5, "Cu", sz=8, col="#002080"))
+                s4.append(rct(pdx, 79.5, 38, 14, C_PR))
+                s4.append(txt(pdx + 19, 86.5, "PR", sz=9, col="#002080"))
+        elif i == 4:
+            for pdx in pads_x:
+                s4.append(rct(pdx, 101.5, 38, 2.5, C_SEED, sw=0.7))
+                s4.append(rct(pdx, 93.5, 38, 8, C_CU))
+                s4.append(txt(pdx + 19, 97.5, "Cu", sz=8, col="#002080"))
+
+    s4.append(timeline_row(268, [
+        (xs5[0], sub_txt(xs5[0], 242, "SiO", "2", " CVD")),
+        (xs5[1], sub_txt(xs5[1], 242, "SiO", "2", " CMP")),
+        (xs5[2], sub_txt(xs5[2], 242, "LIT Pattern for SiO", "2", " Etch", sz=13.5)),
+        (xs5[3], sub_txt(xs5[3], 242, "SiO", "2", " Etch")),
+        (xs5[4], txt(xs5[4], 242, "PR Remove", sz=14))
+    ]))
+    for i, cx in enumerate(xs5):
+        core_svg, pxs, vxs, y_lt, _ = filled_tsv_core(cx, 336, has_glass=True)
+        x0 = cx - 85.0
+        pads_x = [vxs[0] - 8.0, vxs[1] - 8.0]
+        if i == 0:
+            s4.append(rct(x0, 306, 170, 30, C_OX))
+            s4.append(txt(cx, 316, "OX", sz=9.5, col="#002080"))
+        elif i in [1, 2]:
+            s4.append(rct(x0, 316, 170, 20, C_OX))
+            s4.append(txt(cx, 322, "OX", sz=9, col="#002080" if i == 1 else "#000"))
+        elif i in [3, 4]:
+            ox_segs = [(x0, 39.0), (x0 + 69.0, 32.0), (x0 + 131.0, 39.0)]
+            for sx, sw_ox in ox_segs:
+                s4.append(rct(sx, 316, sw_ox, 20, C_OX))
+                s4.append(txt(sx + sw_ox / 2.0, 326, "OX", sz=8.5, col="#002080"))
+        if i in [2, 3]:
+            pr_segs = [(x0, 39.0), (x0 + 69.0, 32.0), (x0 + 131.0, 39.0)]
+            for sx, sw_pr in pr_segs:
+                s4.append(rct(sx, 302, sw_pr, 14, C_PR))
+                s4.append(txt(sx + sw_pr / 2.0, 309, "PR", sz=8.5, col="#002080"))
+        s4.append(core_svg)
+        for pdx in pads_x:
+            s4.append(rct(pdx, 333.5, 38, 2.5, C_SEED, sw=0.7))
+            s4.append(rct(pdx, 325.5, 38, 8, C_CU))
+            s4.append(txt(pdx + 19, 329.5, "Cu", sz=8, col="#000"))
+    s4.append("</svg>")
+    svg_cu_pad = "".join(s4)
+
+    # 5. Bumping Section
+    xb4 = [175, 425, 675, 925]
+    s5 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
+    s5.append(timeline_row(48, [
+        (xb4[0], txt(xb4[0], 20, "Ti/Cu seed layer", sz=14)),
+        (xb4[1], txt(xb4[1], 20, "JSR Patterning", sz=14)),
+        (xb4[2], txt(xb4[2], 20, "Cu Stud + Sn/Ag Bump", sz=14)),
+        (xb4[3], txt(xb4[3], 20, "JSR Remove", sz=14))
+    ], x1=65, x2=1120))
+    for i, cx in enumerate(xb4):
+        x0 = cx - 85.0
+        core_svg, pxs, vxs, y_lt, _ = filled_tsv_core(cx, 126, has_glass=True)
+        pads_x = [vxs[0] - 8.0, vxs[1] - 8.0]
+        ox_segs = [(x0, 39.0), (x0 + 69.0, 32.0), (x0 + 131.0, 39.0)]
+        for sx, sw_ox in ox_segs:
+            s5.append(rct(sx, 108, sw_ox, 18, C_OX))
+            s5.append(txt(sx + sw_ox / 2.0, 117, "OX", sz=8.5, col="#fff"))
+        s5.append(core_svg)
+        for pdx in pads_x:
+            s5.append(rct(pdx, 123.5, 38, 2.5, C_SEED, sw=0.7))
+            s5.append(rct(pdx, 115.5, 38, 8, C_CU))
+            s5.append(txt(pdx + 19, 119.5, "Cu", sz=8, col="#000"))
+        if i in [0, 1, 2]:
+            s5.append(poly([
+                (x0, 105.5), (x0 + 39, 105.5), (x0 + 39, 113), (x0 + 69, 113),
+                (x0 + 69, 105.5), (x0 + 101, 105.5), (x0 + 101, 113), (x0 + 131, 113),
+                (x0 + 131, 105.5), (x0 + 170, 105.5),
+                (x0 + 170, 108), (x0 + 133.5, 108), (x0 + 133.5, 115.5), (x0 + 98.5, 115.5),
+                (x0 + 98.5, 108), (x0 + 71.5, 108), (x0 + 71.5, 115.5), (x0 + 36.5, 115.5),
+                (x0 + 36.5, 108), (x0, 108)
+            ], C_SEED, sw=0.7))
+        if i in [1, 2]:
+            for sx, sw_j in ox_segs:
+                s5.append(rct(sx, 80, sw_j, 25.5, C_PR))
+                s5.append(txt(sx + sw_j / 2.0, 93, "JSR", sz=8.5, col="#002080" if i == 1 else "#000"))
+        if i in [2, 3]:
+            open_xs = [x0 + 39.0, x0 + 101.0]
+            for ox_p in open_xs:
+                if i == 3:
+                    s5.append(rct(ox_p, 113, 30, 2.5, C_SEED, sw=0.6))
+                s5.append(rct(ox_p, 103, 30, 10, C_STUD))
+                s5.append(txt(ox_p + 15, 108, "Cu", sz=8, col="#002080"))
+                s5.append(rct(ox_p, 80, 30, 23, C_SN))
+                s5.append(txt(ox_p + 15, 91.5, "SnAg", sz=8.5, col="#002080"))
+    s5.append("</svg>")
+    svg_bump = "".join(s5)
+
+    # 6. Dicing Section
+    s6 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    s6.append(timeline_row(48, [
+        (xs5[0], txt(xs5[0], 20, "Cu/Ti seed layer Etch", sz=14)),
+        (xs5[1], txt(xs5[1], 20, "Bump cover by PR", sz=14)),
+        (xs5[2], txt(xs5[2], 20, "Dicing tape lamination", sz=14)),
+        (xs5[3], txt(xs5[3], 20, "Laser Debond", sz=14)),
+        (xs5[4], txt(xs5[4], 20, "Dicing &amp; Pick-up Chip-let", sz=13.5))
+    ]))
+    for i, cx in enumerate(xs5):
+        has_gls = (i < 3)
+        core_svg, pxs, vxs, y_lt, _ = filled_tsv_core(cx, 126, has_glass=has_gls)
+        x0 = cx - 85.0
+        if i in [1, 2, 3]:
+            s6.append(rct(x0, 94, 170, 32, C_PR))
+            s6.append(txt(cx, 110, "PR", sz=9.5, col="#002080" if i == 1 else "#000"))
+        if i in [2, 3]:
+            s6.append(rct(x0, 74, 170, 20, C_TAPE))
+            s6.append(txt(cx, 84, "Blue Tape", sz=9.5, col="#002080" if i == 2 else "#000"))
+        s6.append(core_svg)
+        for vx in vxs:
+            bx = vx - 7.0
+            s6.append(rct(bx, 123, 36, 3.0, C_SEED, sw=0.7))
+            s6.append(rct(bx + 2, 111, 32, 12, C_STUD))
+            s6.append(txt(bx + 18, 117, "Cu", sz=8.5, col="#000"))
+            s6.append(rct(bx + 2, 97, 32, 14, C_SN))
+            s6.append(txt(bx + 18, 104, "Sn", sz=8.5, col="#000"))
+    s6.append("</svg>")
+    svg_dicing = "".join(s6)
+
+    return {
+        "bonding": svg_bonding,
+        "etch": svg_etch,
+        "cu_ecp": svg_cu_ecp,
+        "cu_pad": svg_cu_pad,
+        "bump": svg_bump,
+        "dicing": svg_dicing,
+    }
+
+# =========================================================================
+# 2. 將所有彈出視窗定義在全域
 # =========================================================================
 
-@st.dialog(" ", width="large")
+@make_auto_dismiss_dialog(" ", width="large")
 def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     safe_ts_no = clean_step(ts_no)
     st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_ts_no}`")
     st.caption("*(💡 This Wafer ID has been synced to the Wafer History tab)*")
     
-    current_status = str(target_row_dict.get("Check out Time", "")).strip().upper()
+    df_route_hist, _ = fetch_route_data_via_csv("route_template")
+    df_logs_hist, _ = fetch_route_data_via_csv("wafer_status")
+    hold_map_hist = build_log_hold_note_map(df_logs_hist) if not df_logs_hist.empty else {}
+
+    fco_key = next((k for k in target_row_dict.keys() if "check out" in str(k).lower()), "Check out Time")
+    current_status = str(target_row_dict.get(fco_key, "")).strip().upper()
     is_held = (current_status == "HOLD")
     is_scrap = (current_status == "SCRP")
     
-    if is_scrap: st.error("This wafer is currently SCRAPPED.")
-    elif is_held: st.warning("This wafer is currently on HOLD.")
+    hn_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() == "hold note"), "Hold Note")
+    active_hold_note = str(target_row_dict.get(hn_key, "")).strip()
+    if not active_hold_note:
+        active_hold_note = hold_map_hist.get((str(tw_id).strip().upper(), safe_ts_no), "")
+
+    if is_scrap:
+        if active_hold_note:
+            st.error(f"This wafer is currently SCRAPPED.\n\n**Scrap Note:** {active_hold_note}")
+        else:
+            st.error("This wafer is currently SCRAPPED.")
+    elif is_held:
+        if active_hold_note:
+            st.warning(f"This wafer is currently on HOLD.\n\n**Hold Note:** {active_hold_note}")
+        else:
+            st.warning("This wafer is currently on HOLD. *(No Hold Note recorded)*")
     
     st.markdown("**Process Parameters**")
     c1, c2, c3 = st.columns(3)
@@ -136,6 +896,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
         elif action_type == "Scrap": action_name = "Scrap"
         elif action_type == "Unscrap": action_name = "Unscrap"
         
+        st.session_state.ongoing_dialog_open = False
         st.session_state.ongoing_action = {
             "name": action_name, 
             "w_id": tw_id, 
@@ -153,8 +914,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
         st.rerun()
 
     st.markdown("---")
-    with st.expander("📜 View Wafer History"):
-        df_route_hist, _ = fetch_route_data_via_csv("route_template")
+    with st.expander("📜 View Wafer History", expanded=True):
         if not df_route_hist.empty:
             wafer_col_list = [c for c in df_route_hist.columns if "Wafer" in c or "wafer" in c]
             if wafer_col_list:
@@ -165,7 +925,17 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                     if "Step" in display_route.columns:
                         display_route["Step"] = display_route["Step"].apply(clean_step)
                     
+                    hn_col_hist = next((c for c in display_route.columns if str(c).strip().lower() == "hold note"), None)
+                    if hn_col_hist and hold_map_hist:
+                        wid_upper = str(tw_id).strip().upper()
+                        for idx, r in display_route.iterrows():
+                            if not str(r.get(hn_col_hist, "")).strip():
+                                s_clean = clean_step(r.get("Step", ""))
+                                if (wid_upper, s_clean) in hold_map_hist:
+                                    display_route.at[idx, hn_col_hist] = hold_map_hist[(wid_upper, s_clean)]
+
                     wip_row_idx = 0
+                    wip_is_hold = False
                     fco_col_hist = next((c for c in display_route.columns if "check out" in str(c).lower()), "Check out Time")
                     has_scrap = False
                     for idx, row in display_route.iterrows():
@@ -179,6 +949,8 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                             co_val = str(row.get(fco_col_hist, "")).strip().upper()
                             if co_val in ["", "NAN", "INPR", "HOLD", "BANK"]:
                                 wip_row_idx = idx
+                                if co_val == "HOLD":
+                                    wip_is_hold = True
                                 break
 
                     target_cols_order = [
@@ -201,11 +973,13 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                     }
                     for col_name in display_route_show.columns:
                         c_lower = str(col_name).lower().strip()
-                        if c_lower in ["step description", "recipe"]:
+                        if c_lower in ["step description", "recipe", "hold note"]:
                             col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
                     def highlight_wip_row(row):
                         if row.name == wip_row_idx and not has_scrap:
+                            if wip_is_hold:
+                                return ['background-color: #fff3cd; color: #856404; font-weight: bold;'] * len(row)
                             return ['background-color: #d4edda; color: #155724; font-weight: bold;'] * len(row)
                         return [''] * len(row)
                     
@@ -237,8 +1011,14 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
     if not current_comment: current_comment = str(target_row_dict.get("Comments", "")).strip()
     if not current_comment: current_comment = str(target_row_dict.get("備註", "")).strip()
     
-    st.markdown("**Data**")
-    spc_data = st.text_input("Update Action Record & Data:", value=current_comment, label_visibility="collapsed")
+    cd_spc, cd_hn = st.columns(2)
+    with cd_spc:
+        st.markdown("**SPC Data**")
+        spc_data = st.text_input("Update SPC Data:", value=current_comment, label_visibility="collapsed")
+    with cd_hn:
+        st.markdown("**Hold Note**")
+        hn_col_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() == "hold note"), "Hold Note")
+        edit_hold_note = st.text_input("Update Hold Note:", value=str(target_row_dict.get(hn_col_key, "")).strip(), label_visibility="collapsed")
     
     st.markdown("**Result Image**")
     result_image = st.file_uploader("Upload new image to overwrite", type=["png", "jpg", "jpeg"], key=f"hist_img_{tw_id}_{ts_no}")
@@ -249,7 +1029,6 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
     current_fco = str(target_row_dict.get("Check out Time", "")).strip()
     st.markdown(f"**Current Status / Time:** `{current_fco if current_fco else 'Empty'}`")
     
-    # 🎯 綁定 key 讓 radio 變更時，可以強制更新頁面狀態
     fco_action = st.radio(
         "Modify Check out Time:",
         ["Keep Original (保持原本狀態)", "Set New Date & Time (設定新時間)", "Clear Time (清除時間以退站)"],
@@ -270,7 +1049,6 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             pass
             
     cd1, cd2 = st.columns(2)
-    # 🎯 利用剛剛綁定的 session state 來決定 disabled 屬性
     is_disabled = st.session_state[f"fco_action_{tw_id}_{ts_no}"] != "Set New Date & Time (設定新時間)"
     
     with cd1:
@@ -290,6 +1068,8 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "w_id": tw_id,
             "s_no": ts_no,
             "spc": spc_data,
+            "hold_note": edit_hold_note,
+            "hn_col_name": hn_col_key,
             "img": result_image,
             "tool": edit_tool,
             "recipe": edit_recipe,
@@ -299,24 +1079,47 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         }
         st.rerun()
 
-all_tabs = st.tabs(["🔍 Ongoing Wafer", "📜 Wafer History", "📤 Upload New Wafer", "📦 Bank Wafers", "📊 Wafer Overview"])
+all_tabs = st.tabs([
+    "🔍 Ongoing Wafer", 
+    "📜 Wafer History", 
+    "📤 Upload New Wafer", 
+    "📦 Bank Wafers", 
+    "📊 Wafer Overview", 
+    "📈 Key Stage Report (KSR)"
+])
 
 # =========================================================================
-# 🔍 頁籤 1: Ongoing Wafer 
+# 🔍 頁籤 1: Ongoing Wafer (含右上角 Refresh Data 按鈕與 Hold Note 欄位)
 # =========================================================================
 with all_tabs[0]:
-    st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.5rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
+    og_h1, og_h2 = st.columns([3, 1], vertical_alignment="center")
+    with og_h1:
+        st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.2rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
+    with og_h2:
+        if st.button("Refresh Data", use_container_width=True, key="ongoing_refresh"):
+            st.cache_data.clear()
+            old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+            st.session_state.ongoing_table_ver += 1
+            st.session_state.pop(old_key, None)
+            st.rerun()
     
+    if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
+        st.session_state.ongoing_dialog_open = False
+        old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+        st.session_state.ongoing_table_ver += 1
+        st.session_state.pop(old_key, None)
+
     if "ongoing_action" in st.session_state:
         pa = st.session_state.ongoing_action
         del st.session_state["ongoing_action"]
+        st.session_state.ongoing_dialog_open = False
         
         tw_tz = datetime.timezone(datetime.timedelta(hours=8))
         now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
         urls_to_send = []
         
         enc_w_id = requests.utils.quote(str(pa["w_id"]))
-        enc_s_no = requests.utils.quote(str(pa["s_no"]))
+        enc_s_no = requests.utils.quote(gas_safe_step(pa["s_no"]))
         
         final_result_link = ""
         if pa["img"] is not None:
@@ -353,15 +1156,31 @@ with all_tabs[0]:
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value={requests.utils.quote(final_result_link)}")
                 
         enc_time = requests.utils.quote(now_str)
-        enc_comment = requests.utils.quote(pa.get("comment", ""))
+        raw_comment_str = str(pa.get("comment", "")).strip()
+        enc_comment = requests.utils.quote(raw_comment_str)
         act = pa["name"]
+        hn_actual_col = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "hold note"), None)
         
-        if act == "Check out": urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Check%20out&comment={enc_comment}&time={enc_time}")
-        elif act == "Scrap": urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Scrap&comment={enc_comment}&time={enc_time}")
-        elif act == "Unscrap": urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Unscrap&comment={enc_comment}&time={enc_time}")
-        elif act == "Hold": urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Hold&comment={enc_comment}&time={enc_time}")
-        elif act == "Unhold": urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Unhold&comment={enc_comment}&time={enc_time}")
-        elif act == "Bank": urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Bank&comment={enc_comment}&time={enc_time}")
+        if act == "Check out":
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Check%20out&comment={enc_comment}&time={enc_time}")
+        elif act == "Scrap":
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Scrap&comment={enc_comment}&time={enc_time}")
+            if hn_actual_col and raw_comment_str:
+                urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value={enc_comment}")
+        elif act == "Unscrap":
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Unscrap&comment={enc_comment}&time={enc_time}")
+            if hn_actual_col:
+                urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value=%20")
+        elif act == "Hold":
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Hold&comment={enc_comment}&time={enc_time}")
+            if hn_actual_col and raw_comment_str:
+                urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value={enc_comment}")
+        elif act == "Unhold":
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Unhold&comment={enc_comment}&time={enc_time}")
+            if hn_actual_col:
+                urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value=%20")
+        elif act == "Bank":
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Bank&comment={enc_comment}&time={enc_time}")
         elif act == "Jump / Skip Stage":
             curr_step = clean_step(pa["s_no"])
             target_step = clean_step(pa["jump_step"])
@@ -376,10 +1195,10 @@ with all_tabs[0]:
                 
             if tgt_idx < curr_idx:
                 for i in range(tgt_idx, curr_idx + 1):
-                    enc_step = requests.utils.quote(str(avail[i]))
+                    enc_step = requests.utils.quote(gas_safe_step(avail[i]))
                     urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_step}&column_name=Check%20out%20Time&new_value=%20")
             elif tgt_idx > curr_idx:
-                enc_target = requests.utils.quote(str(target_step))
+                enc_target = requests.utils.quote(gas_safe_step(target_step))
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Skip&comment={enc_comment}&time={enc_time}&target_step={enc_target}")
             
         if urls_to_send:
@@ -411,10 +1230,14 @@ with all_tabs[0]:
                     time.sleep(1.2)
                     
                 st.cache_data.clear()
-                st.session_state.clear_ongoing_selection = True
+                old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+                st.session_state.ongoing_table_ver += 1
+                st.session_state.pop(old_key, None)
                 st.rerun()
 
     df_route, conn_status = fetch_route_data_via_csv("route_template")
+    df_ongoing_logs, _ = fetch_route_data_via_csv("wafer_status")
+    ongoing_hold_map = build_log_hold_note_map(df_ongoing_logs) if not df_ongoing_logs.empty else {}
     
     if not df_route.empty:
         wafer_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
@@ -425,10 +1248,10 @@ with all_tabs[0]:
         tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
         recipe_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), "Recipe")
         module_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
+        hold_note_col = next((c for c in df_route.columns if "hold note" in str(c).lower() or "hold_note" in str(c).lower()), "Hold Note")
         
         if wafer_col in df_route.columns:
             def get_lot_number(wid):
-                import re
                 match = re.search(r'lot(\d+)', str(wid).lower())
                 return int(match.group(1)) if match else 999999
                 
@@ -476,6 +1299,14 @@ with all_tabs[0]:
                 
                 if active_row is not None:
                     raw_step = clean_step(active_row.get(step_col, ""))
+                    active_fco = str(active_row.get(fco_col, "")).strip().upper()
+                    
+                    # 智慧撈取 Hold Note（優先讀取母表，若為空則從歷史紀錄補齊）
+                    s_hold_note = ""
+                    if active_fco in ["HOLD", "SCRP"]:
+                        s_hold_note = str(active_row.get(hold_note_col, "")).strip()
+                        if not s_hold_note:
+                            s_hold_note = ongoing_hold_map.get((str(wid).strip().upper(), raw_step), "")
                     
                     sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
                     has_sub_route = len(sub_steps) > 0
@@ -518,6 +1349,8 @@ with all_tabs[0]:
                         "Step Description": s_desc,
                         "Process Tool": s_tool,
                         "Recipe": s_recipe,
+                        "Hold Note": s_hold_note,
+                        "_is_hold": (active_fco == "HOLD"),
                         "_raw_step": raw_step,
                         "_avail_steps": [clean_step(x) for x in w_group[step_col].tolist()],
                         "_row_dict": active_row.to_dict()
@@ -525,52 +1358,51 @@ with all_tabs[0]:
             
             if wip_data_list:
                 df_wip = pd.DataFrame(wip_data_list)
-                display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe"]]
-                styled_df = display_df.style.set_properties(**{'text-align': 'center'})
+                display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe", "Hold Note"]]
+                hold_flags = df_wip["_is_hold"].tolist()
+
+                def style_ongoing_rows(row):
+                    if hold_flags[row.name]:
+                        return ['background-color: #f8d7da; color: #721c24; font-weight: bold; text-align: center;'] * len(row)
+                    return ['text-align: center;'] * len(row)
+
+                styled_df = display_df.style.apply(style_ongoing_rows, axis=1)
                 
-                if "ongoing_last_sel" not in st.session_state:
-                    st.session_state.ongoing_last_sel = []
-
-                sel_state = "single-row"
-                if st.session_state.clear_ongoing_selection:
-                    st.session_state.ongoing_last_sel = []
-                    st.session_state.clear_ongoing_selection = False
-                    table_key = f"ongoing_wafer_table_{time.time()}" 
-                else:
-                    table_key = "ongoing_wafer_table"
-
+                curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+                
                 selection = st.dataframe(
                     styled_df,
                     use_container_width=True,
                     hide_index=True,
                     on_select="rerun",
-                    selection_mode=sel_state,
-                    key=table_key
+                    selection_mode="single-row",
+                    key=curr_table_key
                 )
                 
                 curr_sel = selection.get("selection", {}).get("rows", [])
                 
-                if curr_sel != st.session_state.ongoing_last_sel:
-                    st.session_state.ongoing_last_sel = curr_sel
+                if curr_sel:
+                    selected_idx = curr_sel[0]
+                    selected_item = wip_data_list[selected_idx]
                     
-                    if curr_sel:
-                        selected_idx = curr_sel[0]
-                        selected_item = wip_data_list[selected_idx]
-                        
-                        st.session_state.search_wafer_id_history = str(selected_item['ID (Wafer)']).strip()
-                        
-                        st.session_state.clear_ongoing_selection = True
-                        
-                        show_ongoing_action_dialog(
-                            selected_item['ID (Wafer)'], 
-                            selected_item['_raw_step'], 
-                            selected_item['_row_dict'], 
-                            selected_item['_avail_steps']
-                        )
+                    st.session_state.search_wafer_id_history = str(selected_item['ID (Wafer)']).strip()
+                    st.session_state.ongoing_dialog_open = True
+                    
+                    show_ongoing_action_dialog(
+                        selected_item['ID (Wafer)'], 
+                        selected_item['_raw_step'], 
+                        selected_item['_row_dict'], 
+                        selected_item['_avail_steps']
+                    )
             else:
                 st.info("No Ongoing Wafers at this moment.")
         else:
             st.warning("⚠️ Wafer ID column not found in database.")
+    else:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_ongoing_btn"):
+            st.cache_data.clear()
+            st.rerun()
 
 # =========================================================================
 # 📜 頁籤 2: Wafer History
@@ -584,7 +1416,7 @@ with all_tabs[1]:
         
         urls_to_send = []
         enc_w_id = requests.utils.quote(str(pa["w_id"]))
-        enc_s_no = requests.utils.quote(str(pa["s_no"]))
+        enc_s_no = requests.utils.quote(gas_safe_step(pa["s_no"]))
         
         final_result_link = ""
         if pa["img"] is not None:
@@ -612,6 +1444,9 @@ with all_tabs[1]:
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value={requests.utils.quote(final_result_link)}")
 
         fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"], "Check out Time": pa.get("fco", "")}
+        if pa.get("hn_col_name") in pa["orig_row"]:
+            fields[pa["hn_col_name"]] = pa.get("hold_note", "")
+
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
@@ -652,18 +1487,19 @@ with all_tabs[1]:
             time.sleep(1)
             st.rerun()
     
-    col_input1, col_input2 = st.columns(2)
+    col_input1, col_input2 = st.columns([3, 1], vertical_alignment="bottom")
     with col_input1: 
         search_id = st.text_input("Please Key in Wafer ID", key="search_wafer_id_history")
     with col_input2:
-        st.write(" "); st.write(" ")
         if st.button("Refresh Data", use_container_width=True, key="history_refresh"):
             st.cache_data.clear(); st.rerun()
 
     df_route, route_status = fetch_route_data_via_csv("route_template")
     df_logs, log_status = fetch_route_data_via_csv("wafer_status")
     
-    if search_id and not df_route.empty and not df_logs.empty:
+    if df_route.empty:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{route_status}")
+    elif search_id:
         wafer_col_list = [c for c in df_route.columns if "Wafer" in c or "wafer" in c]
         if wafer_col_list:
             actual_string_col = wafer_col_list[0]
@@ -676,8 +1512,20 @@ with all_tabs[1]:
             
             if "Step" in display_route.columns:
                 display_route["Step"] = display_route["Step"].apply(clean_step)
+
+            original_display_route = display_route.copy()
+            hn_col_main = next((c for c in display_route.columns if str(c).strip().lower() == "hold note"), None)
+            if hn_col_main and not df_logs.empty:
+                hold_map_main = build_log_hold_note_map(df_logs)
+                wid_upper = str(search_id).strip().upper()
+                for idx, r in display_route.iterrows():
+                    if not str(r.get(hn_col_main, "")).strip():
+                        s_clean = clean_step(r.get("Step", ""))
+                        if (wid_upper, s_clean) in hold_map_main:
+                            display_route.at[idx, hn_col_main] = hold_map_main[(wid_upper, s_clean)]
             
             wip_row_idx = 0
+            wip_is_hold = False
             fco_col_hist = next((c for c in display_route.columns if "check out" in str(c).lower()), "Check out Time")
             has_scrap = False
             for idx, row in display_route.iterrows():
@@ -691,9 +1539,9 @@ with all_tabs[1]:
                     co_val = str(row.get(fco_col_hist, "")).strip().upper()
                     if co_val in ["", "NAN", "INPR", "HOLD", "BANK"]:
                         wip_row_idx = idx
+                        if co_val == "HOLD":
+                            wip_is_hold = True
                         break
-
-            original_display_route = display_route.copy()
 
             target_cols_order = [
                 "step", "stage owner", "step description", "process tool", "recipe", 
@@ -715,11 +1563,13 @@ with all_tabs[1]:
             }
             for col_name in display_route_show.columns:
                 c_lower = str(col_name).lower().strip()
-                if c_lower in ["step description", "recipe"]:
+                if c_lower in ["step description", "recipe", "hold note"]:
                     col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
             def highlight_wip_row(row):
                 if row.name == wip_row_idx and not has_scrap:
+                    if wip_is_hold:
+                        return ['background-color: #fff3cd; color: #856404; font-weight: bold;'] * len(row)
                     return ['background-color: #d4edda; color: #155724; font-weight: bold;'] * len(row)
                 return [''] * len(row)
             
@@ -739,17 +1589,25 @@ with all_tabs[1]:
                 selected_idx = selected_route_row["selection"]["rows"][0]
                 target_step_no = clean_step(original_display_route.iloc[selected_idx].get("Step", ""))
                 target_row_data = original_display_route.iloc[selected_idx].to_dict()
+                if hn_col_main and not str(target_row_data.get(hn_col_main, "")).strip():
+                    filled_hn = str(display_route.iloc[selected_idx].get(hn_col_main, "")).strip()
+                    if filled_hn:
+                        target_row_data[hn_col_main] = filled_hn
                 
                 st.markdown("---")
                 
-                hc1, hc2 = st.columns([4, 1])
+                hc1, hc2 = st.columns([4, 1], vertical_alignment="center")
                 hc1.markdown(f"<div style='font-size: 20px; font-weight: bold;'>Step {target_step_no} Action History</div>", unsafe_allow_html=True)
                 if hc2.button("Edit Data", use_container_width=True, type="secondary"):
                     show_history_edit_dialog(search_id, target_step_no, target_row_data)
                 
-                log_wafer_col = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c][0]
-                clean_log_steps = df_logs["Step"].apply(clean_step)
-                step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
+                step_logs = pd.DataFrame()
+                if not df_logs.empty:
+                    log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c]
+                    if log_wafer_cols and "Step" in df_logs.columns:
+                        log_wafer_col = log_wafer_cols[0]
+                        clean_log_steps = df_logs["Step"].apply(clean_step)
+                        step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
                 
                 mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
                 result_html = ""
@@ -763,8 +1621,8 @@ with all_tabs[1]:
                 if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("備註", "")).strip()
 
                 if not step_logs.empty:
-                    html_parts = ['<div style="font-size: 12pt;"><table style="width: 100%; border-collapse: collapse; border: 1px solid #ddd;">']
-                    html_parts.append('<tr style="background-color: #f8f9fa; color: #333;"><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 10%;">動作 (Action)</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">日期與時間</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 25%;">Action Record</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 25%;">SPC data</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">Result (檢驗圖片)</th></tr>')
+                    html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 650px; border-collapse: collapse; border: 1px solid #ddd;">']
+                    html_parts.append('<tr style="background-color: #f8f9fa; color: #333;"><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 12%;">動作 (Action)</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">日期與時間</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 26%;">Action Record</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 22%;">SPC data</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">Result (檢驗圖片)</th></tr>')
                     
                     for _, log_row in step_logs.iterrows():
                         action_val = str(log_row.get("Action", "")).strip()
@@ -779,7 +1637,7 @@ with all_tabs[1]:
                         bg_color = "#fff3cd" if action_val.upper() == "HOLD" else "#ffffff"
                         text_color = "#d9534f" if action_val.upper() == "HOLD" else "#000000"
                         
-                        html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{hold_note_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
+                        html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{hold_note_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
                     html_parts.append('</table></div>')
                     st.markdown("".join(html_parts), unsafe_allow_html=True)
                 
@@ -788,9 +1646,11 @@ with all_tabs[1]:
                     if mother_result_val.startswith("http"):
                         st.markdown("---")
                         st.markdown("**Uploaded Result Image:**")
-                        st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
+                        st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-width: 100%; max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
                     elif mother_result_val:
                         st.markdown(f"**Saved Result Record:** {mother_result_val}")
+        else:
+            st.warning(f"找不到 Wafer ID `{search_id}` 的歷史資料。")
     else:
         st.info("請先於上方搜尋欄輸入特定 Wafer ID 並從表格中選擇特定站點。")
 
@@ -836,11 +1696,9 @@ with all_tabs[2]:
             st.error(f"Failed to parse file: {str(e)}")
 
 # =========================================================================
-# 📦 頁籤 4: Bank Wafers 
+# 📦 頁籤 4: Bank Wafers (含右上角小巧 Shuttle(Lot) 篩選選單，僅篩選上方 Bank 表格)
 # =========================================================================
 with all_tabs[3]:
-    st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
-
     df_route_bank, conn_status_bank = fetch_route_data_via_csv("route_template")
     
     if not df_route_bank.empty:
@@ -885,15 +1743,24 @@ with all_tabs[3]:
                         if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
                             if fco == "BANK":
                                 is_banked = True
-                                bank_step_no = str(row.get(step_col, "")).replace(".0", "")
+                                bank_step_no = clean_step(row.get(step_col, ""))
                                 bank_comment = str(row.get(comment_col, ""))
                             break
                             
                 if is_banked:
                     first_row = w_group.iloc[0]
+                    sh_val = str(first_row.get(shuttle_col, "")).strip()
+                    sh_disp = sh_val if sh_val else "No Shuttle"
+                    lot_m = re.search(r'(lot\s*\d+)', str(wid), re.IGNORECASE)
+                    lot_tag = lot_m.group(1).replace(" ", "").capitalize() if lot_m else ""
+                    lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if lot_tag else 999999
+
                     banked_wafers.append({
                         "Select": False, 
-                        "Shuttle Name": str(first_row.get(shuttle_col, "")), 
+                        "Shuttle Name": sh_val, 
+                        "_Shuttle_Key": sh_disp,
+                        "_Lot_Tag": lot_tag,
+                        "_Lot_Sort": lot_sort,
                         "Owner": rep_owner, 
                         "團隊": rep_team, 
                         "ID (Wafer)": str(wid).strip(),
@@ -901,19 +1768,51 @@ with all_tabs[3]:
                         "_Raw_Step": bank_step_no, 
                         "備註": bank_comment
                     })
-                    
+
+            bank_filter_options = ["All Shuttles (全部)"]
+            bank_opt_to_shuttle = {}
             if banked_wafers:
-                df_bank = pd.DataFrame(banked_wafers)
+                df_b_opt = pd.DataFrame(banked_wafers).sort_values("_Lot_Sort")
+                for sh_k, sh_grp in df_b_opt.groupby("_Shuttle_Key", sort=False):
+                    lots_in_sh = []
+                    for lt in sh_grp["_Lot_Tag"]:
+                        if lt and lt not in lots_in_sh:
+                            lots_in_sh.append(lt)
+                    opt_lbl = f"{sh_k} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_k
+                    bank_filter_options.append(opt_lbl)
+                    bank_opt_to_shuttle[opt_lbl] = sh_k
+
+            bk_h1, bk_h2 = st.columns([6.4, 1.6], vertical_alignment="bottom")
+            with bk_h1:
+                st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.3rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
+            with bk_h2:
+                st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+                selected_bank_opt = st.selectbox(
+                    "bank_shuttle_filter",
+                    options=bank_filter_options,
+                    index=0,
+                    label_visibility="collapsed"
+                )
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            filtered_banked_wafers = banked_wafers
+            if selected_bank_opt in bank_opt_to_shuttle:
+                tgt_bank_sh = bank_opt_to_shuttle[selected_bank_opt]
+                filtered_banked_wafers = [bw for bw in banked_wafers if bw["_Shuttle_Key"] == tgt_bank_sh]
+                    
+            if filtered_banked_wafers:
+                df_bank = pd.DataFrame(filtered_banked_wafers)
                 edited_bank_df = st.data_editor(
-                    df_bank.drop(columns=["_Raw_Step"]), 
+                    df_bank.drop(columns=["_Raw_Step", "_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"]), 
                     hide_index=True, 
                     use_container_width=True, 
-                    disabled=["Shuttle Name", "Owner", "團隊", "ID (Wafer)", "Bank 停留站點", "備註"]
+                    disabled=["Shuttle Name", "Owner", "團隊", "ID (Wafer)", "Bank 停留站點", "備註"],
+                    key=f"bank_editor_{selected_bank_opt}"
                 )
                 
                 selected_flags = edited_bank_df["Select"].tolist()
-                selected_wids = [banked_wafers[i]["ID (Wafer)"] for i, flag in enumerate(selected_flags) if flag]
-                selected_steps = [banked_wafers[i]["_Raw_Step"] for i, flag in enumerate(selected_flags) if flag]
+                selected_wids = [filtered_banked_wafers[i]["ID (Wafer)"] for i, flag in enumerate(selected_flags) if flag]
+                selected_steps = [filtered_banked_wafers[i]["_Raw_Step"] for i, flag in enumerate(selected_flags) if flag]
                 
                 if selected_wids:
                     st.markdown("---")
@@ -925,7 +1824,7 @@ with all_tabs[3]:
                         enc_comment = requests.utils.quote("[KICK OFF] 從 Bank Wafers 批次出庫下線")
                         
                         for w, s in zip(selected_wids, selected_steps):
-                            enc_s = requests.utils.quote(str(s))
+                            enc_s = requests.utils.quote(gas_safe_step(s))
                             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={requests.utils.quote(str(w))}&step_no={enc_s}&action=Kick%20off&comment={enc_comment}&time={enc_time}")
                             
                         with st.spinner(f"Syncing Kick off for {len(selected_wids)} wafers..."):
@@ -953,7 +1852,10 @@ with all_tabs[3]:
                             st.cache_data.clear()
                             st.rerun()
             else:
-                st.success("🎉 目前產線上沒有任何晶圓處於 Bank (入庫) 狀態。")
+                if banked_wafers:
+                    st.info("目前所選的篩選條件下無處於 Bank 狀態的晶圓。")
+                else:
+                    st.success("🎉 目前產線上沒有任何晶圓處於 Bank (入庫) 狀態。")
                 
             st.markdown("---")
             st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Shuttle Wafer Status</div>", unsafe_allow_html=True)
@@ -961,7 +1863,6 @@ with all_tabs[3]:
             summary_data = []
             
             def get_lot_number(wid):
-                import re
                 match = re.search(r'lot(\d+)', str(wid).lower())
                 return int(match.group(1)) if match else 999999
                 
@@ -1031,15 +1932,21 @@ with all_tabs[3]:
                 st.info("尚無有效的 Shuttle 統計資料。")
                 
         else:
+            st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
     else:
-        st.info("💡 目前雲端母表尚無資料。")
+        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status_bank}")
+        if st.button("🔄 清除快取並重新連線", key="retry_bank_btn"):
+            st.cache_data.clear()
+            st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview 
+# 📊 頁籤 5: Wafer Overview (Step 92 未完成 Check out 時上限判定為 99%)
 # =========================================================================
 with all_tabs[4]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
+    st.markdown("<div class='mobile-swipe-hint'>📱 手機檢視可左右滑動表格以維持最佳比例</div>", unsafe_allow_html=True)
     df_route, conn_status = fetch_route_data_via_csv("route_template")
     
     if not df_route.empty:
@@ -1052,12 +1959,26 @@ with all_tabs[4]:
         desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
         
         if wafer_col in df_route.columns:
-            html_table = """<style>.overview-table { width: 100%; border-collapse: collapse; font-family: sans-serif; font-size: 14px; margin-top: 10px; } .overview-table th { background-color: #f8f9fa; padding: 12px 10px; border: 1px solid #dee2e6; text-align: left; font-weight: bold; color: #495057; } .overview-table td { padding: 10px; border: 1px solid #dee2e6; text-align: left; vertical-align: middle; color: #212529; } .overview-table .merged-cell { text-align: center; vertical-align: middle; font-weight: bold; background-color: #ffffff; color: #0d6efd; } .overview-table .owner-team-cell { text-align: center; vertical-align: middle; background-color: #ffffff; } .prog-wrapper { display: flex; align-items: center; width: 100%; } .prog-container { background-color: #e9ecef; border-radius: 4px; flex-grow: 1; height: 16px; overflow: hidden; } .prog-bar { background-color: #28a745; height: 100%; border-radius: 4px; transition: width 0.4s ease; } .prog-text { margin-left: 10px; font-size: 13px; font-weight: 500; min-width: 45px; text-align: right; } .status-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }</style><table class="overview-table"><tr><th>Shuttle Name</th><th>Owner</th><th>團隊</th><th style="width: 90px; text-align: center;">已出貨</th><th>ID (Wafer)</th><th>Step</th><th>Status</th><th style="width: 250px;">進度條</th></tr>"""
+            html_table = (
+                '<style>'
+                '.overview-table { width: 100%; min-width: 860px; border-collapse: collapse; font-family: sans-serif; font-size: 14px; }'
+                '.overview-table th { background-color: #f8f9fa; padding: 12px 10px; border: 1px solid #dee2e6; text-align: left; font-weight: bold; color: #495057; white-space: nowrap; }'
+                '.overview-table td { padding: 10px; border: 1px solid #dee2e6; text-align: left; vertical-align: middle; color: #212529; }'
+                '.overview-table .merged-cell { text-align: center; vertical-align: middle; font-weight: bold; background-color: #ffffff; color: #0d6efd; white-space: nowrap; }'
+                '.overview-table .owner-team-cell { text-align: center; vertical-align: middle; background-color: #ffffff; }'
+                '.prog-wrapper { display: flex; align-items: center; width: 100%; min-width: 180px; }'
+                '.prog-container { background-color: #e9ecef; border-radius: 4px; flex-grow: 1; height: 16px; overflow: hidden; }'
+                '.prog-bar { background-color: #28a745; height: 100%; border-radius: 4px; transition: width 0.4s ease; }'
+                '.prog-text { margin-left: 10px; font-size: 13px; font-weight: 500; min-width: 45px; text-align: right; }'
+                '.status-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }'
+                '</style>'
+                '<div class="rwd-table-scroll"><table class="overview-table">'
+                '<tr><th>Shuttle Name</th><th>Owner</th><th>團隊</th><th style="width: 75px; text-align: center;">已出貨</th><th>ID (Wafer)</th><th>Step</th><th>Status</th><th style="width: 220px;">進度條</th></tr>'
+            )
             df_route[shuttle_col] = df_route[shuttle_col].fillna("")
             df_route[team_col] = df_route[team_col].fillna("")
             
             def get_lot_number(wid):
-                import re
                 match = re.search(r'lot(\d+)', str(wid).lower())
                 return int(match.group(1)) if match else 999999
                 
@@ -1113,6 +2034,8 @@ with all_tabs[4]:
                     sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
                     has_sub_route = len(sub_steps) > 0
                     
+                    max_main_cap = 100 if is_shipped else 99
+                    
                     curr_main_val = 0
                     curr_sub_val = 0
                     
@@ -1124,14 +2047,14 @@ with all_tabs[4]:
                         sub_total = sum(1 for s in w_group[step_col] if str(s).strip().startswith(f"{curr_main_val}."))
                         if sub_total == 0: sub_total = 24 
                         
-                        main_pct = min(int((curr_main_val / 92) * 100), 100)
-                        sub_pct = min(int((curr_sub_val / sub_total) * 100), 100)
+                        main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
+                        sub_pct = min(int((curr_sub_val / sub_total) * 100), 99)
                         
                         step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
                         prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
                     else:
                         curr_main_val = int(re.findall(r'\d+', wip_step_no)[0]) if re.findall(r'\d+', wip_step_no) else 0
-                        main_pct = min(int((curr_main_val / 92) * 100), 100)
+                        main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
                         
                         if has_sub_route:
                             sub_main_str = sub_steps[0].split(".")[0]
@@ -1198,11 +2121,11 @@ with all_tabs[4]:
                             html_table += f'<td class="owner-team-cell" rowspan="{team_rowspan}">{t_data["team_name"]}</td><td class="merged-cell" rowspan="{team_rowspan}">{shipped_count}</td>'
                             is_first_in_team = False
                         
-                        html_table += f"<td>{w_data['id']}</td><td>{w_data['step']}</td><td>{w_data['status']}</td>"
+                        html_table += f"<td style='white-space: nowrap;'>{w_data['id']}</td><td style='white-space: nowrap;'>{w_data['step']}</td><td>{w_data['status']}</td>"
                         html_table += f"<td>{w_data['prog_display']}</td>"
                         html_table += "</tr>"
                         
-            html_table += "</table>"
+            html_table += "</table></div>"
             
             if has_inpr_wafers:
                 st.markdown(html_table, unsafe_allow_html=True)
@@ -1223,3 +2146,520 @@ with all_tabs[4]:
                 
         else:
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
+    else:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_overview_btn"):
+            st.cache_data.clear()
+            st.rerun()
+
+# =========================================================================
+# 📈 頁籤 6: Key Stage Report (KSR) - T-Pad (T開頭步驟) + 右上角 Shuttle(Lot) 篩選
+# =========================================================================
+with all_tabs[5]:
+    df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
+    df_ksr_logs, _ = fetch_route_data_via_csv("wafer_status")
+
+    B_POS = {
+        1: 0.0,
+        27: 15.5,
+        37: 25.0,
+        61: 45.5,
+        68: 56.0,
+        69: 71.0,
+        88: 88.5,
+        92: 100.0
+    }
+
+    def step_to_x_pos(step_str):
+        if "." in step_str:
+            parts = step_str.split(".")
+            s_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 1
+            s_val = max(1, min(s_val, 24))
+            span = B_POS[69] - B_POS[68]
+            return B_POS[68] + (s_val / 25.0) * span
+        else:
+            m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
+            m_val = max(1, min(m_val, 92))
+            if m_val <= 27:
+                return B_POS[1] + ((m_val - 1) / 26.0) * (B_POS[27] - B_POS[1])
+            elif m_val <= 37:
+                return B_POS[27] + ((m_val - 27) / 10.0) * (B_POS[37] - B_POS[27])
+            elif m_val <= 61:
+                return B_POS[37] + ((m_val - 37) / 24.0) * (B_POS[61] - B_POS[37])
+            elif m_val <= 68:
+                return B_POS[61] + ((m_val - 61) / 7.0) * (B_POS[68] - B_POS[61])
+            elif m_val == 69:
+                return B_POS[69]
+            elif m_val <= 88:
+                return B_POS[69] + ((m_val - 69) / 19.0) * (B_POS[88] - B_POS[69])
+            else:
+                return B_POS[88] + ((m_val - 88) / 4.0) * (B_POS[92] - B_POS[88])
+
+    def format_step_label(step_str):
+        if "." in step_str:
+            parts = step_str.split(".")
+            s_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 1
+            return f"T{s_val}"
+        return step_str
+
+    def get_section_name(step_str):
+        if "." in step_str:
+            return "T-Pad"
+        m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
+        if m_val < 27: return "W2W Bonding"
+        elif m_val < 37: return "Grinding"
+        elif m_val < 61: return "TSV Etch Section"
+        elif m_val <= 68: return "TSV Cu ECP"
+        elif m_val < 88: return "Bumping Section"
+        else: return "Dicing"
+
+    ksr_records = []
+    has_wafer_col = False
+
+    if not df_ksr.empty:
+        wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+        step_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+        shuttle_col = next((c for c in df_ksr.columns if "shuttle" in str(c).lower()), "Shuttle Name")
+        fco_col = next((c for c in df_ksr.columns if "check out" in str(c).lower()), "Check out Time")
+        desc_col = next((c for c in df_ksr.columns if "description" in str(c).lower()), "Step description")
+        hold_note_col = next((c for c in df_ksr.columns if "hold note" in str(c).lower() or "hold_note" in str(c).lower()), "Hold Note")
+
+        log_hold_map = build_log_hold_note_map(df_ksr_logs)
+
+        if wafer_col in df_ksr.columns:
+            has_wafer_col = True
+            for wid, w_group in df_ksr.groupby(wafer_col, sort=False):
+                if not str(wid).strip():
+                    continue
+                w_group = w_group.reset_index(drop=True)
+                total_steps = len(w_group)
+                has_scrap, is_banked = False, False
+                wip_idx = total_steps
+                active_row = None
+                
+                shuttle_val = ""
+                for _, r in w_group.iterrows():
+                    sv = str(r.get(shuttle_col, "")).strip()
+                    if sv:
+                        shuttle_val = sv
+                        break
+                if not shuttle_val:
+                    shuttle_val = "No Shuttle"
+
+                for idx, row in w_group.iterrows():
+                    fco = str(row.get(fco_col, "")).strip().upper()
+                    if fco == "SCRP":
+                        has_scrap = True
+                        wip_idx = idx
+                        active_row = row
+                        break
+
+                if not has_scrap:
+                    for idx, row in w_group.iterrows():
+                        fco = str(row.get(fco_col, "")).strip().upper()
+                        if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                            wip_idx = idx
+                            active_row = row
+                            if fco == "BANK":
+                                is_banked = True
+                            break
+
+                if is_banked or (wip_idx == total_steps and not has_scrap):
+                    continue
+
+                if active_row is not None:
+                    raw_step = clean_step(active_row.get(step_col, ""))
+                    step_str = str(wip_idx + 1) if raw_step in ["", "nan", "NaN", "None"] else raw_step
+                    axis_lbl = format_step_label(step_str)
+                    fco_status = str(active_row.get(fco_col, "")).strip().upper()
+                    
+                    hold_note_str = str(active_row.get(hold_note_col, "")).strip()
+                    if not hold_note_str:
+                        hold_note_str = log_hold_map.get((str(wid).strip().upper(), step_str), "")
+
+                    if fco_status == "SCRP":
+                        status_cat = "Scrap (報廢)"
+                        bar_color = "#d9534f"
+                    elif fco_status == "HOLD":
+                        status_cat = "Hold Wafer"
+                        bar_color = "#92278f"
+                    else:
+                        status_cat = "Normal Run"
+                        bar_color = "#009944"
+
+                    lot_m = re.search(r'(lot\s*\d+)', str(wid), re.IGNORECASE)
+                    lot_tag = lot_m.group(1).replace(" ", "").capitalize() if lot_m else ""
+                    lot_num_sort = int(re.findall(r'\d+', lot_tag)[0]) if lot_tag else 999999
+
+                    ksr_records.append({
+                        "Wafer ID": str(wid).strip(),
+                        "Shuttle": shuttle_val,
+                        "Lot_Tag": lot_tag,
+                        "Lot_Sort": lot_num_sort,
+                        "Step": step_str,
+                        "Step_Label": axis_lbl,
+                        "Section": get_section_name(step_str),
+                        "Status": status_cat,
+                        "Color": bar_color,
+                        "Hold_Note": hold_note_str,
+                        "Step Description": str(active_row.get(desc_col, "")).strip(),
+                        "x_pos": step_to_x_pos(step_str)
+                    })
+
+    filter_options = ["All Shuttles (全部)"]
+    opt_to_shuttle = {}
+    if ksr_records:
+        df_tmp_opt = pd.DataFrame(ksr_records).sort_values("Lot_Sort")
+        for sh_name, sh_grp in df_tmp_opt.groupby("Shuttle", sort=False):
+            lots_in_sh = []
+            for lt in sh_grp["Lot_Tag"]:
+                if lt and lt not in lots_in_sh:
+                    lots_in_sh.append(lt)
+            opt_label = f"{sh_name} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_name
+            filter_options.append(opt_label)
+            opt_to_shuttle[opt_label] = sh_name
+
+    h_col1, h_col2, h_col3 = st.columns([1.6, 4.8, 1.6], vertical_alignment="bottom")
+    with h_col1:
+        st.markdown(
+            '<div class="ksr-legend">'
+            '<span style="color: #009944;">■ 綠: Normal Run</span><br>'
+            '<span style="color: #92278f;">■ 紫: Hold Wafer</span><br>'
+            '<span style="color: #d9534f;">■ 紅: 報廢 (SCRP)</span>'
+            '</div>',
+            unsafe_allow_html=True
+        )
+    with h_col2:
+        st.markdown('<div class="ksr-title">Wafer in Process by Stage</div>', unsafe_allow_html=True)
+    with h_col3:
+        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+        selected_ksr_opt = st.selectbox(
+            "ksr_shuttle_filter",
+            options=filter_options,
+            index=0,
+            label_visibility="collapsed"
+        )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="ksr-divider"></div>', unsafe_allow_html=True)
+
+    if not df_ksr.empty:
+        if has_wafer_col:
+            filtered_ksr_records = ksr_records
+            if selected_ksr_opt in opt_to_shuttle:
+                target_sh = opt_to_shuttle[selected_ksr_opt]
+                filtered_ksr_records = [r for r in ksr_records if r["Shuttle"] == target_sh]
+
+            if filtered_ksr_records:
+                df_items = pd.DataFrame(filtered_ksr_records)
+
+                step_totals = []
+                for (step_s, step_lbl, x_p, sec_s), grp in df_items.groupby(["Step", "Step_Label", "x_pos", "Section"], sort=False):
+                    desc_sample = grp["Step Description"].iloc[0] if not grp.empty else ""
+                    display_full_step = f"{step_lbl} ({step_s})" if step_lbl != step_s else step_s
+                    step_totals.append({
+                        "Step": step_s,
+                        "Step_Label": step_lbl,
+                        "Display_Step": display_full_step,
+                        "Section": sec_s,
+                        "Total": len(grp),
+                        "Desc": desc_sample,
+                        "x_pos": x_p,
+                        "items": grp.to_dict("records")
+                    })
+                df_totals = pd.DataFrame(step_totals).sort_values("x_pos")
+
+                svg_w = 1200.0
+                svg_h = 355.0
+                pad_l = 35.0
+                pad_r = 75.0
+                base_y = 260.0
+                sec_y = 52.0
+                max_bar_area_h = 160.0
+
+                def to_px_x(vx):
+                    return pad_l + (vx / 100.0) * (svg_w - pad_l - pad_r)
+
+                max_cnt = max(int(df_totals["Total"].max()), 5)
+                unit_h = max_bar_area_h / float(max_cnt)
+
+                sections_meta = [
+                    ("sec_w2w", "W2W Bonding", B_POS[1], B_POS[27]),
+                    ("sec_grinding", "Grinding", B_POS[27], B_POS[37]),
+                    ("sec_etch", "TSV Etch Section", B_POS[37], B_POS[61]),
+                    ("sec_cu_ecp", "TSV Cu ECP", B_POS[61], B_POS[68]),
+                    ("sec_cu_pad", "T-Pad", B_POS[68], B_POS[69]),
+                    ("sec_bump", "Bumping Section", B_POS[69], B_POS[88]),
+                    ("sec_dicing", "Dicing", B_POS[88], B_POS[92]),
+                ]
+                sec_bounds_map = {
+                    "W2W Bonding": (B_POS[1], B_POS[27]),
+                    "Grinding": (B_POS[27], B_POS[37]),
+                    "TSV Etch Section": (B_POS[37], B_POS[61]),
+                    "TSV Cu ECP": (B_POS[61], B_POS[68]),
+                    "T-Pad": (B_POS[68], B_POS[69]),
+                    "Bumping Section": (B_POS[69], B_POS[88]),
+                    "Dicing": (B_POS[88], B_POS[92]),
+                }
+                boundaries = [
+                    ("1", B_POS[1]),
+                    ("27", B_POS[27]),
+                    ("37", B_POS[37]),
+                    ("61", B_POS[61]),
+                    ("68", B_POS[68]),
+                    ("69", B_POS[69]),
+                    ("88", B_POS[88]),
+                    ("92", B_POS[92]),
+                ]
+
+                raw_records = df_totals.to_dict("records")
+                min_bar_gap = 14.0
+                bar_w = 9.0
+
+                for r in raw_records:
+                    r["draw_px"] = to_px_x(r["x_pos"])
+
+                for sec_name, (sb1, sb2) in sec_bounds_map.items():
+                    grp_recs = [r for r in raw_records if r["Section"] == sec_name]
+                    if len(grp_recs) <= 1:
+                        continue
+                    left_lim = to_px_x(sb1) + bar_w / 2.0 + 2.0
+                    right_lim = to_px_x(sb2) - bar_w / 2.0 - 2.0
+                    for idx_g in range(1, len(grp_recs)):
+                        if grp_recs[idx_g]["draw_px"] - grp_recs[idx_g - 1]["draw_px"] < min_bar_gap:
+                            grp_recs[idx_g]["draw_px"] = grp_recs[idx_g - 1]["draw_px"] + min_bar_gap
+                    if grp_recs[-1]["draw_px"] > right_lim:
+                        grp_recs[-1]["draw_px"] = right_lim
+                        for idx_g in range(len(grp_recs) - 2, -1, -1):
+                            if grp_recs[idx_g + 1]["draw_px"] - grp_recs[idx_g]["draw_px"] < min_bar_gap:
+                                grp_recs[idx_g]["draw_px"] = max(left_lim, grp_recs[idx_g + 1]["draw_px"] - min_bar_gap)
+
+                last_tier_px = [-999.0, -999.0]
+                for r in raw_records:
+                    px = r["draw_px"]
+                    lbl_min_dist = max(24.0, len(str(r["Step_Label"])) * 8.5 + 6.0)
+                    if px - last_tier_px[0] >= lbl_min_dist:
+                        r["lbl_tier"] = 0
+                        last_tier_px[0] = px
+                    else:
+                        r["lbl_tier"] = 1
+                        last_tier_px[1] = px
+
+                svg_parts = []
+                svg_parts.append(
+                    f'<svg viewBox="0 0 {svg_w} {svg_h}" style="width: 100%; height: auto; display: block; overflow: visible;">'
+                    '<defs>'
+                    '<marker id="ksr-arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#666666"/></marker>'
+                    '<marker id="ksr-arr-l" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 10 1 L 0 5 L 10 9 z" fill="#666666"/></marker>'
+                    '<marker id="ksr-axis-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#000000"/></marker>'
+                    '</defs>'
+                )
+
+                active_px_list = [r["draw_px"] for r in raw_records]
+                for b_lbl, bx in boundaries:
+                    px = to_px_x(bx)
+                    svg_parts.append(f'<line x1="{px:.1f}" y1="15" x2="{px:.1f}" y2="{base_y + 52:.1f}" stroke="#dcdcdc" stroke-width="1.5" stroke-dasharray="5,4" />')
+                    if all(abs(px - apx) > 22.0 for apx in active_px_list):
+                        svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y - 6:.1f}" x2="{px:.1f}" y2="{base_y + 6:.1f}" stroke="#999999" stroke-width="1.5" />')
+                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
+
+                sec_click_labels = []
+                for s_id, s_name, sx1, sx2 in sections_meta:
+                    px1 = to_px_x(sx1) + 4.0
+                    px2 = to_px_x(sx2) - 4.0
+                    pmid = (px1 + px2) / 2.0
+                    svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#666666" stroke-width="1.5" marker-start="url(#ksr-arr-l)" marker-end="url(#ksr-arr-r)" />')
+                    svg_parts.append(f'<text class="sec-svg-txt-{s_id}" x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="13.5" fill="#777777" font-family="sans-serif">{html_lib.escape(s_name)}</text>')
+                    l_pct = (px1 / svg_w) * 100.0
+                    w_pct = ((px2 - px1) / svg_w) * 100.0
+                    sec_click_labels.append(
+                        f'<label for="pf_rad_{s_id}" class="ksr-sec-hit hit-open-{s_id}" title="點擊顯示 {html_lib.escape(s_name)} Process Flow" '
+                        f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
+                        f'<label for="pf_rad_none" class="ksr-sec-hit hit-close-{s_id}" title="點擊收合 Process Flow" '
+                        f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
+                    )
+
+                axis_end_x = svg_w - pad_r + 18.0
+                svg_parts.append(f'<line x1="{pad_l - 15:.1f}" y1="{base_y:.1f}" x2="{axis_end_x:.1f}" y2="{base_y:.1f}" stroke="#000000" stroke-width="2" marker-end="url(#ksr-axis-r)" />')
+                svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y - 10:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">片數</text>')
+                svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y + 23:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">Step</text>')
+
+                overlay_divs = []
+                status_order = {"Normal Run": 0, "Hold Wafer": 1, "Scrap (報廢)": 2}
+
+                for idx_r, s_row in enumerate(raw_records):
+                    px = s_row["draw_px"]
+                    items_sorted = sorted(s_row["items"], key=lambda x: status_order.get(x["Status"], 9))
+                    
+                    curr_bottom_y = base_y
+                    for st_cat in ["Normal Run", "Hold Wafer", "Scrap (報廢)"]:
+                        sub_items = [it for it in items_sorted if it["Status"] == st_cat]
+                        if not sub_items:
+                            continue
+                        seg_h = len(sub_items) * unit_h
+                        rect_y = curr_bottom_y - seg_h
+                        color_hex = sub_items[0]["Color"]
+                        svg_parts.append(
+                            f'<rect x="{px - bar_w/2.0:.1f}" y="{rect_y:.1f}" width="{bar_w:.1f}" height="{seg_h:.1f}" '
+                            f'fill="{color_hex}" stroke="#000000" stroke-width="1.2" />'
+                        )
+                        curr_bottom_y = rect_y
+
+                    total_cnt = int(s_row["Total"])
+                    top_bar_y = base_y - total_cnt * unit_h
+
+                    svg_parts.append(f'<text x="{px:.1f}" y="{top_bar_y - 8:.1f}" text-anchor="middle" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">{total_cnt}</text>')
+
+                    if s_row["lbl_tier"] == 0:
+                        svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 7:.1f}" stroke="#000000" stroke-width="2" />')
+                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
+                        hit_bot_y = base_y + 30.0
+                    else:
+                        svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 27:.1f}" stroke="#555555" stroke-width="1.3" />')
+                        svg_parts.append(f'<circle cx="{px:.1f}" cy="{base_y + 27:.1f}" r="2" fill="#555555" />')
+                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 43:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
+                        hit_bot_y = base_y + 48.0
+
+                    left_half = 13.0
+                    right_half = 13.0
+                    if idx_r > 0:
+                        left_half = min(left_half, (px - raw_records[idx_r - 1]["draw_px"]) / 2.0)
+                    if idx_r < len(raw_records) - 1:
+                        right_half = min(right_half, (raw_records[idx_r + 1]["draw_px"] - px) / 2.0)
+                    hit_left_pct = ((px - left_half) / svg_w) * 100.0
+                    hit_w_pct = ((left_half + right_half) / svg_w) * 100.0
+                    top_pct = ((top_bar_y - 18.0) / svg_h) * 100.0
+                    height_pct = ((hit_bot_y - (top_bar_y - 18.0)) / svg_h) * 100.0
+
+                    center_pct = (px / svg_w) * 100.0
+                    tip_pos_style = "right: 0; transform: translateX(0);" if center_pct > 80 else ("left: 0; transform: translateX(0);" if center_pct < 20 else "left: 50%; transform: translateX(-50%);")
+
+                    wafer_lines_list = []
+                    for it in items_sorted:
+                        line_str = f'<div style="margin-top: 4px;"><span style="color: {it["Color"]};">●</span> {html_lib.escape(it["Shuttle"])} <b>({html_lib.escape(it["Wafer ID"])})</b>'
+                        if it["Status"] == "Hold Wafer":
+                            h_txt = html_lib.escape(it["Hold_Note"]) if it["Hold_Note"] else "無備註 (No Hold Note)"
+                            line_str += f'<div style="color: #e599f7; font-size: 11.5px; margin-left: 14px; white-space: normal;">↳ Hold Note: {h_txt}</div>'
+                        elif it["Status"] == "Scrap (報廢)" and it["Hold_Note"]:
+                            s_txt = html_lib.escape(it["Hold_Note"])
+                            line_str += f'<div style="color: #ffa8a8; font-size: 11.5px; margin-left: 14px; white-space: normal;">↳ Scrap Note: {s_txt}</div>'
+                        line_str += '</div>'
+                        wafer_lines_list.append(line_str)
+
+                    wafer_lines_html = "".join(wafer_lines_list)
+                    desc_txt = html_lib.escape(s_row["Desc"])
+
+                    overlay_divs.append(
+                        f'<div class="ksr-hit" tabindex="0" style="left: {hit_left_pct:.2f}%; width: {hit_w_pct:.2f}%; top: {top_pct:.2f}%; height: {height_pct:.2f}%;">'
+                        f'<div class="ksr-tip" style="{tip_pos_style}">'
+                        f'<div style="font-weight: bold; font-size: 13px; color: #ffd43b; border-bottom: 1px solid #495057; padding-bottom: 4px; margin-bottom: 4px;">'
+                        f'Step {html_lib.escape(s_row["Display_Step"])} ｜ {html_lib.escape(s_row["Section"])} ({total_cnt} 片)'
+                        f'</div>'
+                        f'<div style="font-size: 12px; color: #ced4da; margin-bottom: 4px;">{desc_txt}</div>'
+                        f'{wafer_lines_html}'
+                        f'</div></div>'
+                    )
+
+                svg_parts.append('</svg>')
+
+                hold_summary_html = ""
+                df_holds = df_items[df_items["Status"] == "Hold Wafer"]
+                if not df_holds.empty:
+                    hold_cards = []
+                    for _, hrow in df_holds.iterrows():
+                        st_disp = f"{hrow['Step_Label']} ({hrow['Step']})" if hrow['Step_Label'] != hrow['Step'] else hrow['Step']
+                        h_note = html_lib.escape(hrow["Hold_Note"]) if hrow["Hold_Note"] else "無備註"
+                        hold_cards.append(
+                            f'<div style="margin: 4px 0; font-size: 14px; line-height: 1.5;">'
+                            f'<span style="color: #92278f; font-weight: bold;">● Step {html_lib.escape(st_disp)}</span> ｜ '
+                            f'<b>{html_lib.escape(hrow["Shuttle"])} ({html_lib.escape(hrow["Wafer ID"])})</b> — '
+                            f'<span style="color: #c92a2a; font-weight: bold;">Hold Note: {h_note}</span>'
+                            f'</div>'
+                        )
+                    hold_summary_html = (
+                        '<div style="background-color: #f8f0fc; border-left: 4px solid #92278f; padding: 10px 16px; border-radius: 4px; margin: 10px 0 14px 0;">'
+                        '<div style="font-weight: bold; color: #92278f; font-size: 15px; margin-bottom: 4px;">⚠️ Current Hold Lots (暫停在製清單)</div>'
+                        f'{"".join(hold_cards)}'
+                        '</div>'
+                    )
+
+                pf_svgs = build_process_flow_svgs()
+
+                ksr_interactive_html = (
+                    '<style>'
+                    '.pf-rad { display: none !important; }'
+                    '.ksr-wrap { position: relative; width: 100%; background: #ffffff; border: 1px solid #e9ecef; border-radius: 8px; padding: 14px 10px 18px 10px; margin-bottom: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }'
+                    '.ksr-stage { position: relative; width: 100%; min-width: 880px; }'
+                    '.ksr-sec-hit { position: absolute; top: 3%; height: 17%; cursor: pointer; z-index: 15; border-radius: 6px; transition: background 0.15s ease; }'
+                    '.ksr-sec-hit:hover { background: rgba(13, 110, 253, 0.09); }'
+                    '.hit-close-sec_w2w, .hit-close-sec_grinding, .hit-close-sec_etch, .hit-close-sec_cu_ecp, .hit-close-sec_cu_pad, .hit-close-sec_bump, .hit-close-sec_dicing { display: none; }'
+                    '#pf_rad_sec_w2w:checked ~ .ksr-wrap .hit-open-sec_w2w { display: none; }'
+                    '#pf_rad_sec_w2w:checked ~ .ksr-wrap .hit-close-sec_w2w { display: block; background: rgba(13, 110, 253, 0.12); }'
+                    '#pf_rad_sec_w2w:checked ~ .ksr-wrap .sec-svg-txt-sec_w2w { fill: #0d6efd !important; font-weight: bold; }'
+                    '#pf_rad_sec_grinding:checked ~ .ksr-wrap .hit-open-sec_grinding { display: none; }'
+                    '#pf_rad_sec_grinding:checked ~ .ksr-wrap .hit-close-sec_grinding { display: block; background: rgba(13, 110, 253, 0.12); }'
+                    '#pf_rad_sec_grinding:checked ~ .ksr-wrap .sec-svg-txt-sec_grinding { fill: #0d6efd !important; font-weight: bold; }'
+                    '#pf_rad_sec_etch:checked ~ .ksr-wrap .hit-open-sec_etch { display: none; }'
+                    '#pf_rad_sec_etch:checked ~ .ksr-wrap .hit-close-sec_etch { display: block; background: rgba(13, 110, 253, 0.12); }'
+                    '#pf_rad_sec_etch:checked ~ .ksr-wrap .sec-svg-txt-sec_etch { fill: #0d6efd !important; font-weight: bold; }'
+                    '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .hit-open-sec_cu_ecp { display: none; }'
+                    '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .hit-close-sec_cu_ecp { display: block; background: rgba(13, 110, 253, 0.12); }'
+                    '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .sec-svg-txt-sec_cu_ecp { fill: #0d6efd !important; font-weight: bold; }'
+                    '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .hit-open-sec_cu_pad { display: none; }'
+                    '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .hit-close-sec_cu_pad { display: block; background: rgba(13, 110, 253, 0.12); }'
+                    '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .sec-svg-txt-sec_cu_pad { fill: #0d6efd !important; font-weight: bold; }'
+                    '#pf_rad_sec_bump:checked ~ .ksr-wrap .hit-open-sec_bump { display: none; }'
+                    '#pf_rad_sec_bump:checked ~ .ksr-wrap .hit-close-sec_bump { display: block; background: rgba(13, 110, 253, 0.12); }'
+                    '#pf_rad_sec_bump:checked ~ .ksr-wrap .sec-svg-txt-sec_bump { fill: #0d6efd !important; font-weight: bold; }'
+                    '#pf_rad_sec_dicing:checked ~ .ksr-wrap .hit-open-sec_dicing { display: none; }'
+                    '#pf_rad_sec_dicing:checked ~ .ksr-wrap .hit-close-sec_dicing { display: block; background: rgba(13, 110, 253, 0.12); }'
+                    '#pf_rad_sec_dicing:checked ~ .ksr-wrap .sec-svg-txt-sec_dicing { fill: #0d6efd !important; font-weight: bold; }'
+                    '.ksr-hit { position: absolute; cursor: pointer; z-index: 10; outline: none; -webkit-tap-highlight-color: transparent; }'
+                    '.ksr-hit:hover, .ksr-hit:focus, .ksr-hit:active { background: rgba(13, 110, 253, 0.1); border-radius: 4px; }'
+                    '.ksr-tip { display: none; position: absolute; bottom: 102%; min-width: 220px; max-width: 340px; background: rgba(33, 37, 41, 0.96); color: #ffffff; padding: 10px 14px; border-radius: 6px; font-size: 12.5px; white-space: nowrap; z-index: 999; box-shadow: 0 4px 14px rgba(0,0,0,0.25); pointer-events: none; line-height: 1.45; }'
+                    '.ksr-hit:hover .ksr-tip, .ksr-hit:focus .ksr-tip, .ksr-hit:active .ksr-tip { display: block; }'
+                    '.pf-flow-panel { display: none; width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; padding: 16px 4px 8px 4px; margin-top: 6px; background: transparent; border: none; }'
+                    '#pf_rad_sec_w2w:checked ~ .pf-panel-bonding, #pf_rad_sec_grinding:checked ~ .pf-panel-bonding { display: block; }'
+                    '#pf_rad_sec_etch:checked ~ .pf-panel-etch { display: block; }'
+                    '#pf_rad_sec_cu_ecp:checked ~ .pf-panel-cu_ecp { display: block; }'
+                    '#pf_rad_sec_cu_pad:checked ~ .pf-panel-cu_pad { display: block; }'
+                    '#pf_rad_sec_bump:checked ~ .pf-panel-bump { display: block; }'
+                    '#pf_rad_sec_dicing:checked ~ .pf-panel-dicing { display: block; }'
+                    '@media screen and (max-width: 920px) {'
+                    '  .ksr-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; padding-top: 75px; }'
+                    '}'
+                    '</style>'
+                    '<div>'
+                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_none" class="pf-rad">'
+                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_w2w" class="pf-rad">'
+                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_grinding" class="pf-rad">'
+                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_etch" class="pf-rad">'
+                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_cu_ecp" class="pf-rad">'
+                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_cu_pad" class="pf-rad">'
+                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_bump" class="pf-rad">'
+                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_dicing" class="pf-rad">'
+                    '<div class="mobile-swipe-hint">📱 手機可左右滑動圖表；輕點長條看 Wafer 明細，輕點上方區間名稱顯示 Process Flow</div>'
+                    f'<div class="ksr-wrap"><div class="ksr-stage">{"".join(svg_parts)}{"".join(sec_click_labels)}{"".join(overlay_divs)}</div></div>'
+                    '<div style="font-size: 12.5px; color: #6c757d; margin-bottom: 8px;">'
+                    '💡 提示：滑鼠移至長條上可檢視 Shuttle / Wafer ID；<b>直接點擊圖表上方的區間名稱（如 W2W Bonding、T-Pad 等）</b>即可在下方展開對應 Process Flow（再次點擊可收合）。'
+                    '</div>'
+                    f'{hold_summary_html}'
+                    f'<div class="pf-flow-panel pf-panel-bonding">{pf_svgs["bonding"]}</div>'
+                    f'<div class="pf-flow-panel pf-panel-etch">{pf_svgs["etch"]}</div>'
+                    f'<div class="pf-flow-panel pf-panel-cu_ecp">{pf_svgs["cu_ecp"]}</div>'
+                    f'<div class="pf-flow-panel pf-panel-cu_pad">{pf_svgs["cu_pad"]}</div>'
+                    f'<div class="pf-flow-panel pf-panel-bump">{pf_svgs["bump"]}</div>'
+                    f'<div class="pf-flow-panel pf-panel-dicing">{pf_svgs["dicing"]}</div>'
+                    '</div>'
+                )
+
+                st.markdown(ksr_interactive_html, unsafe_allow_html=True)
+            else:
+                st.info("目前所選的篩選條件下，產線沒有任何在製中 (WIP) 的晶圓。")
+        else:
+            st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
+    else:
+        st.error(f"⚠️ 無法連線讀取雲端母表：{ksr_status}")
+        if st.button("🔄 清除快取並重新連線", key="retry_ksr_btn"):
+            st.cache_data.clear()
+            st.rerun()
