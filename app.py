@@ -653,7 +653,7 @@ def build_process_flow_svgs():
     s3.append("</svg>")
     svg_cu_ecp = "".join(s3)
 
-    # 4. Cu Pad (RDL)
+    # 4. T-Pad (原 Cu Pad / RDL)
     s4 = [f'<svg viewBox="0 0 1190 455" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
     s4.append(timeline_row(44, [
         (xs5[0], txt(xs5[0], 18, "Cu ECP (Over)", sz=14)),
@@ -1769,7 +1769,6 @@ with all_tabs[3]:
                         "備註": bank_comment
                     })
 
-            # 建立右上角 Shuttle (Lot) 篩選清單 (與 KSR 完全一致的格式)
             bank_filter_options = ["All Shuttles (全部)"]
             bank_opt_to_shuttle = {}
             if banked_wafers:
@@ -1783,7 +1782,6 @@ with all_tabs[3]:
                     bank_filter_options.append(opt_lbl)
                     bank_opt_to_shuttle[opt_lbl] = sh_k
 
-            # 頂部標題列與右上角小巧篩選選單
             bk_h1, bk_h2 = st.columns([6.4, 1.6], vertical_alignment="bottom")
             with bk_h1:
                 st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.3rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
@@ -1797,7 +1795,6 @@ with all_tabs[3]:
                 )
                 st.markdown('</div>', unsafe_allow_html=True)
 
-            # 僅針對上方 Bank Wafers 清單進行篩選，不影響下方 Status 統計表
             filtered_banked_wafers = banked_wafers
             if selected_bank_opt in bank_opt_to_shuttle:
                 tgt_bank_sh = bank_opt_to_shuttle[selected_bank_opt]
@@ -2156,7 +2153,7 @@ with all_tabs[4]:
             st.rerun()
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR) - 右上角小巧 Shuttle(Lot) 篩選 + 防擠字圖表
+# 📈 頁籤 6: Key Stage Report (KSR) - T-Pad (T開頭步驟) + 右上角 Shuttle(Lot) 篩選
 # =========================================================================
 with all_tabs[5]:
     df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
@@ -2202,12 +2199,12 @@ with all_tabs[5]:
         if "." in step_str:
             parts = step_str.split(".")
             s_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 1
-            return f"C{s_val}"
+            return f"T{s_val}"
         return step_str
 
     def get_section_name(step_str):
         if "." in step_str:
-            return "Cu Pad (RDL)"
+            return "T-Pad"
         m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
         if m_val < 27: return "W2W Bonding"
         elif m_val < 37: return "Grinding"
@@ -2391,7 +2388,7 @@ with all_tabs[5]:
                     ("sec_grinding", "Grinding", B_POS[27], B_POS[37]),
                     ("sec_etch", "TSV Etch Section", B_POS[37], B_POS[61]),
                     ("sec_cu_ecp", "TSV Cu ECP", B_POS[61], B_POS[68]),
-                    ("sec_cu_pad", "Cu Pad (RDL)", B_POS[68], B_POS[69]),
+                    ("sec_cu_pad", "T-Pad", B_POS[68], B_POS[69]),
                     ("sec_bump", "Bumping Section", B_POS[69], B_POS[88]),
                     ("sec_dicing", "Dicing", B_POS[88], B_POS[92]),
                 ]
@@ -2400,7 +2397,7 @@ with all_tabs[5]:
                     "Grinding": (B_POS[27], B_POS[37]),
                     "TSV Etch Section": (B_POS[37], B_POS[61]),
                     "TSV Cu ECP": (B_POS[61], B_POS[68]),
-                    "Cu Pad (RDL)": (B_POS[68], B_POS[69]),
+                    "T-Pad": (B_POS[68], B_POS[69]),
                     "Bumping Section": (B_POS[69], B_POS[88]),
                     "Dicing": (B_POS[88], B_POS[92]),
                 }
@@ -2644,7 +2641,7 @@ with all_tabs[5]:
                     '<div class="mobile-swipe-hint">📱 手機可左右滑動圖表；輕點長條看 Wafer 明細，輕點上方區間名稱顯示 Process Flow</div>'
                     f'<div class="ksr-wrap"><div class="ksr-stage">{"".join(svg_parts)}{"".join(sec_click_labels)}{"".join(overlay_divs)}</div></div>'
                     '<div style="font-size: 12.5px; color: #6c757d; margin-bottom: 8px;">'
-                    '💡 提示：滑鼠移至長條上可檢視 Shuttle / Wafer ID；<b>直接點擊圖表上方的區間名稱（如 W2W Bonding、TSV Etch Section 等）</b>即可在下方展開對應 Process Flow（再次點擊可收合）。'
+                    '💡 提示：滑鼠移至長條上可檢視 Shuttle / Wafer ID；<b>直接點擊圖表上方的區間名稱（如 W2W Bonding、T-Pad 等）</b>即可在下方展開對應 Process Flow（再次點擊可收合）。'
                     '</div>'
                     f'{hold_summary_html}'
                     f'<div class="pf-flow-panel pf-panel-bonding">{pf_svgs["bonding"]}</div>'
