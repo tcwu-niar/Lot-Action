@@ -1208,8 +1208,8 @@ def render_ongoing_table_fragment(wip_data_list):
     styled_df = display_df.style.apply(style_ongoing_rows, axis=1)
     curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
 
-    # 根據列數自動決定高度（超過 12 列啟用內部捲軸，避免外層網頁過長跳動）
-    calc_h = min(max(len(display_df) * 36 + 42, 180), 540)
+    # 根據列數自動決定整數高度（相容新版 Streamlit，不傳入 None）
+    calc_h = min(max(len(display_df) * 36 + 42, 140), 540)
 
     selection = st.dataframe(
         styled_df,
@@ -2553,7 +2553,7 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview (無 Icon 英文設定視窗 + 點擊按鈕與篩選零讀取)
+# 📊 頁籤 5: Wafer Overview (預計出貨小於7天黃底粗體 + Shipped 改顯示出貨日)
 # =========================================================================
 with all_tabs[4]:
     if "est_ship_update_action" in st.session_state:
@@ -2602,6 +2602,7 @@ with all_tabs[4]:
                 '.overview-table td { padding: 10px; border: 1px solid #dee2e6; text-align: left; vertical-align: middle; color: #212529; }'
                 '.overview-table .merged-cell { text-align: center; vertical-align: middle; font-weight: bold; background-color: #ffffff; color: #0d6efd; white-space: nowrap; }'
                 '.overview-table .owner-team-cell { text-align: center; vertical-align: middle; background-color: #ffffff; }'
+                '.overview-table td.due-soon-cell { background-color: #fff3cd !important; font-weight: bold !important; }'
                 '.prog-wrapper { display: flex; align-items: center; width: 100%; min-width: 180px; }'
                 '.prog-container { background-color: #e9ecef; border-radius: 4px; flex-grow: 1; height: 16px; overflow: hidden; }'
                 '.prog-bar { background-color: #28a745; height: 100%; border-radius: 4px; transition: width 0.4s ease; }'
@@ -2629,6 +2630,9 @@ with all_tabs[4]:
             df_route['_lot_num'] = df_route[wafer_col].apply(get_lot_number)
             df_route = df_route.sort_values(by=['_lot_num', wafer_col])
             
+            tw_tz_ov = datetime.timezone(datetime.timedelta(hours=8))
+            today_tw = datetime.datetime.now(tw_tz_ov).date()
+
             valid_shuttles = {}
             all_shipped_data = []
             inpr_for_est_dialog = []
@@ -2656,6 +2660,17 @@ with all_tabs[4]:
                     last_step_no = clean_step(last_row.get(step_col, ""))
                     raw_est_val = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
                     est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
+                    actual_ship_date_str = normalize_date_str(last_row.get(fco_col, ""), allow_fallback_text=False)
+
+                    # 判斷距離預計出貨日是否小於 1 個禮拜 (< 7 天，含已到期)
+                    is_due_soon = False
+                    if est_ship_str:
+                        try:
+                            est_dt_obj = pd.to_datetime(est_ship_str).date()
+                            if (est_dt_obj - today_tw).days < 7:
+                                is_due_soon = True
+                        except Exception:
+                            pass
                     
                     for idx, row in w_group.iterrows():
                         fco = str(row.get(fco_col, "")).strip().upper()
@@ -2738,6 +2753,7 @@ with all_tabs[4]:
                         "shuttle": str(shuttle).strip(),
                         "kickoff_date": kickoff_date_str,
                         "est_ship_date": est_ship_str,
+                        "is_due_soon": is_due_soon,
                         "last_step": last_step_no,
                         "step": step_display, 
                         "status": status_html, 
@@ -2754,6 +2770,7 @@ with all_tabs[4]:
                         lot_tag = extract_lot_id_tag(wid)
                         lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
 
+                        # Shipped Wafers：移除預計出貨日與 Status，改為顯示「出貨日」(最後一站 Check out Time)
                         all_shipped_data.append({
                             "Shuttle Name": sh_clean,
                             "_Shuttle_Key": sh_key,
@@ -2763,9 +2780,8 @@ with all_tabs[4]:
                             "團隊": rep_team,
                             "ID (Wafer)": str(wid).strip(),
                             "下線日期": kickoff_date_str,
-                            "預計出貨日": est_ship_str,
-                            "Step": step_display.split("<br>")[0],
-                            "Status": "🟢 Shipped (已出貨)"
+                            "出貨日": actual_ship_date_str,
+                            "Step": step_display.split("<br>")[0]
                         })
                 
                 if team_valid_wafers:
@@ -2803,12 +2819,13 @@ with all_tabs[4]:
                         
                         ko_disp = html_lib.escape(w_data["kickoff_date"])
                         est_disp = html_lib.escape(w_data["est_ship_date"])
+                        due_cls = ' class="due-soon-cell"' if w_data.get("is_due_soon") else ""
                         html_table += (
-                            f"<td style='white-space: nowrap;'>{html_lib.escape(w_data['id'])}</td>"
-                            f"<td style='white-space: nowrap;'>{ko_disp}</td>"
-                            f"<td style='white-space: nowrap;'>{est_disp}</td>"
-                            f"<td style='white-space: nowrap;'>{w_data['step']}</td>"
-                            f"<td>{w_data['status']}</td>"
+                            f"<td{due_cls} style='white-space: nowrap;'>{html_lib.escape(w_data['id'])}</td>"
+                            f"<td{due_cls} style='white-space: nowrap;'>{ko_disp}</td>"
+                            f"<td{due_cls} style='white-space: nowrap;'>{est_disp}</td>"
+                            f"<td{due_cls} style='white-space: nowrap;'>{w_data['step']}</td>"
+                            f"<td{due_cls}>{w_data['status']}</td>"
                             f"<td>{w_data['prog_display']}</td>"
                         )
                         html_table += "</tr>"
