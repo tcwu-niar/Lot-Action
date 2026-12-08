@@ -1539,7 +1539,6 @@ def render_shipped_wafers_fragment(all_shipped_data):
                     )
                 }
             )
-            )
         else:
             st.info("目前所選的篩選條件下無已出貨的晶圓。")
     else:
