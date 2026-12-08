@@ -269,6 +269,17 @@ def find_est_ship_col(columns):
             return c
     return None
 
+def find_tech_col(columns):
+    for c in columns:
+        cl = str(c).strip().lower()
+        if cl in ["tech.", "tech", "technology"]:
+            return c
+    for c in columns:
+        cl = str(c).strip().lower()
+        if "tech" in cl:
+            return c
+    return None
+
 # 相容各版本 Streamlit 的局部刷新裝飾器 (@st.fragment)，勾選或點擊按鈕時不重新執行整頁與不重讀資料
 def optional_fragment(func):
     if hasattr(st, "fragment"):
@@ -1208,7 +1219,6 @@ def render_ongoing_table_fragment(wip_data_list):
     styled_df = display_df.style.apply(style_ongoing_rows, axis=1)
     curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
 
-    # 根據列數自動決定整數高度（相容新版 Streamlit，不傳入 None）
     calc_h = min(max(len(display_df) * 36 + 42, 140), 540)
 
     selection = st.dataframe(
@@ -1525,7 +1535,6 @@ def render_shipped_wafers_fragment(all_shipped_data):
         if filtered_shipped_data:
             df_shipped = pd.DataFrame(filtered_shipped_data).drop(columns=["_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"])
             df_shipped["經過時間"] = pd.to_numeric(df_shipped["經過時間"], errors="coerce")
-            # 預設依經過時間數值由小到大排序（若想預設由大到小可改 ascending=False，或註解掉下一行維持按 Lot 順序）
             df_shipped = df_shipped.sort_values(by="經過時間", ascending=True, na_position="last")
 
             st.dataframe(
@@ -2563,7 +2572,7 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview (預計出貨小於7天黃底粗體 + Shipped 改顯示出貨日)
+# 📊 頁籤 5: Wafer Overview (兩張表格皆新增 Tech. 欄位 + 經過時間依數值大小排序)
 # =========================================================================
 with all_tabs[4]:
     if "est_ship_update_action" in st.session_state:
@@ -2603,11 +2612,12 @@ with all_tabs[4]:
         fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
         desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
         est_ship_col = find_est_ship_col(df_route.columns)
+        tech_col = find_tech_col(df_route.columns)
         
         if wafer_col in df_route.columns:
             html_table = (
                 '<style>'
-                '.overview-table { width: 100%; min-width: 1040px; border-collapse: collapse; font-family: sans-serif; font-size: 14px; }'
+                '.overview-table { width: 100%; min-width: 1120px; border-collapse: collapse; font-family: sans-serif; font-size: 14px; }'
                 '.overview-table th { background-color: #f8f9fa; padding: 12px 10px; border: 1px solid #dee2e6; text-align: left; font-weight: bold; color: #495057; white-space: nowrap; }'
                 '.overview-table td { padding: 10px; border: 1px solid #dee2e6; text-align: left; vertical-align: middle; color: #212529; }'
                 '.overview-table .merged-cell { text-align: center; vertical-align: middle; font-weight: bold; background-color: #ffffff; color: #0d6efd; white-space: nowrap; }'
@@ -2624,6 +2634,7 @@ with all_tabs[4]:
                 '<th>Shuttle Name</th><th>Owner</th><th>團隊</th>'
                 '<th style="width: 75px; text-align: center;">已出貨</th>'
                 '<th>ID (Wafer)</th>'
+                '<th style="white-space: nowrap;">Tech.</th>'
                 '<th style="white-space: nowrap;">下線日期</th>'
                 '<th style="white-space: nowrap;">預計出貨日</th>'
                 '<th>Step</th><th>Status</th>'
@@ -2656,6 +2667,15 @@ with all_tabs[4]:
                     w_group = s_group[s_group[wafer_col] == wid].reset_index(drop=True)
                     total_steps = len(w_group)
                     has_scrap, is_banked, wip_idx = False, False, total_steps  
+
+                    # 智慧擷取 Tech. 欄位（無論填在第 1 站、最後一站或整批填寫皆能讀取）
+                    tech_val_str = ""
+                    if tech_col:
+                        for _, r_tc in w_group.iterrows():
+                            tv = str(r_tc.get(tech_col, "")).strip()
+                            if tv and tv.lower() not in ["nan", "none"]:
+                                tech_val_str = tv
+                                break
 
                     step1_fco_raw = ""
                     for _, r_s1 in w_group.iterrows():
@@ -2760,6 +2780,7 @@ with all_tabs[4]:
                     
                     w_record = {
                         "id": str(wid).strip(), 
+                        "tech": tech_val_str,
                         "shuttle": str(shuttle).strip(),
                         "kickoff_date": kickoff_date_str,
                         "est_ship_date": est_ship_str,
@@ -2780,7 +2801,7 @@ with all_tabs[4]:
                         lot_tag = extract_lot_id_tag(wid)
                         lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
 
-                        # 計算經過時間：改存純整數 (int)，方便表格依真實數字大小排序
+                        # 經過時間存為純整數 (int)，方便依數值大小排序
                         elapsed_days_num = None
                         if kickoff_date_str and actual_ship_date_str:
                             try:
@@ -2798,6 +2819,7 @@ with all_tabs[4]:
                             "Owner": rep_owner,
                             "團隊": rep_team,
                             "ID (Wafer)": str(wid).strip(),
+                            "Tech.": tech_val_str,
                             "下線日期": kickoff_date_str,
                             "出貨日": actual_ship_date_str,
                             "經過時間": elapsed_days_num
@@ -2836,11 +2858,13 @@ with all_tabs[4]:
                             html_table += f'<td class="owner-team-cell" rowspan="{team_rowspan}">{html_lib.escape(str(t_data["team_name"]))}</td><td class="merged-cell" rowspan="{team_rowspan}">{shipped_count}</td>'
                             is_first_in_team = False
                         
+                        tech_disp = html_lib.escape(w_data.get("tech", ""))
                         ko_disp = html_lib.escape(w_data["kickoff_date"])
                         est_disp = html_lib.escape(w_data["est_ship_date"])
                         due_cls = ' class="due-soon-cell"' if w_data.get("is_due_soon") else ""
                         html_table += (
                             f"<td{due_cls} style='white-space: nowrap;'>{html_lib.escape(w_data['id'])}</td>"
+                            f"<td{due_cls} style='white-space: nowrap;'>{tech_disp}</td>"
                             f"<td{due_cls} style='white-space: nowrap;'>{ko_disp}</td>"
                             f"<td{due_cls} style='white-space: nowrap;'>{est_disp}</td>"
                             f"<td{due_cls} style='white-space: nowrap;'>{w_data['step']}</td>"
