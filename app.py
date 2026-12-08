@@ -1187,7 +1187,7 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         }
         st.rerun()
 
-# 🎯 獨立局部刷新區塊：Ongoing Wafer 勾選與關閉彈出視窗皆在局部容器內完成，不整頁重跑、不跳回最上面
+# 獨立局部刷新區塊：Ongoing Wafer 勾選與關閉彈出視窗皆在局部容器內完成，不整頁重跑、不跳回最上面
 @optional_fragment
 def render_ongoing_table_fragment(wip_data_list):
     if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
@@ -1208,8 +1208,8 @@ def render_ongoing_table_fragment(wip_data_list):
     styled_df = display_df.style.apply(style_ongoing_rows, axis=1)
     curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
 
-    # 根據列數自動決定高度（超過 13 列啟用內部捲軸，避免外層網頁過長跳動）
-     calc_h = min(max(len(display_df) * 36 + 42, 180), 540) if len(display_df) > 12 else None
+    # 根據列數自動決定高度（超過 12 列啟用內部捲軸，避免外層網頁過長跳動）
+    calc_h = min(max(len(display_df) * 36 + 42, 180), 540) if len(display_df) > 12 else None
 
     selection = st.dataframe(
         styled_df,
@@ -1237,7 +1237,7 @@ def render_ongoing_table_fragment(wip_data_list):
             selected_item['_avail_steps']
         )
 
-# 🎯 獨立局部刷新區塊：Wafer History 傳入純 DataFrame 並在內部套用樣式 + 固定表格高度 500px，勾選時不跳回頂部
+# 獨立局部刷新區塊：Wafer History 傳入純 DataFrame 並在內部套用樣式 + 固定表格高度 500px，勾選時不跳回頂部
 @optional_fragment
 def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, has_scrap, wip_is_hold, original_display_route, display_route, hn_col_main, df_logs):
     col_cfg = {
@@ -1268,7 +1268,6 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
         column_config=col_cfg
     )
     
-    # 預留固定底部區塊容器，避免展開與收合時頁面高度劇烈塌縮導致捲軸上跳
     detail_box = st.container()
     with detail_box:
         if selected_route_row and selected_route_row.get("selection", {}).get("rows"):
@@ -1338,7 +1337,7 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
         else:
             st.caption("👆 點擊上方表格左側核取方塊，即可於此處檢視該站點 Action History 與執行 Edit Data。")
 
-# 🎯 獨立局部刷新區塊：Bank Wafers 上方篩選與勾選皆為局部刷新，不跳回頂部也不重讀雲端
+# 獨立局部刷新區塊：Bank Wafers 上方篩選與勾選皆為局部刷新，不跳回頂部也不重讀雲端
 @optional_fragment
 def render_bank_wafers_top_fragment(banked_wafers):
     bank_filter_options = ["All Shuttles (全部)"]
