@@ -170,11 +170,23 @@ def gas_safe_step(val):
     except:
         return s
 
-def format_kickoff_date(raw_val):
+# 🎯 統一日期格式為 YYYY-MM-DD (例如 2026/7/31、2026/3/9 -> 2026-07-31、2026-03-09)
+def normalize_date_str(raw_val, allow_fallback_text=False):
     s = str(raw_val).strip()
     if not s or s.upper() in ["NAN", "NONE", "BANK", "HOLD", "INPR", "SCRP"]:
         return ""
-    return s.split(" ")[0]
+    date_token = s.split(" ")[0].strip()
+    m = re.match(r'^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})$', date_token)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        return f"{y:04d}-{mo:02d}-{d:02d}"
+    try:
+        dt = pd.to_datetime(s)
+        if pd.notna(dt):
+            return dt.strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    return s if allow_fallback_text else date_token
 
 def find_est_ship_col(columns):
     for c in columns:
@@ -183,8 +195,16 @@ def find_est_ship_col(columns):
             return c
     return None
 
+# 相容各版本 Streamlit 的局部刷新裝飾器 (@st.fragment)，切換篩選選單時不重新執行整頁與不重讀資料
+def optional_fragment(func):
+    if hasattr(st, "fragment"):
+        return st.fragment(func)
+    if hasattr(st, "experimental_fragment"):
+        return st.experimental_fragment(func)
+    return func
+
 # 強韌版 Google Sheets 下載器：母表強制使用 /export?format=csv&gid=0 保留 BANK / HOLD / SCRP 原始文字
-@st.cache_data(ttl=25, show_spinner=False)
+@st.cache_data(ttl=120, show_spinner=False)
 def _download_sheet_from_google(sheet_name="route_template"):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -820,7 +840,7 @@ def build_process_flow_svgs():
     }
 
 # =========================================================================
-# 2. 將所有彈出視窗定義在全域
+# 2. 將所有彈出視窗與局部刷新區塊定義在全域
 # =========================================================================
 
 @make_auto_dismiss_dialog(" ", width="large")
@@ -1099,7 +1119,7 @@ def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
         st.error("⚠️ 雲端試算表母表 (`route_template`) 中尚未偵測到「預計出貨日」欄位，請先確認試算表欄位名稱包含「預計出貨日」或「Est. Ship Date」。")
         return
 
-    st.caption(f"💡 儲存後將直接更新至該 Wafer **最後一站** 的 `{est_col_name}` 欄位。")
+    st.caption(f"💡 儲存後將直接以統一格式 (`YYYY-MM-DD`) 更新至該 Wafer **最後一站** 的 `{est_col_name}` 欄位。")
 
     wafer_labels = [f"{r['shuttle']} ｜ {r['id']} (最終站: Step {r['last_step']})" for r in inpr_wafer_records]
     sel_idx = st.selectbox("選擇要設定的在製 Wafer：", options=range(len(wafer_labels)), format_func=lambda i: wafer_labels[i])
@@ -1129,7 +1149,8 @@ def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
         picked_dt = st.date_input("選擇預計出貨日期：", value=default_dt, key=f"est_dt_{sel_rec['id']}")
         new_est_str = picked_dt.strftime("%Y-%m-%d")
     elif mode == "✏️ 手動輸入文字 / 日期":
-        new_est_str = st.text_input("輸入預計出貨日 (例如 2026-12-25)：", value=curr_est, key=f"est_txt_{sel_rec['id']}").strip()
+        raw_input = st.text_input("輸入預計出貨日 (例如 2026-12-25)：", value=curr_est, key=f"est_txt_{sel_rec['id']}").strip()
+        new_est_str = normalize_date_str(raw_input, allow_fallback_text=True)
     else:
         new_est_str = ""
 
@@ -1141,6 +1162,408 @@ def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
             "new_val": new_est_str
         }
         st.rerun()
+
+# 🎯 獨立局部刷新區塊：切換 Shipped Wafers 下拉篩選時，不重新執行整頁也不重新讀取雲端母表
+@optional_fragment
+def render_shipped_wafers_fragment(all_shipped_data):
+    shipped_filter_options = ["All Shuttles (全部)"]
+    shipped_opt_to_shuttle = {}
+    if all_shipped_data:
+        df_sh_opt = pd.DataFrame(all_shipped_data).sort_values("_Lot_Sort")
+        for sh_k, sh_grp in df_sh_opt.groupby("_Shuttle_Key", sort=False):
+            lots_in_sh = []
+            for lt in sh_grp["_Lot_Tag"]:
+                if lt and lt not in lots_in_sh:
+                    lots_in_sh.append(lt)
+            opt_lbl = f"{sh_k} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_k
+            shipped_filter_options.append(opt_lbl)
+            shipped_opt_to_shuttle[opt_lbl] = sh_k
+
+    sh_h1, sh_h2 = st.columns([6.4, 1.6], vertical_alignment="bottom")
+    with sh_h1:
+        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.3rem;'>Shipped Wafers</div>", unsafe_allow_html=True)
+    with sh_h2:
+        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+        selected_shipped_opt = st.selectbox(
+            "shipped_shuttle_filter",
+            options=shipped_filter_options,
+            index=0,
+            label_visibility="collapsed"
+        )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    if all_shipped_data:
+        filtered_shipped_data = all_shipped_data
+        if selected_shipped_opt in shipped_opt_to_shuttle:
+            tgt_sh_key = shipped_opt_to_shuttle[selected_shipped_opt]
+            filtered_shipped_data = [sd for sd in all_shipped_data if sd["_Shuttle_Key"] == tgt_sh_key]
+
+        if filtered_shipped_data:
+            df_shipped = pd.DataFrame(filtered_shipped_data).drop(columns=["_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"])
+            st.dataframe(
+                df_shipped,
+                hide_index=True,
+                use_container_width=True
+            )
+        else:
+            st.info("目前所選的篩選條件下無已出貨的晶圓。")
+    else:
+        st.success("目前無已出貨的晶圓。")
+
+# 🎯 獨立局部刷新區塊：切換 KSR 右上角篩選時，不重新讀取雲端母表
+@optional_fragment
+def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
+    filter_options = ["All Shuttles (全部)"]
+    opt_to_shuttle = {}
+    if ksr_records:
+        df_tmp_opt = pd.DataFrame(ksr_records).sort_values("Lot_Sort")
+        for sh_name, sh_grp in df_tmp_opt.groupby("Shuttle", sort=False):
+            lots_in_sh = []
+            for lt in sh_grp["Lot_Tag"]:
+                if lt and lt not in lots_in_sh:
+                    lots_in_sh.append(lt)
+            opt_label = f"{sh_name} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_name
+            filter_options.append(opt_label)
+            opt_to_shuttle[opt_label] = sh_name
+
+    h_col1, h_col2, h_col3 = st.columns([1.6, 4.8, 1.6], vertical_alignment="bottom")
+    with h_col1:
+        st.markdown(
+            '<div class="ksr-legend">'
+            '<span style="color: #009944;">■ 綠: Normal Run</span><br>'
+            '<span style="color: #92278f;">■ 紫: Hold Wafer</span><br>'
+            '<span style="color: #d9534f;">■ 紅: 報廢 (SCRP)</span>'
+            '</div>',
+            unsafe_allow_html=True
+        )
+    with h_col2:
+        st.markdown('<div class="ksr-title">Wafer in Process by Stage</div>', unsafe_allow_html=True)
+    with h_col3:
+        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+        selected_ksr_opt = st.selectbox(
+            "ksr_shuttle_filter",
+            options=filter_options,
+            index=0,
+            label_visibility="collapsed"
+        )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    st.markdown('<div class="ksr-divider"></div>', unsafe_allow_html=True)
+
+    if not has_wafer_col:
+        st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
+        return
+
+    filtered_ksr_records = ksr_records
+    if selected_ksr_opt in opt_to_shuttle:
+        target_sh = opt_to_shuttle[selected_ksr_opt]
+        filtered_ksr_records = [r for r in ksr_records if r["Shuttle"] == target_sh]
+
+    if not filtered_ksr_records:
+        st.info("目前所選的篩選條件下，產線沒有任何在製中 (WIP) 的晶圓。")
+        return
+
+    df_items = pd.DataFrame(filtered_ksr_records)
+
+    step_totals = []
+    for (step_s, step_lbl, x_p, sec_s), grp in df_items.groupby(["Step", "Step_Label", "x_pos", "Section"], sort=False):
+        desc_sample = grp["Step Description"].iloc[0] if not grp.empty else ""
+        display_full_step = f"{step_lbl} ({step_s})" if step_lbl != step_s else step_s
+        step_totals.append({
+            "Step": step_s,
+            "Step_Label": step_lbl,
+            "Display_Step": display_full_step,
+            "Section": sec_s,
+            "Total": len(grp),
+            "Desc": desc_sample,
+            "x_pos": x_p,
+            "items": grp.to_dict("records")
+        })
+    df_totals = pd.DataFrame(step_totals).sort_values("x_pos")
+
+    svg_w = 1200.0
+    svg_h = 355.0
+    pad_l = 35.0
+    pad_r = 75.0
+    base_y = 260.0
+    sec_y = 52.0
+    max_bar_area_h = 160.0
+
+    def to_px_x(vx):
+        return pad_l + (vx / 100.0) * (svg_w - pad_l - pad_r)
+
+    max_cnt = max(int(df_totals["Total"].max()), 5)
+    unit_h = max_bar_area_h / float(max_cnt)
+
+    sections_meta = [
+        ("sec_w2w", "W2W Bonding", B_POS[1], B_POS[27]),
+        ("sec_grinding", "Grinding", B_POS[27], B_POS[37]),
+        ("sec_etch", "TSV Etch Section", B_POS[37], B_POS[61]),
+        ("sec_cu_ecp", "TSV Cu ECP", B_POS[61], B_POS[68]),
+        ("sec_cu_pad", "T-Pad", B_POS[68], B_POS[69]),
+        ("sec_bump", "Bumping Section", B_POS[69], B_POS[88]),
+        ("sec_dicing", "Dicing", B_POS[88], B_POS[92]),
+    ]
+    sec_bounds_map = {
+        "W2W Bonding": (B_POS[1], B_POS[27]),
+        "Grinding": (B_POS[27], B_POS[37]),
+        "TSV Etch Section": (B_POS[37], B_POS[61]),
+        "TSV Cu ECP": (B_POS[61], B_POS[68]),
+        "T-Pad": (B_POS[68], B_POS[69]),
+        "Bumping Section": (B_POS[69], B_POS[88]),
+        "Dicing": (B_POS[88], B_POS[92]),
+    }
+    boundaries = [
+        ("1", B_POS[1]),
+        ("27", B_POS[27]),
+        ("37", B_POS[37]),
+        ("61", B_POS[61]),
+        ("68", B_POS[68]),
+        ("69", B_POS[69]),
+        ("88", B_POS[88]),
+        ("92", B_POS[92]),
+    ]
+
+    raw_records = df_totals.to_dict("records")
+    min_bar_gap = 14.0
+    bar_w = 9.0
+
+    for r in raw_records:
+        r["draw_px"] = to_px_x(r["x_pos"])
+
+    for sec_name, (sb1, sb2) in sec_bounds_map.items():
+        grp_recs = [r for r in raw_records if r["Section"] == sec_name]
+        if len(grp_recs) <= 1:
+            continue
+        left_lim = to_px_x(sb1) + bar_w / 2.0 + 2.0
+        right_lim = to_px_x(sb2) - bar_w / 2.0 - 2.0
+        for idx_g in range(1, len(grp_recs)):
+            if grp_recs[idx_g]["draw_px"] - grp_recs[idx_g - 1]["draw_px"] < min_bar_gap:
+                grp_recs[idx_g]["draw_px"] = grp_recs[idx_g - 1]["draw_px"] + min_bar_gap
+        if grp_recs[-1]["draw_px"] > right_lim:
+            grp_recs[-1]["draw_px"] = right_lim
+            for idx_g in range(len(grp_recs) - 2, -1, -1):
+                if grp_recs[idx_g + 1]["draw_px"] - grp_recs[idx_g]["draw_px"] < min_bar_gap:
+                    grp_recs[idx_g]["draw_px"] = max(left_lim, grp_recs[idx_g + 1]["draw_px"] - min_bar_gap)
+
+    last_tier_px = [-999.0, -999.0]
+    for r in raw_records:
+        px = r["draw_px"]
+        lbl_min_dist = max(24.0, len(str(r["Step_Label"])) * 8.5 + 6.0)
+        if px - last_tier_px[0] >= lbl_min_dist:
+            r["lbl_tier"] = 0
+            last_tier_px[0] = px
+        else:
+            r["lbl_tier"] = 1
+            last_tier_px[1] = px
+
+    svg_parts = []
+    svg_parts.append(
+        f'<svg viewBox="0 0 {svg_w} {svg_h}" style="width: 100%; height: auto; display: block; overflow: visible;">'
+        '<defs>'
+        '<marker id="ksr-arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#666666"/></marker>'
+        '<marker id="ksr-arr-l" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 10 1 L 0 5 L 10 9 z" fill="#666666"/></marker>'
+        '<marker id="ksr-axis-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#000000"/></marker>'
+        '</defs>'
+    )
+
+    active_px_list = [r["draw_px"] for r in raw_records]
+    for b_lbl, bx in boundaries:
+        px = to_px_x(bx)
+        svg_parts.append(f'<line x1="{px:.1f}" y1="15" x2="{px:.1f}" y2="{base_y + 52:.1f}" stroke="#dcdcdc" stroke-width="1.5" stroke-dasharray="5,4" />')
+        if all(abs(px - apx) > 22.0 for apx in active_px_list):
+            svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y - 6:.1f}" x2="{px:.1f}" y2="{base_y + 6:.1f}" stroke="#999999" stroke-width="1.5" />')
+            svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
+
+    sec_click_labels = []
+    for s_id, s_name, sx1, sx2 in sections_meta:
+        px1 = to_px_x(sx1) + 4.0
+        px2 = to_px_x(sx2) - 4.0
+        pmid = (px1 + px2) / 2.0
+        svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#666666" stroke-width="1.5" marker-start="url(#ksr-arr-l)" marker-end="url(#ksr-arr-r)" />')
+        svg_parts.append(f'<text class="sec-svg-txt-{s_id}" x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="13.5" fill="#777777" font-family="sans-serif">{html_lib.escape(s_name)}</text>')
+        l_pct = (px1 / svg_w) * 100.0
+        w_pct = ((px2 - px1) / svg_w) * 100.0
+        sec_click_labels.append(
+            f'<label for="pf_rad_{s_id}" class="ksr-sec-hit hit-open-{s_id}" title="點擊顯示 {html_lib.escape(s_name)} Process Flow" '
+            f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
+            f'<label for="pf_rad_none" class="ksr-sec-hit hit-close-{s_id}" title="點擊收合 Process Flow" '
+            f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
+        )
+
+    axis_end_x = svg_w - pad_r + 18.0
+    svg_parts.append(f'<line x1="{pad_l - 15:.1f}" y1="{base_y:.1f}" x2="{axis_end_x:.1f}" y2="{base_y:.1f}" stroke="#000000" stroke-width="2" marker-end="url(#ksr-axis-r)" />')
+    svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y - 10:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">片數</text>')
+    svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y + 23:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">Step</text>')
+
+    overlay_divs = []
+    status_order = {"Normal Run": 0, "Hold Wafer": 1, "Scrap (報廢)": 2}
+
+    for idx_r, s_row in enumerate(raw_records):
+        px = s_row["draw_px"]
+        items_sorted = sorted(s_row["items"], key=lambda x: status_order.get(x["Status"], 9))
+        
+        curr_bottom_y = base_y
+        for st_cat in ["Normal Run", "Hold Wafer", "Scrap (報廢)"]:
+            sub_items = [it for it in items_sorted if it["Status"] == st_cat]
+            if not sub_items:
+                continue
+            seg_h = len(sub_items) * unit_h
+            rect_y = curr_bottom_y - seg_h
+            color_hex = sub_items[0]["Color"]
+            svg_parts.append(
+                f'<rect x="{px - bar_w/2.0:.1f}" y="{rect_y:.1f}" width="{bar_w:.1f}" height="{seg_h:.1f}" '
+                f'fill="{color_hex}" stroke="#000000" stroke-width="1.2" />'
+            )
+            curr_bottom_y = rect_y
+
+        total_cnt = int(s_row["Total"])
+        top_bar_y = base_y - total_cnt * unit_h
+
+        svg_parts.append(f'<text x="{px:.1f}" y="{top_bar_y - 8:.1f}" text-anchor="middle" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">{total_cnt}</text>')
+
+        if s_row["lbl_tier"] == 0:
+            svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 7:.1f}" stroke="#000000" stroke-width="2" />')
+            svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
+            hit_bot_y = base_y + 30.0
+        else:
+            svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 27:.1f}" stroke="#555555" stroke-width="1.3" />')
+            svg_parts.append(f'<circle cx="{px:.1f}" cy="{base_y + 27:.1f}" r="2" fill="#555555" />')
+            svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 43:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
+            hit_bot_y = base_y + 48.0
+
+        left_half = 13.0
+        right_half = 13.0
+        if idx_r > 0:
+            left_half = min(left_half, (px - raw_records[idx_r - 1]["draw_px"]) / 2.0)
+        if idx_r < len(raw_records) - 1:
+            right_half = min(right_half, (raw_records[idx_r + 1]["draw_px"] - px) / 2.0)
+        hit_left_pct = ((px - left_half) / svg_w) * 100.0
+        hit_w_pct = ((left_half + right_half) / svg_w) * 100.0
+        top_pct = ((top_bar_y - 18.0) / svg_h) * 100.0
+        height_pct = ((hit_bot_y - (top_bar_y - 18.0)) / svg_h) * 100.0
+
+        center_pct = (px / svg_w) * 100.0
+        tip_pos_style = "right: 0; transform: translateX(0);" if center_pct > 80 else ("left: 0; transform: translateX(0);" if center_pct < 20 else "left: 50%; transform: translateX(-50%);")
+
+        wafer_lines_list = []
+        for it in items_sorted:
+            line_str = f'<div style="margin-top: 4px;"><span style="color: {it["Color"]};">●</span> {html_lib.escape(it["Shuttle"])} <b>({html_lib.escape(it["Wafer ID"])})</b>'
+            if it["Status"] == "Hold Wafer":
+                h_txt = html_lib.escape(it["Hold_Note"]) if it["Hold_Note"] else "無備註 (No Hold Note)"
+                line_str += f'<div style="color: #e599f7; font-size: 11.5px; margin-left: 14px; white-space: normal;">↳ Hold Note: {h_txt}</div>'
+            elif it["Status"] == "Scrap (報廢)" and it["Hold_Note"]:
+                s_txt = html_lib.escape(it["Hold_Note"])
+                line_str += f'<div style="color: #ffa8a8; font-size: 11.5px; margin-left: 14px; white-space: normal;">↳ Scrap Note: {s_txt}</div>'
+            line_str += '</div>'
+            wafer_lines_list.append(line_str)
+
+        wafer_lines_html = "".join(wafer_lines_list)
+        desc_txt = html_lib.escape(s_row["Desc"])
+
+        overlay_divs.append(
+            f'<div class="ksr-hit" tabindex="0" style="left: {hit_left_pct:.2f}%; width: {hit_w_pct:.2f}%; top: {top_pct:.2f}%; height: {height_pct:.2f}%;">'
+            f'<div class="ksr-tip" style="{tip_pos_style}">'
+            f'<div style="font-weight: bold; font-size: 13px; color: #ffd43b; border-bottom: 1px solid #495057; padding-bottom: 4px; margin-bottom: 4px;">'
+            f'Step {html_lib.escape(s_row["Display_Step"])} ｜ {html_lib.escape(s_row["Section"])} ({total_cnt} 片)'
+            f'</div>'
+            f'<div style="font-size: 12px; color: #ced4da; margin-bottom: 4px;">{desc_txt}</div>'
+            f'{wafer_lines_html}'
+            f'</div></div>'
+        )
+
+    svg_parts.append('</svg>')
+
+    hold_summary_html = ""
+    df_holds = df_items[df_items["Status"] == "Hold Wafer"]
+    if not df_holds.empty:
+        hold_cards = []
+        for _, hrow in df_holds.iterrows():
+            st_disp = f"{hrow['Step_Label']} ({hrow['Step']})" if hrow['Step_Label'] != hrow['Step'] else hrow['Step']
+            h_note = html_lib.escape(hrow["Hold_Note"]) if hrow["Hold_Note"] else "無備註"
+            hold_cards.append(
+                f'<div style="margin: 4px 0; font-size: 14px; line-height: 1.5;">'
+                f'<span style="color: #92278f; font-weight: bold;">● Step {html_lib.escape(st_disp)}</span> ｜ '
+                f'<b>{html_lib.escape(hrow["Shuttle"])} ({html_lib.escape(hrow["Wafer ID"])})</b> — '
+                f'<span style="color: #c92a2a; font-weight: bold;">Hold Note: {h_note}</span>'
+                f'</div>'
+            )
+        hold_summary_html = (
+            '<div style="background-color: #f8f0fc; border-left: 4px solid #92278f; padding: 10px 16px; border-radius: 4px; margin: 10px 0 14px 0;">'
+            '<div style="font-weight: bold; color: #92278f; font-size: 15px; margin-bottom: 4px;">⚠️ Current Hold Lots (暫停在製清單)</div>'
+            f'{"".join(hold_cards)}'
+            '</div>'
+        )
+
+    ksr_interactive_html = (
+        '<style>'
+        '.pf-rad { display: none !important; }'
+        '.ksr-wrap { position: relative; width: 100%; background: #ffffff; border: 1px solid #e9ecef; border-radius: 8px; padding: 14px 10px 18px 10px; margin-bottom: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }'
+        '.ksr-stage { position: relative; width: 100%; min-width: 880px; }'
+        '.ksr-sec-hit { position: absolute; top: 3%; height: 17%; cursor: pointer; z-index: 15; border-radius: 6px; transition: background 0.15s ease; }'
+        '.ksr-sec-hit:hover { background: rgba(13, 110, 253, 0.09); }'
+        '.hit-close-sec_w2w, .hit-close-sec_grinding, .hit-close-sec_etch, .hit-close-sec_cu_ecp, .hit-close-sec_cu_pad, .hit-close-sec_bump, .hit-close-sec_dicing { display: none; }'
+        '#pf_rad_sec_w2w:checked ~ .ksr-wrap .hit-open-sec_w2w { display: none; }'
+        '#pf_rad_sec_w2w:checked ~ .ksr-wrap .hit-close-sec_w2w { display: block; background: rgba(13, 110, 253, 0.12); }'
+        '#pf_rad_sec_w2w:checked ~ .ksr-wrap .sec-svg-txt-sec_w2w { fill: #0d6efd !important; font-weight: bold; }'
+        '#pf_rad_sec_grinding:checked ~ .ksr-wrap .hit-open-sec_grinding { display: none; }'
+        '#pf_rad_sec_grinding:checked ~ .ksr-wrap .hit-close-sec_grinding { display: block; background: rgba(13, 110, 253, 0.12); }'
+        '#pf_rad_sec_grinding:checked ~ .ksr-wrap .sec-svg-txt-sec_grinding { fill: #0d6efd !important; font-weight: bold; }'
+        '#pf_rad_sec_etch:checked ~ .ksr-wrap .hit-open-sec_etch { display: none; }'
+        '#pf_rad_sec_etch:checked ~ .ksr-wrap .hit-close-sec_etch { display: block; background: rgba(13, 110, 253, 0.12); }'
+        '#pf_rad_sec_etch:checked ~ .ksr-wrap .sec-svg-txt-sec_etch { fill: #0d6efd !important; font-weight: bold; }'
+        '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .hit-open-sec_cu_ecp { display: none; }'
+        '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .hit-close-sec_cu_ecp { display: block; background: rgba(13, 110, 253, 0.12); }'
+        '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .sec-svg-txt-sec_cu_ecp { fill: #0d6efd !important; font-weight: bold; }'
+        '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .hit-open-sec_cu_pad { display: none; }'
+        '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .hit-close-sec_cu_pad { display: block; background: rgba(13, 110, 253, 0.12); }'
+        '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .sec-svg-txt-sec_cu_pad { fill: #0d6efd !important; font-weight: bold; }'
+        '#pf_rad_sec_bump:checked ~ .ksr-wrap .hit-open-sec_bump { display: none; }'
+        '#pf_rad_sec_bump:checked ~ .ksr-wrap .hit-close-sec_bump { display: block; background: rgba(13, 110, 253, 0.12); }'
+        '#pf_rad_sec_bump:checked ~ .ksr-wrap .sec-svg-txt-sec_bump { fill: #0d6efd !important; font-weight: bold; }'
+        '#pf_rad_sec_dicing:checked ~ .ksr-wrap .hit-open-sec_dicing { display: none; }'
+        '#pf_rad_sec_dicing:checked ~ .ksr-wrap .hit-close-sec_dicing { display: block; background: rgba(13, 110, 253, 0.12); }'
+        '#pf_rad_sec_dicing:checked ~ .ksr-wrap .sec-svg-txt-sec_dicing { fill: #0d6efd !important; font-weight: bold; }'
+        '.ksr-hit { position: absolute; cursor: pointer; z-index: 10; outline: none; -webkit-tap-highlight-color: transparent; }'
+        '.ksr-hit:hover, .ksr-hit:focus, .ksr-hit:active { background: rgba(13, 110, 253, 0.1); border-radius: 4px; }'
+        '.ksr-tip { display: none; position: absolute; bottom: 102%; min-width: 220px; max-width: 340px; background: rgba(33, 37, 41, 0.96); color: #ffffff; padding: 10px 14px; border-radius: 6px; font-size: 12.5px; white-space: nowrap; z-index: 999; box-shadow: 0 4px 14px rgba(0,0,0,0.25); pointer-events: none; line-height: 1.45; }'
+        '.ksr-hit:hover .ksr-tip, .ksr-hit:focus .ksr-tip, .ksr-hit:active .ksr-tip { display: block; }'
+        '.pf-flow-panel { display: none; width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; padding: 16px 4px 8px 4px; margin-top: 6px; background: transparent; border: none; }'
+        '#pf_rad_sec_w2w:checked ~ .pf-panel-bonding, #pf_rad_sec_grinding:checked ~ .pf-panel-bonding { display: block; }'
+        '#pf_rad_sec_etch:checked ~ .pf-panel-etch { display: block; }'
+        '#pf_rad_sec_cu_ecp:checked ~ .pf-panel-cu_ecp { display: block; }'
+        '#pf_rad_sec_cu_pad:checked ~ .pf-panel-cu_pad { display: block; }'
+        '#pf_rad_sec_bump:checked ~ .pf-panel-bump { display: block; }'
+        '#pf_rad_sec_dicing:checked ~ .pf-panel-dicing { display: block; }'
+        '@media screen and (max-width: 920px) {'
+        '  .ksr-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; padding-top: 75px; }'
+        '}'
+        '</style>'
+        '<div>'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_none" class="pf-rad">'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_w2w" class="pf-rad">'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_grinding" class="pf-rad">'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_etch" class="pf-rad">'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_cu_ecp" class="pf-rad">'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_cu_pad" class="pf-rad">'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_bump" class="pf-rad">'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_dicing" class="pf-rad">'
+        '<div class="mobile-swipe-hint">📱 手機可左右滑動圖表；輕點長條看 Wafer 明細，輕點上方區間名稱顯示 Process Flow</div>'
+        f'<div class="ksr-wrap"><div class="ksr-stage">{"".join(svg_parts)}{"".join(sec_click_labels)}{"".join(overlay_divs)}</div></div>'
+        '<div style="font-size: 12.5px; color: #6c757d; margin-bottom: 8px;">'
+        '💡 提示：滑鼠移至長條上可檢視 Shuttle / Wafer ID；<b>直接點擊圖表上方的區間名稱（如 W2W Bonding、T-Pad 等）</b>即可在下方展開對應 Process Flow（再次點擊可收合）。'
+        '</div>'
+        f'{hold_summary_html}'
+        f'<div class="pf-flow-panel pf-panel-bonding">{pf_svgs["bonding"]}</div>'
+        f'<div class="pf-flow-panel pf-panel-etch">{pf_svgs["etch"]}</div>'
+        f'<div class="pf-flow-panel pf-panel-cu_ecp">{pf_svgs["cu_ecp"]}</div>'
+        f'<div class="pf-flow-panel pf-panel-cu_pad">{pf_svgs["cu_pad"]}</div>'
+        f'<div class="pf-flow-panel pf-panel-bump">{pf_svgs["bump"]}</div>'
+        f'<div class="pf-flow-panel pf-panel-dicing">{pf_svgs["dicing"]}</div>'
+        '</div>'
+    )
+
+    st.markdown(ksr_interactive_html, unsafe_allow_html=True)
 
 all_tabs = st.tabs([
     "🔍 Ongoing Wafer", 
@@ -1610,7 +2033,6 @@ with all_tabs[1]:
                 "check point", "spc data", "result", "check out time", "q time", 
                 "spc group", "target", "ucl", "lcl", "spc result", "hold note"
             ]
-            # 若母表已有預計出貨日欄位，也在 Wafer History 末端顯示方便檢視
             est_col_hist = find_est_ship_col(display_route.columns)
             
             final_cols = []
@@ -2008,10 +2430,9 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview (含下線日期、預計出貨日最後一站讀寫、Shipped Wafers 篩選)
+# 📊 頁籤 5: Wafer Overview (統一 YYYY-MM-DD 日期格式 + Fragment 零延遲篩選)
 # =========================================================================
 with all_tabs[4]:
-    # 處理「設定預計出貨日」送出並寫入該 Wafer 最後一站
     if "est_ship_update_action" in st.session_state:
         ea = st.session_state.est_ship_update_action
         del st.session_state["est_ship_update_action"]
@@ -2099,7 +2520,7 @@ with all_tabs[4]:
                     total_steps = len(w_group)
                     has_scrap, is_banked, wip_idx = False, False, total_steps  
 
-                    # 1. 下線日期：自動擷取第 1 站 (Step 1) 的 Check out Time
+                    # 1. 下線日期：自動擷取第 1 站 (Step 1) Check out Time，並統一格式化為 YYYY-MM-DD
                     step1_fco_raw = ""
                     for _, r_s1 in w_group.iterrows():
                         if clean_step(r_s1.get(step_col, "")) == "1":
@@ -2107,14 +2528,13 @@ with all_tabs[4]:
                             break
                     if not step1_fco_raw and not w_group.empty:
                         step1_fco_raw = str(w_group.iloc[0].get(fco_col, "")).strip()
-                    kickoff_date_str = format_kickoff_date(step1_fco_raw)
+                    kickoff_date_str = normalize_date_str(step1_fco_raw, allow_fallback_text=False)
 
-                    # 2. 預計出貨日：只抓取該 Wafer 最後一站的欄位值，空白則維持空白
+                    # 2. 預計出貨日：只抓取該 Wafer 最後一站的值，並統一格式化為 YYYY-MM-DD
                     last_row = w_group.iloc[-1]
                     last_step_no = clean_step(last_row.get(step_col, ""))
-                    est_ship_str = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
-                    if est_ship_str.lower() in ["nan", "none"]:
-                        est_ship_str = ""
+                    raw_est_val = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
+                    est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
                     
                     for idx, row in w_group.iterrows():
                         fco = str(row.get(fco_col, "")).strip().upper()
@@ -2232,7 +2652,6 @@ with all_tabs[4]:
                     if shuttle not in valid_shuttles: valid_shuttles[shuttle] = {"owner": rep_owner, "teams": []}
                     valid_shuttles[shuttle]["teams"].append({"team_name": rep_team, "wafers": team_valid_wafers})
 
-            # 頂部標題列與右上角「📅 設定預計出貨日」按鈕
             ov_h1, ov_h2 = st.columns([6.4, 1.6], vertical_alignment="center")
             with ov_h1:
                 st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
@@ -2289,50 +2708,8 @@ with all_tabs[4]:
                 
             st.markdown("---")
 
-            # Shipped Wafers 區塊：新增右上角小巧 Shuttle (Lot) 下拉篩選選單
-            shipped_filter_options = ["All Shuttles (全部)"]
-            shipped_opt_to_shuttle = {}
-            if all_shipped_data:
-                df_sh_opt = pd.DataFrame(all_shipped_data).sort_values("_Lot_Sort")
-                for sh_k, sh_grp in df_sh_opt.groupby("_Shuttle_Key", sort=False):
-                    lots_in_sh = []
-                    for lt in sh_grp["_Lot_Tag"]:
-                        if lt and lt not in lots_in_sh:
-                            lots_in_sh.append(lt)
-                    opt_lbl = f"{sh_k} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_k
-                    shipped_filter_options.append(opt_lbl)
-                    shipped_opt_to_shuttle[opt_lbl] = sh_k
-
-            sh_h1, sh_h2 = st.columns([6.4, 1.6], vertical_alignment="bottom")
-            with sh_h1:
-                st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.3rem;'>Shipped Wafers</div>", unsafe_allow_html=True)
-            with sh_h2:
-                st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
-                selected_shipped_opt = st.selectbox(
-                    "shipped_shuttle_filter",
-                    options=shipped_filter_options,
-                    index=0,
-                    label_visibility="collapsed"
-                )
-                st.markdown('</div>', unsafe_allow_html=True)
-
-            if all_shipped_data:
-                filtered_shipped_data = all_shipped_data
-                if selected_shipped_opt in shipped_opt_to_shuttle:
-                    tgt_sh_key = shipped_opt_to_shuttle[selected_shipped_opt]
-                    filtered_shipped_data = [sd for sd in all_shipped_data if sd["_Shuttle_Key"] == tgt_sh_key]
-
-                if filtered_shipped_data:
-                    df_shipped = pd.DataFrame(filtered_shipped_data).drop(columns=["_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"])
-                    st.dataframe(
-                        df_shipped,
-                        hide_index=True,
-                        use_container_width=True
-                    )
-                else:
-                    st.info("目前所選的篩選條件下無已出貨的晶圓。")
-            else:
-                st.success("目前無已出貨的晶圓。")
+            # 呼叫獨立局部刷新區塊：切換下拉選單時秒切表格，不重新讀取整頁與雲端資料
+            render_shipped_wafers_fragment(all_shipped_data)
                 
         else:
             st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
@@ -2345,7 +2722,7 @@ with all_tabs[4]:
             st.rerun()
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR) - T-Pad (T開頭步驟) + 右上角 Shuttle(Lot) 篩選
+# 📈 頁籤 6: Key Stage Report (KSR) - T-Pad (T開頭步驟) + Fragment 零延遲篩選
 # =========================================================================
 with all_tabs[5]:
     df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
@@ -2405,9 +2782,6 @@ with all_tabs[5]:
         elif m_val < 88: return "Bumping Section"
         else: return "Dicing"
 
-    ksr_records = []
-    has_wafer_col = False
-
     if not df_ksr.empty:
         wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
         step_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
@@ -2417,9 +2791,10 @@ with all_tabs[5]:
         hold_note_col = next((c for c in df_ksr.columns if "hold note" in str(c).lower() or "hold_note" in str(c).lower()), "Hold Note")
 
         log_hold_map = build_log_hold_note_map(df_ksr_logs)
+        ksr_records = []
+        has_wafer_col = (wafer_col in df_ksr.columns)
 
-        if wafer_col in df_ksr.columns:
-            has_wafer_col = True
+        if has_wafer_col:
             for wid, w_group in df_ksr.groupby(wafer_col, sort=False):
                 if not str(wid).strip():
                     continue
@@ -2498,359 +2873,10 @@ with all_tabs[5]:
                         "x_pos": step_to_x_pos(step_str)
                     })
 
-    filter_options = ["All Shuttles (全部)"]
-    opt_to_shuttle = {}
-    if ksr_records:
-        df_tmp_opt = pd.DataFrame(ksr_records).sort_values("Lot_Sort")
-        for sh_name, sh_grp in df_tmp_opt.groupby("Shuttle", sort=False):
-            lots_in_sh = []
-            for lt in sh_grp["Lot_Tag"]:
-                if lt and lt not in lots_in_sh:
-                    lots_in_sh.append(lt)
-            opt_label = f"{sh_name} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_name
-            filter_options.append(opt_label)
-            opt_to_shuttle[opt_label] = sh_name
-
-    h_col1, h_col2, h_col3 = st.columns([1.6, 4.8, 1.6], vertical_alignment="bottom")
-    with h_col1:
-        st.markdown(
-            '<div class="ksr-legend">'
-            '<span style="color: #009944;">■ 綠: Normal Run</span><br>'
-            '<span style="color: #92278f;">■ 紫: Hold Wafer</span><br>'
-            '<span style="color: #d9534f;">■ 紅: 報廢 (SCRP)</span>'
-            '</div>',
-            unsafe_allow_html=True
-        )
-    with h_col2:
-        st.markdown('<div class="ksr-title">Wafer in Process by Stage</div>', unsafe_allow_html=True)
-    with h_col3:
-        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
-        selected_ksr_opt = st.selectbox(
-            "ksr_shuttle_filter",
-            options=filter_options,
-            index=0,
-            label_visibility="collapsed"
-        )
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    st.markdown('<div class="ksr-divider"></div>', unsafe_allow_html=True)
-
-    if not df_ksr.empty:
-        if has_wafer_col:
-            filtered_ksr_records = ksr_records
-            if selected_ksr_opt in opt_to_shuttle:
-                target_sh = opt_to_shuttle[selected_ksr_opt]
-                filtered_ksr_records = [r for r in ksr_records if r["Shuttle"] == target_sh]
-
-            if filtered_ksr_records:
-                df_items = pd.DataFrame(filtered_ksr_records)
-
-                step_totals = []
-                for (step_s, step_lbl, x_p, sec_s), grp in df_items.groupby(["Step", "Step_Label", "x_pos", "Section"], sort=False):
-                    desc_sample = grp["Step Description"].iloc[0] if not grp.empty else ""
-                    display_full_step = f"{step_lbl} ({step_s})" if step_lbl != step_s else step_s
-                    step_totals.append({
-                        "Step": step_s,
-                        "Step_Label": step_lbl,
-                        "Display_Step": display_full_step,
-                        "Section": sec_s,
-                        "Total": len(grp),
-                        "Desc": desc_sample,
-                        "x_pos": x_p,
-                        "items": grp.to_dict("records")
-                    })
-                df_totals = pd.DataFrame(step_totals).sort_values("x_pos")
-
-                svg_w = 1200.0
-                svg_h = 355.0
-                pad_l = 35.0
-                pad_r = 75.0
-                base_y = 260.0
-                sec_y = 52.0
-                max_bar_area_h = 160.0
-
-                def to_px_x(vx):
-                    return pad_l + (vx / 100.0) * (svg_w - pad_l - pad_r)
-
-                max_cnt = max(int(df_totals["Total"].max()), 5)
-                unit_h = max_bar_area_h / float(max_cnt)
-
-                sections_meta = [
-                    ("sec_w2w", "W2W Bonding", B_POS[1], B_POS[27]),
-                    ("sec_grinding", "Grinding", B_POS[27], B_POS[37]),
-                    ("sec_etch", "TSV Etch Section", B_POS[37], B_POS[61]),
-                    ("sec_cu_ecp", "TSV Cu ECP", B_POS[61], B_POS[68]),
-                    ("sec_cu_pad", "T-Pad", B_POS[68], B_POS[69]),
-                    ("sec_bump", "Bumping Section", B_POS[69], B_POS[88]),
-                    ("sec_dicing", "Dicing", B_POS[88], B_POS[92]),
-                ]
-                sec_bounds_map = {
-                    "W2W Bonding": (B_POS[1], B_POS[27]),
-                    "Grinding": (B_POS[27], B_POS[37]),
-                    "TSV Etch Section": (B_POS[37], B_POS[61]),
-                    "TSV Cu ECP": (B_POS[61], B_POS[68]),
-                    "T-Pad": (B_POS[68], B_POS[69]),
-                    "Bumping Section": (B_POS[69], B_POS[88]),
-                    "Dicing": (B_POS[88], B_POS[92]),
-                }
-                boundaries = [
-                    ("1", B_POS[1]),
-                    ("27", B_POS[27]),
-                    ("37", B_POS[37]),
-                    ("61", B_POS[61]),
-                    ("68", B_POS[68]),
-                    ("69", B_POS[69]),
-                    ("88", B_POS[88]),
-                    ("92", B_POS[92]),
-                ]
-
-                raw_records = df_totals.to_dict("records")
-                min_bar_gap = 14.0
-                bar_w = 9.0
-
-                for r in raw_records:
-                    r["draw_px"] = to_px_x(r["x_pos"])
-
-                for sec_name, (sb1, sb2) in sec_bounds_map.items():
-                    grp_recs = [r for r in raw_records if r["Section"] == sec_name]
-                    if len(grp_recs) <= 1:
-                        continue
-                    left_lim = to_px_x(sb1) + bar_w / 2.0 + 2.0
-                    right_lim = to_px_x(sb2) - bar_w / 2.0 - 2.0
-                    for idx_g in range(1, len(grp_recs)):
-                        if grp_recs[idx_g]["draw_px"] - grp_recs[idx_g - 1]["draw_px"] < min_bar_gap:
-                            grp_recs[idx_g]["draw_px"] = grp_recs[idx_g - 1]["draw_px"] + min_bar_gap
-                    if grp_recs[-1]["draw_px"] > right_lim:
-                        grp_recs[-1]["draw_px"] = right_lim
-                        for idx_g in range(len(grp_recs) - 2, -1, -1):
-                            if grp_recs[idx_g + 1]["draw_px"] - grp_recs[idx_g]["draw_px"] < min_bar_gap:
-                                grp_recs[idx_g]["draw_px"] = max(left_lim, grp_recs[idx_g + 1]["draw_px"] - min_bar_gap)
-
-                last_tier_px = [-999.0, -999.0]
-                for r in raw_records:
-                    px = r["draw_px"]
-                    lbl_min_dist = max(24.0, len(str(r["Step_Label"])) * 8.5 + 6.0)
-                    if px - last_tier_px[0] >= lbl_min_dist:
-                        r["lbl_tier"] = 0
-                        last_tier_px[0] = px
-                    else:
-                        r["lbl_tier"] = 1
-                        last_tier_px[1] = px
-
-                svg_parts = []
-                svg_parts.append(
-                    f'<svg viewBox="0 0 {svg_w} {svg_h}" style="width: 100%; height: auto; display: block; overflow: visible;">'
-                    '<defs>'
-                    '<marker id="ksr-arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#666666"/></marker>'
-                    '<marker id="ksr-arr-l" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 10 1 L 0 5 L 10 9 z" fill="#666666"/></marker>'
-                    '<marker id="ksr-axis-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#000000"/></marker>'
-                    '</defs>'
-                )
-
-                active_px_list = [r["draw_px"] for r in raw_records]
-                for b_lbl, bx in boundaries:
-                    px = to_px_x(bx)
-                    svg_parts.append(f'<line x1="{px:.1f}" y1="15" x2="{px:.1f}" y2="{base_y + 52:.1f}" stroke="#dcdcdc" stroke-width="1.5" stroke-dasharray="5,4" />')
-                    if all(abs(px - apx) > 22.0 for apx in active_px_list):
-                        svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y - 6:.1f}" x2="{px:.1f}" y2="{base_y + 6:.1f}" stroke="#999999" stroke-width="1.5" />')
-                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
-
-                sec_click_labels = []
-                for s_id, s_name, sx1, sx2 in sections_meta:
-                    px1 = to_px_x(sx1) + 4.0
-                    px2 = to_px_x(sx2) - 4.0
-                    pmid = (px1 + px2) / 2.0
-                    svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#666666" stroke-width="1.5" marker-start="url(#ksr-arr-l)" marker-end="url(#ksr-arr-r)" />')
-                    svg_parts.append(f'<text class="sec-svg-txt-{s_id}" x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="13.5" fill="#777777" font-family="sans-serif">{html_lib.escape(s_name)}</text>')
-                    l_pct = (px1 / svg_w) * 100.0
-                    w_pct = ((px2 - px1) / svg_w) * 100.0
-                    sec_click_labels.append(
-                        f'<label for="pf_rad_{s_id}" class="ksr-sec-hit hit-open-{s_id}" title="點擊顯示 {html_lib.escape(s_name)} Process Flow" '
-                        f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
-                        f'<label for="pf_rad_none" class="ksr-sec-hit hit-close-{s_id}" title="點擊收合 Process Flow" '
-                        f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
-                    )
-
-                axis_end_x = svg_w - pad_r + 18.0
-                svg_parts.append(f'<line x1="{pad_l - 15:.1f}" y1="{base_y:.1f}" x2="{axis_end_x:.1f}" y2="{base_y:.1f}" stroke="#000000" stroke-width="2" marker-end="url(#ksr-axis-r)" />')
-                svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y - 10:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">片數</text>')
-                svg_parts.append(f'<text x="{axis_end_x + 8:.1f}" y="{base_y + 23:.1f}" text-anchor="start" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">Step</text>')
-
-                overlay_divs = []
-                status_order = {"Normal Run": 0, "Hold Wafer": 1, "Scrap (報廢)": 2}
-
-                for idx_r, s_row in enumerate(raw_records):
-                    px = s_row["draw_px"]
-                    items_sorted = sorted(s_row["items"], key=lambda x: status_order.get(x["Status"], 9))
-                    
-                    curr_bottom_y = base_y
-                    for st_cat in ["Normal Run", "Hold Wafer", "Scrap (報廢)"]:
-                        sub_items = [it for it in items_sorted if it["Status"] == st_cat]
-                        if not sub_items:
-                            continue
-                        seg_h = len(sub_items) * unit_h
-                        rect_y = curr_bottom_y - seg_h
-                        color_hex = sub_items[0]["Color"]
-                        svg_parts.append(
-                            f'<rect x="{px - bar_w/2.0:.1f}" y="{rect_y:.1f}" width="{bar_w:.1f}" height="{seg_h:.1f}" '
-                            f'fill="{color_hex}" stroke="#000000" stroke-width="1.2" />'
-                        )
-                        curr_bottom_y = rect_y
-
-                    total_cnt = int(s_row["Total"])
-                    top_bar_y = base_y - total_cnt * unit_h
-
-                    svg_parts.append(f'<text x="{px:.1f}" y="{top_bar_y - 8:.1f}" text-anchor="middle" font-size="14" font-weight="bold" fill="#000000" font-family="sans-serif">{total_cnt}</text>')
-
-                    if s_row["lbl_tier"] == 0:
-                        svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 7:.1f}" stroke="#000000" stroke-width="2" />')
-                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
-                        hit_bot_y = base_y + 30.0
-                    else:
-                        svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y:.1f}" x2="{px:.1f}" y2="{base_y + 27:.1f}" stroke="#555555" stroke-width="1.3" />')
-                        svg_parts.append(f'<circle cx="{px:.1f}" cy="{base_y + 27:.1f}" r="2" fill="#555555" />')
-                        svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 43:.1f}" text-anchor="middle" font-size="13" font-weight="bold" fill="#000000" font-family="sans-serif">{html_lib.escape(s_row["Step_Label"])}</text>')
-                        hit_bot_y = base_y + 48.0
-
-                    left_half = 13.0
-                    right_half = 13.0
-                    if idx_r > 0:
-                        left_half = min(left_half, (px - raw_records[idx_r - 1]["draw_px"]) / 2.0)
-                    if idx_r < len(raw_records) - 1:
-                        right_half = min(right_half, (raw_records[idx_r + 1]["draw_px"] - px) / 2.0)
-                    hit_left_pct = ((px - left_half) / svg_w) * 100.0
-                    hit_w_pct = ((left_half + right_half) / svg_w) * 100.0
-                    top_pct = ((top_bar_y - 18.0) / svg_h) * 100.0
-                    height_pct = ((hit_bot_y - (top_bar_y - 18.0)) / svg_h) * 100.0
-
-                    center_pct = (px / svg_w) * 100.0
-                    tip_pos_style = "right: 0; transform: translateX(0);" if center_pct > 80 else ("left: 0; transform: translateX(0);" if center_pct < 20 else "left: 50%; transform: translateX(-50%);")
-
-                    wafer_lines_list = []
-                    for it in items_sorted:
-                        line_str = f'<div style="margin-top: 4px;"><span style="color: {it["Color"]};">●</span> {html_lib.escape(it["Shuttle"])} <b>({html_lib.escape(it["Wafer ID"])})</b>'
-                        if it["Status"] == "Hold Wafer":
-                            h_txt = html_lib.escape(it["Hold_Note"]) if it["Hold_Note"] else "無備註 (No Hold Note)"
-                            line_str += f'<div style="color: #e599f7; font-size: 11.5px; margin-left: 14px; white-space: normal;">↳ Hold Note: {h_txt}</div>'
-                        elif it["Status"] == "Scrap (報廢)" and it["Hold_Note"]:
-                            s_txt = html_lib.escape(it["Hold_Note"])
-                            line_str += f'<div style="color: #ffa8a8; font-size: 11.5px; margin-left: 14px; white-space: normal;">↳ Scrap Note: {s_txt}</div>'
-                        line_str += '</div>'
-                        wafer_lines_list.append(line_str)
-
-                    wafer_lines_html = "".join(wafer_lines_list)
-                    desc_txt = html_lib.escape(s_row["Desc"])
-
-                    overlay_divs.append(
-                        f'<div class="ksr-hit" tabindex="0" style="left: {hit_left_pct:.2f}%; width: {hit_w_pct:.2f}%; top: {top_pct:.2f}%; height: {height_pct:.2f}%;">'
-                        f'<div class="ksr-tip" style="{tip_pos_style}">'
-                        f'<div style="font-weight: bold; font-size: 13px; color: #ffd43b; border-bottom: 1px solid #495057; padding-bottom: 4px; margin-bottom: 4px;">'
-                        f'Step {html_lib.escape(s_row["Display_Step"])} ｜ {html_lib.escape(s_row["Section"])} ({total_cnt} 片)'
-                        f'</div>'
-                        f'<div style="font-size: 12px; color: #ced4da; margin-bottom: 4px;">{desc_txt}</div>'
-                        f'{wafer_lines_html}'
-                        f'</div></div>'
-                    )
-
-                svg_parts.append('</svg>')
-
-                hold_summary_html = ""
-                df_holds = df_items[df_items["Status"] == "Hold Wafer"]
-                if not df_holds.empty:
-                    hold_cards = []
-                    for _, hrow in df_holds.iterrows():
-                        st_disp = f"{hrow['Step_Label']} ({hrow['Step']})" if hrow['Step_Label'] != hrow['Step'] else hrow['Step']
-                        h_note = html_lib.escape(hrow["Hold_Note"]) if hrow["Hold_Note"] else "無備註"
-                        hold_cards.append(
-                            f'<div style="margin: 4px 0; font-size: 14px; line-height: 1.5;">'
-                            f'<span style="color: #92278f; font-weight: bold;">● Step {html_lib.escape(st_disp)}</span> ｜ '
-                            f'<b>{html_lib.escape(hrow["Shuttle"])} ({html_lib.escape(hrow["Wafer ID"])})</b> — '
-                            f'<span style="color: #c92a2a; font-weight: bold;">Hold Note: {h_note}</span>'
-                            f'</div>'
-                        )
-                    hold_summary_html = (
-                        '<div style="background-color: #f8f0fc; border-left: 4px solid #92278f; padding: 10px 16px; border-radius: 4px; margin: 10px 0 14px 0;">'
-                        '<div style="font-weight: bold; color: #92278f; font-size: 15px; margin-bottom: 4px;">⚠️ Current Hold Lots (暫停在製清單)</div>'
-                        f'{"".join(hold_cards)}'
-                        '</div>'
-                    )
-
-                pf_svgs = build_process_flow_svgs()
-
-                ksr_interactive_html = (
-                    '<style>'
-                    '.pf-rad { display: none !important; }'
-                    '.ksr-wrap { position: relative; width: 100%; background: #ffffff; border: 1px solid #e9ecef; border-radius: 8px; padding: 14px 10px 18px 10px; margin-bottom: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }'
-                    '.ksr-stage { position: relative; width: 100%; min-width: 880px; }'
-                    '.ksr-sec-hit { position: absolute; top: 3%; height: 17%; cursor: pointer; z-index: 15; border-radius: 6px; transition: background 0.15s ease; }'
-                    '.ksr-sec-hit:hover { background: rgba(13, 110, 253, 0.09); }'
-                    '.hit-close-sec_w2w, .hit-close-sec_grinding, .hit-close-sec_etch, .hit-close-sec_cu_ecp, .hit-close-sec_cu_pad, .hit-close-sec_bump, .hit-close-sec_dicing { display: none; }'
-                    '#pf_rad_sec_w2w:checked ~ .ksr-wrap .hit-open-sec_w2w { display: none; }'
-                    '#pf_rad_sec_w2w:checked ~ .ksr-wrap .hit-close-sec_w2w { display: block; background: rgba(13, 110, 253, 0.12); }'
-                    '#pf_rad_sec_w2w:checked ~ .ksr-wrap .sec-svg-txt-sec_w2w { fill: #0d6efd !important; font-weight: bold; }'
-                    '#pf_rad_sec_grinding:checked ~ .ksr-wrap .hit-open-sec_grinding { display: none; }'
-                    '#pf_rad_sec_grinding:checked ~ .ksr-wrap .hit-close-sec_grinding { display: block; background: rgba(13, 110, 253, 0.12); }'
-                    '#pf_rad_sec_grinding:checked ~ .ksr-wrap .sec-svg-txt-sec_grinding { fill: #0d6efd !important; font-weight: bold; }'
-                    '#pf_rad_sec_etch:checked ~ .ksr-wrap .hit-open-sec_etch { display: none; }'
-                    '#pf_rad_sec_etch:checked ~ .ksr-wrap .hit-close-sec_etch { display: block; background: rgba(13, 110, 253, 0.12); }'
-                    '#pf_rad_sec_etch:checked ~ .ksr-wrap .sec-svg-txt-sec_etch { fill: #0d6efd !important; font-weight: bold; }'
-                    '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .hit-open-sec_cu_ecp { display: none; }'
-                    '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .hit-close-sec_cu_ecp { display: block; background: rgba(13, 110, 253, 0.12); }'
-                    '#pf_rad_sec_cu_ecp:checked ~ .ksr-wrap .sec-svg-txt-sec_cu_ecp { fill: #0d6efd !important; font-weight: bold; }'
-                    '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .hit-open-sec_cu_pad { display: none; }'
-                    '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .hit-close-sec_cu_pad { display: block; background: rgba(13, 110, 253, 0.12); }'
-                    '#pf_rad_sec_cu_pad:checked ~ .ksr-wrap .sec-svg-txt-sec_cu_pad { fill: #0d6efd !important; font-weight: bold; }'
-                    '#pf_rad_sec_bump:checked ~ .ksr-wrap .hit-open-sec_bump { display: none; }'
-                    '#pf_rad_sec_bump:checked ~ .ksr-wrap .hit-close-sec_bump { display: block; background: rgba(13, 110, 253, 0.12); }'
-                    '#pf_rad_sec_bump:checked ~ .ksr-wrap .sec-svg-txt-sec_bump { fill: #0d6efd !important; font-weight: bold; }'
-                    '#pf_rad_sec_dicing:checked ~ .ksr-wrap .hit-open-sec_dicing { display: none; }'
-                    '#pf_rad_sec_dicing:checked ~ .ksr-wrap .hit-close-sec_dicing { display: block; background: rgba(13, 110, 253, 0.12); }'
-                    '#pf_rad_sec_dicing:checked ~ .ksr-wrap .sec-svg-txt-sec_dicing { fill: #0d6efd !important; font-weight: bold; }'
-                    '.ksr-hit { position: absolute; cursor: pointer; z-index: 10; outline: none; -webkit-tap-highlight-color: transparent; }'
-                    '.ksr-hit:hover, .ksr-hit:focus, .ksr-hit:active { background: rgba(13, 110, 253, 0.1); border-radius: 4px; }'
-                    '.ksr-tip { display: none; position: absolute; bottom: 102%; min-width: 220px; max-width: 340px; background: rgba(33, 37, 41, 0.96); color: #ffffff; padding: 10px 14px; border-radius: 6px; font-size: 12.5px; white-space: nowrap; z-index: 999; box-shadow: 0 4px 14px rgba(0,0,0,0.25); pointer-events: none; line-height: 1.45; }'
-                    '.ksr-hit:hover .ksr-tip, .ksr-hit:focus .ksr-tip, .ksr-hit:active .ksr-tip { display: block; }'
-                    '.pf-flow-panel { display: none; width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; padding: 16px 4px 8px 4px; margin-top: 6px; background: transparent; border: none; }'
-                    '#pf_rad_sec_w2w:checked ~ .pf-panel-bonding, #pf_rad_sec_grinding:checked ~ .pf-panel-bonding { display: block; }'
-                    '#pf_rad_sec_etch:checked ~ .pf-panel-etch { display: block; }'
-                    '#pf_rad_sec_cu_ecp:checked ~ .pf-panel-cu_ecp { display: block; }'
-                    '#pf_rad_sec_cu_pad:checked ~ .pf-panel-cu_pad { display: block; }'
-                    '#pf_rad_sec_bump:checked ~ .pf-panel-bump { display: block; }'
-                    '#pf_rad_sec_dicing:checked ~ .pf-panel-dicing { display: block; }'
-                    '@media screen and (max-width: 920px) {'
-                    '  .ksr-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; padding-top: 75px; }'
-                    '}'
-                    '</style>'
-                    '<div>'
-                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_none" class="pf-rad">'
-                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_w2w" class="pf-rad">'
-                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_grinding" class="pf-rad">'
-                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_etch" class="pf-rad">'
-                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_cu_ecp" class="pf-rad">'
-                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_cu_pad" class="pf-rad">'
-                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_bump" class="pf-rad">'
-                    '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_dicing" class="pf-rad">'
-                    '<div class="mobile-swipe-hint">📱 手機可左右滑動圖表；輕點長條看 Wafer 明細，輕點上方區間名稱顯示 Process Flow</div>'
-                    f'<div class="ksr-wrap"><div class="ksr-stage">{"".join(svg_parts)}{"".join(sec_click_labels)}{"".join(overlay_divs)}</div></div>'
-                    '<div style="font-size: 12.5px; color: #6c757d; margin-bottom: 8px;">'
-                    '💡 提示：滑鼠移至長條上可檢視 Shuttle / Wafer ID；<b>直接點擊圖表上方的區間名稱（如 W2W Bonding、T-Pad 等）</b>即可在下方展開對應 Process Flow（再次點擊可收合）。'
-                    '</div>'
-                    f'{hold_summary_html}'
-                    f'<div class="pf-flow-panel pf-panel-bonding">{pf_svgs["bonding"]}</div>'
-                    f'<div class="pf-flow-panel pf-panel-etch">{pf_svgs["etch"]}</div>'
-                    f'<div class="pf-flow-panel pf-panel-cu_ecp">{pf_svgs["cu_ecp"]}</div>'
-                    f'<div class="pf-flow-panel pf-panel-cu_pad">{pf_svgs["cu_pad"]}</div>'
-                    f'<div class="pf-flow-panel pf-panel-bump">{pf_svgs["bump"]}</div>'
-                    f'<div class="pf-flow-panel pf-panel-dicing">{pf_svgs["dicing"]}</div>'
-                    '</div>'
-                )
-
-                st.markdown(ksr_interactive_html, unsafe_allow_html=True)
-            else:
-                st.info("目前所選的篩選條件下，產線沒有任何在製中 (WIP) 的晶圓。")
-        else:
-            st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
+        pf_svgs_cached = build_process_flow_svgs()
+        render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs_cached)
     else:
+        st.markdown('<div class="ksr-title">Wafer in Process by Stage</div><div class="ksr-divider"></div>', unsafe_allow_html=True)
         st.error(f"⚠️ 無法連線讀取雲端母表：{ksr_status}")
         if st.button("🔄 清除快取並重新連線", key="retry_ksr_btn"):
             st.cache_data.clear()
