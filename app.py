@@ -195,7 +195,7 @@ def find_est_ship_col(columns):
             return c
     return None
 
-# 相容各版本 Streamlit 的局部刷新裝飾器 (@st.fragment)，切換選單或點擊按鈕時不重新執行整頁與不重讀資料
+# 相容各版本 Streamlit 的局部刷新裝飾器 (@st.fragment)，勾選或點擊按鈕時不重新執行整頁與不重讀資料
 def optional_fragment(func):
     if hasattr(st, "fragment"):
         return st.fragment(func)
@@ -1113,7 +1113,85 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         }
         st.rerun()
 
-# 🎯 無 Icon、純英文、無多餘註解且移除手動輸入的預計出貨日設定視窗
+# 🎯 獨立局部刷新區塊：在 Wafer History 勾選、取消勾選站點或點擊 Edit Data 開啟彈出視窗時，皆不重新執行整頁也不重讀雲端母表
+@optional_fragment
+def render_wafer_history_fragment(search_id, styled_display_route, col_cfg, original_display_route, display_route, hn_col_main, df_logs):
+    selected_route_row = st.dataframe(
+        styled_display_route, 
+        use_container_width=True, 
+        hide_index=True, 
+        on_select="rerun", 
+        selection_mode="single-row", 
+        key=f"history_route_table_{str(search_id).strip().upper()}", 
+        column_config=col_cfg
+    )
+    
+    if selected_route_row and selected_route_row.get("selection", {}).get("rows"):
+        selected_idx = selected_route_row["selection"]["rows"][0]
+        target_step_no = clean_step(original_display_route.iloc[selected_idx].get("Step", ""))
+        target_row_data = original_display_route.iloc[selected_idx].to_dict()
+        if hn_col_main and not str(target_row_data.get(hn_col_main, "")).strip():
+            filled_hn = str(display_route.iloc[selected_idx].get(hn_col_main, "")).strip()
+            if filled_hn:
+                target_row_data[hn_col_main] = filled_hn
+        
+        st.markdown("---")
+        
+        hc1, hc2 = st.columns([4, 1], vertical_alignment="center")
+        hc1.markdown(f"<div style='font-size: 20px; font-weight: bold;'>Step {target_step_no} Action History</div>", unsafe_allow_html=True)
+        if hc2.button("Edit Data", use_container_width=True, type="secondary", key=f"hist_edit_btn_{search_id}_{target_step_no}"):
+            show_history_edit_dialog(search_id, target_step_no, target_row_data)
+        
+        step_logs = pd.DataFrame()
+        if not df_logs.empty:
+            log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c]
+            if log_wafer_cols and "Step" in df_logs.columns:
+                log_wafer_col = log_wafer_cols[0]
+                clean_log_steps = df_logs["Step"].apply(clean_step)
+                step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
+        
+        mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
+        result_html = ""
+        if mother_result_val.startswith("http"):
+            result_html = f'<a href="{mother_result_val}" target="_blank"><img src="{mother_result_val}" style="max-height: 80px; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); cursor: zoom-in;"></a>'
+        else:
+            result_html = mother_result_val
+
+        mother_spc_val = str(original_display_route.iloc[selected_idx].get("SPC data", "")).strip()
+        if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("Comments", "")).strip()
+        if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("備註", "")).strip()
+
+        if not step_logs.empty:
+            html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 650px; border-collapse: collapse; border: 1px solid #ddd;">']
+            html_parts.append('<tr style="background-color: #f8f9fa; color: #333;"><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 12%;">動作 (Action)</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">日期與時間</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 26%;">Action Record</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 22%;">SPC data</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">Result (檢驗圖片)</th></tr>')
+            
+            for _, log_row in step_logs.iterrows():
+                action_val = str(log_row.get("Action", "")).strip()
+                time_val = str(log_row.get("Check out Time", "")).strip()
+                hold_note_val = str(log_row.get("Hold Note", "")).strip()
+                
+                spc_val = mother_spc_val
+                if not spc_val: spc_val = str(log_row.get("SPC data", "")).strip()
+                if not spc_val: spc_val = str(log_row.get("Comments", "")).strip()
+                if not spc_val: spc_val = str(log_row.get("備註", "")).strip()
+                
+                bg_color = "#fff3cd" if action_val.upper() == "HOLD" else "#ffffff"
+                text_color = "#d9534f" if action_val.upper() == "HOLD" else "#000000"
+                
+                html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{hold_note_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
+            html_parts.append('</table></div>')
+            st.markdown("".join(html_parts), unsafe_allow_html=True)
+        
+        else:
+            st.info("No Record")
+            if mother_result_val.startswith("http"):
+                st.markdown("---")
+                st.markdown("**Uploaded Result Image:**")
+                st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-width: 100%; max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
+            elif mother_result_val:
+                st.markdown(f"**Saved Result Record:** {mother_result_val}")
+
+# 無 Icon、純英文、無多餘註解且移除手動輸入的預計出貨日設定視窗
 @st.dialog("Set Estimated Ship Date", width="medium")
 def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
     if not est_col_name:
@@ -1161,7 +1239,7 @@ def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
         }
         st.rerun()
 
-# 🎯 獨立局部刷新按鈕區塊：點擊開啟彈出視窗時，不重新執行整頁也不觸發任何雲端資料讀取
+# 獨立局部刷新按鈕區塊：點擊開啟彈出視窗時，不重新執行整頁也不觸發任何雲端資料讀取
 @optional_fragment
 def render_overview_header_fragment(inpr_for_est_dialog, est_ship_col):
     ov_h1, ov_h2 = st.columns([6.4, 1.6], vertical_alignment="center")
@@ -1899,7 +1977,7 @@ with all_tabs[0]:
             st.rerun()
 
 # =========================================================================
-# 📜 頁籤 2: Wafer History
+# 📜 頁籤 2: Wafer History (勾選/取消勾選站點與開啟 Edit Data 皆局部刷新零讀取)
 # =========================================================================
 with all_tabs[1]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Wafer History</div>", unsafe_allow_html=True)
@@ -2072,80 +2150,16 @@ with all_tabs[1]:
             
             styled_display_route = display_route_show.style.apply(highlight_wip_row, axis=1)
 
-            selected_route_row = st.dataframe(
-                styled_display_route, 
-                use_container_width=True, 
-                hide_index=True, 
-                on_select="rerun", 
-                selection_mode="single-row", 
-                key="history_route_table", 
-                column_config=col_cfg
+            # 呼叫獨立局部刷新元件：勾選、取消勾選或點擊 Edit Data 皆不重跑整頁與不重讀雲端資料
+            render_wafer_history_fragment(
+                search_id,
+                styled_display_route,
+                col_cfg,
+                original_display_route,
+                display_route,
+                hn_col_main,
+                df_logs
             )
-            
-            if selected_route_row and selected_route_row.get("selection", {}).get("rows"):
-                selected_idx = selected_route_row["selection"]["rows"][0]
-                target_step_no = clean_step(original_display_route.iloc[selected_idx].get("Step", ""))
-                target_row_data = original_display_route.iloc[selected_idx].to_dict()
-                if hn_col_main and not str(target_row_data.get(hn_col_main, "")).strip():
-                    filled_hn = str(display_route.iloc[selected_idx].get(hn_col_main, "")).strip()
-                    if filled_hn:
-                        target_row_data[hn_col_main] = filled_hn
-                
-                st.markdown("---")
-                
-                hc1, hc2 = st.columns([4, 1], vertical_alignment="center")
-                hc1.markdown(f"<div style='font-size: 20px; font-weight: bold;'>Step {target_step_no} Action History</div>", unsafe_allow_html=True)
-                if hc2.button("Edit Data", use_container_width=True, type="secondary"):
-                    show_history_edit_dialog(search_id, target_step_no, target_row_data)
-                
-                step_logs = pd.DataFrame()
-                if not df_logs.empty:
-                    log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c]
-                    if log_wafer_cols and "Step" in df_logs.columns:
-                        log_wafer_col = log_wafer_cols[0]
-                        clean_log_steps = df_logs["Step"].apply(clean_step)
-                        step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
-                
-                mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
-                result_html = ""
-                if mother_result_val.startswith("http"):
-                    result_html = f'<a href="{mother_result_val}" target="_blank"><img src="{mother_result_val}" style="max-height: 80px; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); cursor: zoom-in;"></a>'
-                else:
-                    result_html = mother_result_val
-
-                mother_spc_val = str(original_display_route.iloc[selected_idx].get("SPC data", "")).strip()
-                if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("Comments", "")).strip()
-                if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("備註", "")).strip()
-
-                if not step_logs.empty:
-                    html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 650px; border-collapse: collapse; border: 1px solid #ddd;">']
-                    html_parts.append('<tr style="background-color: #f8f9fa; color: #333;"><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 12%;">動作 (Action)</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">日期與時間</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 26%;">Action Record</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 22%;">SPC data</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">Result (檢驗圖片)</th></tr>')
-                    
-                    for _, log_row in step_logs.iterrows():
-                        action_val = str(log_row.get("Action", "")).strip()
-                        time_val = str(log_row.get("Check out Time", "")).strip()
-                        hold_note_val = str(log_row.get("Hold Note", "")).strip()
-                        
-                        spc_val = mother_spc_val
-                        if not spc_val: spc_val = str(log_row.get("SPC data", "")).strip()
-                        if not spc_val: spc_val = str(log_row.get("Comments", "")).strip()
-                        if not spc_val: spc_val = str(log_row.get("備註", "")).strip()
-                        
-                        bg_color = "#fff3cd" if action_val.upper() == "HOLD" else "#ffffff"
-                        text_color = "#d9534f" if action_val.upper() == "HOLD" else "#000000"
-                        
-                        html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{hold_note_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
-                    html_parts.append('</table></div>')
-                    st.markdown("".join(html_parts), unsafe_allow_html=True)
-                
-                else:
-                    st.info("No Record")
-                    if mother_result_val.startswith("http"):
-                        st.markdown("---")
-                        st.markdown("**Uploaded Result Image:**")
-                        st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-width: 100%; max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
-                    elif mother_result_val:
-                        st.markdown(f"**Saved Result Record:** {mother_result_val}")
         else:
             st.warning(f"找不到 Wafer ID `{search_id}` 的歷史資料。")
     else:
@@ -2659,7 +2673,6 @@ with all_tabs[4]:
                     if shuttle not in valid_shuttles: valid_shuttles[shuttle] = {"owner": rep_owner, "teams": []}
                     valid_shuttles[shuttle]["teams"].append({"team_name": rep_team, "wafers": team_valid_wafers})
 
-            # 呼叫獨立局部刷新標題與按鈕區塊：點擊 Set Est. Ship Date 時不重跑整頁也不觸發讀取
             render_overview_header_fragment(inpr_for_est_dialog, est_ship_col)
 
             st.markdown("<div class='mobile-swipe-hint'>📱 手機檢視可左右滑動表格以維持最佳比例</div>", unsafe_allow_html=True)
