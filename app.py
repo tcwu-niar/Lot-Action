@@ -170,7 +170,7 @@ def gas_safe_step(val):
     except:
         return s
 
-# 🎯 統一日期格式為 YYYY-MM-DD (例如 2026/7/31、2026/3/9 -> 2026-07-31、2026-03-09)
+# 統一日期格式為 YYYY-MM-DD (例如 2026/7/31、2026/3/9 -> 2026-07-31、2026-03-09)
 def normalize_date_str(raw_val, allow_fallback_text=False):
     s = str(raw_val).strip()
     if not s or s.upper() in ["NAN", "NONE", "BANK", "HOLD", "INPR", "SCRP"]:
@@ -195,7 +195,7 @@ def find_est_ship_col(columns):
             return c
     return None
 
-# 相容各版本 Streamlit 的局部刷新裝飾器 (@st.fragment)，切換篩選選單時不重新執行整頁與不重讀資料
+# 相容各版本 Streamlit 的局部刷新裝飾器 (@st.fragment)，切換選單或點擊按鈕時不重新執行整頁與不重讀資料
 def optional_fragment(func):
     if hasattr(st, "fragment"):
         return st.fragment(func)
@@ -1113,48 +1113,46 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         }
         st.rerun()
 
-@st.dialog("設定預計出貨日 (Estimated Ship Date)", width="medium")
+# 🎯 無 Icon、純英文、無多餘註解且移除手動輸入的預計出貨日設定視窗
+@st.dialog("Set Estimated Ship Date", width="medium")
 def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
     if not est_col_name:
-        st.error("⚠️ 雲端試算表母表 (`route_template`) 中尚未偵測到「預計出貨日」欄位，請先確認試算表欄位名稱包含「預計出貨日」或「Est. Ship Date」。")
+        st.error("Estimated Ship Date column was not found in the Route Template sheet.")
         return
 
-    st.caption(f"💡 儲存後將直接以統一格式 (`YYYY-MM-DD`) 更新至該 Wafer **最後一站** 的 `{est_col_name}` 欄位。")
-
-    wafer_labels = [f"{r['shuttle']} ｜ {r['id']} (最終站: Step {r['last_step']})" for r in inpr_wafer_records]
-    sel_idx = st.selectbox("選擇要設定的在製 Wafer：", options=range(len(wafer_labels)), format_func=lambda i: wafer_labels[i])
+    wafer_labels = [f"{r['shuttle']} | {r['id']} (Final Step: {r['last_step']})" for r in inpr_wafer_records]
+    sel_idx = st.selectbox("Select Wafer", options=range(len(wafer_labels)), format_func=lambda i: wafer_labels[i])
     sel_rec = inpr_wafer_records[sel_idx]
 
     curr_est = str(sel_rec.get("est_ship_date", "")).strip()
     st.markdown(
-        f"**下線日期 (Step 1):** `{sel_rec['kickoff_date'] if sel_rec['kickoff_date'] else '無紀錄'}` ｜ "
-        f"**目前預計出貨日:** `{curr_est if curr_est else '空白'}`"
+        f"**Kick-off Date:** `{sel_rec['kickoff_date'] if sel_rec['kickoff_date'] else 'N/A'}` | "
+        f"**Current Est. Ship Date:** `{curr_est if curr_est else 'Empty'}`"
     )
 
     mode = st.radio(
-        "選擇設定方式：",
-        ["📅 使用日曆選擇日期", "✏️ 手動輸入文字 / 日期", "🗑️ 清空預計出貨日"],
+        "Action",
+        ["Select Date", "Clear Date"],
         horizontal=True,
         key=f"est_mode_{sel_rec['id']}"
     )
 
-    new_est_str = ""
-    if mode == "📅 使用日曆選擇日期":
-        default_dt = datetime.datetime.now().date()
-        if curr_est:
-            try:
-                default_dt = pd.to_datetime(curr_est).date()
-            except Exception:
-                pass
-        picked_dt = st.date_input("選擇預計出貨日期：", value=default_dt, key=f"est_dt_{sel_rec['id']}")
-        new_est_str = picked_dt.strftime("%Y-%m-%d")
-    elif mode == "✏️ 手動輸入文字 / 日期":
-        raw_input = st.text_input("輸入預計出貨日 (例如 2026-12-25)：", value=curr_est, key=f"est_txt_{sel_rec['id']}").strip()
-        new_est_str = normalize_date_str(raw_input, allow_fallback_text=True)
-    else:
-        new_est_str = ""
+    default_dt = datetime.datetime.now().date()
+    if curr_est:
+        try:
+            default_dt = pd.to_datetime(curr_est).date()
+        except Exception:
+            pass
 
-    if st.button("儲存並更新至最後一站", type="primary", use_container_width=True):
+    picked_dt = st.date_input(
+        "Estimated Ship Date",
+        value=default_dt,
+        disabled=(mode == "Clear Date"),
+        key=f"est_dt_{sel_rec['id']}"
+    )
+    new_est_str = picked_dt.strftime("%Y-%m-%d") if mode == "Select Date" else ""
+
+    if st.button("Save", type="primary", use_container_width=True):
         st.session_state.est_ship_update_action = {
             "w_id": sel_rec["id"],
             "last_step": sel_rec["last_step"],
@@ -1163,7 +1161,18 @@ def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
         }
         st.rerun()
 
-# 🎯 獨立局部刷新區塊：切換 Shipped Wafers 下拉篩選時，不重新執行整頁也不重新讀取雲端母表
+# 🎯 獨立局部刷新按鈕區塊：點擊開啟彈出視窗時，不重新執行整頁也不觸發任何雲端資料讀取
+@optional_fragment
+def render_overview_header_fragment(inpr_for_est_dialog, est_ship_col):
+    ov_h1, ov_h2 = st.columns([6.4, 1.6], vertical_alignment="center")
+    with ov_h1:
+        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
+    with ov_h2:
+        if inpr_for_est_dialog:
+            if st.button("Set Est. Ship Date", use_container_width=True, key="open_est_ship_dialog_btn"):
+                show_est_ship_edit_dialog(inpr_for_est_dialog, est_ship_col)
+
+# 獨立局部刷新區塊：切換 Shipped Wafers 下拉篩選時，不重新執行整頁也不重新讀取雲端母表
 @optional_fragment
 def render_shipped_wafers_fragment(all_shipped_data):
     shipped_filter_options = ["All Shuttles (全部)"]
@@ -1210,7 +1219,7 @@ def render_shipped_wafers_fragment(all_shipped_data):
     else:
         st.success("目前無已出貨的晶圓。")
 
-# 🎯 獨立局部刷新區塊：切換 KSR 右上角篩選時，不重新讀取雲端母表
+# 獨立局部刷新區塊：切換 KSR 右上角篩選時，不重新讀取雲端母表
 @optional_fragment
 def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
     filter_options = ["All Shuttles (全部)"]
@@ -2430,7 +2439,7 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview (統一 YYYY-MM-DD 日期格式 + Fragment 零延遲篩選)
+# 📊 頁籤 5: Wafer Overview (無 Icon 英文設定視窗 + 點擊按鈕與篩選零讀取)
 # =========================================================================
 with all_tabs[4]:
     if "est_ship_update_action" in st.session_state:
@@ -2444,17 +2453,17 @@ with all_tabs[4]:
         enc_val = requests.utils.quote(safe_val)
 
         target_url = f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={enc_col}&new_value={enc_val}"
-        with st.spinner(f"正在更新 {ea['w_id']} (最終站 Step {ea['last_step']}) 的預計出貨日..."):
+        with st.spinner(f"Updating Est. Ship Date for {ea['w_id']} (Step {ea['last_step']})..."):
             try:
                 res = requests.get(target_url, timeout=20, allow_redirects=True)
                 if res.status_code not in [200, 302] or "Error" in res.text or "Exception" in res.text or "找不到對應的 Wafer ID 與 Step" in res.text:
-                    st.error(f"更新失敗：{res.text}")
+                    st.error(f"Update failed: {res.text}")
                     time.sleep(3)
                 else:
-                    st.success(f"✅ 已成功更新 `{ea['w_id']}` (Step {ea['last_step']}) 的預計出貨日！")
+                    st.success(f"Updated Est. Ship Date for `{ea['w_id']}` (Step {ea['last_step']}).")
                     time.sleep(1.0)
             except Exception as e:
-                st.error(f"網路請求失敗：{e}")
+                st.error(f"Network error: {e}")
                 time.sleep(3)
             st.cache_data.clear()
             st.rerun()
@@ -2520,7 +2529,6 @@ with all_tabs[4]:
                     total_steps = len(w_group)
                     has_scrap, is_banked, wip_idx = False, False, total_steps  
 
-                    # 1. 下線日期：自動擷取第 1 站 (Step 1) Check out Time，並統一格式化為 YYYY-MM-DD
                     step1_fco_raw = ""
                     for _, r_s1 in w_group.iterrows():
                         if clean_step(r_s1.get(step_col, "")) == "1":
@@ -2530,7 +2538,6 @@ with all_tabs[4]:
                         step1_fco_raw = str(w_group.iloc[0].get(fco_col, "")).strip()
                     kickoff_date_str = normalize_date_str(step1_fco_raw, allow_fallback_text=False)
 
-                    # 2. 預計出貨日：只抓取該 Wafer 最後一站的值，並統一格式化為 YYYY-MM-DD
                     last_row = w_group.iloc[-1]
                     last_step_no = clean_step(last_row.get(step_col, ""))
                     raw_est_val = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
@@ -2652,13 +2659,8 @@ with all_tabs[4]:
                     if shuttle not in valid_shuttles: valid_shuttles[shuttle] = {"owner": rep_owner, "teams": []}
                     valid_shuttles[shuttle]["teams"].append({"team_name": rep_team, "wafers": team_valid_wafers})
 
-            ov_h1, ov_h2 = st.columns([6.4, 1.6], vertical_alignment="center")
-            with ov_h1:
-                st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
-            with ov_h2:
-                if inpr_for_est_dialog:
-                    if st.button("📅 設定預計出貨日", use_container_width=True, key="open_est_ship_dialog_btn"):
-                        show_est_ship_edit_dialog(inpr_for_est_dialog, est_ship_col)
+            # 呼叫獨立局部刷新標題與按鈕區塊：點擊 Set Est. Ship Date 時不重跑整頁也不觸發讀取
+            render_overview_header_fragment(inpr_for_est_dialog, est_ship_col)
 
             st.markdown("<div class='mobile-swipe-hint'>📱 手機檢視可左右滑動表格以維持最佳比例</div>", unsafe_allow_html=True)
             
@@ -2708,7 +2710,6 @@ with all_tabs[4]:
                 
             st.markdown("---")
 
-            # 呼叫獨立局部刷新區塊：切換下拉選單時秒切表格，不重新讀取整頁與雲端資料
             render_shipped_wafers_fragment(all_shipped_data)
                 
         else:
