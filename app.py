@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import requests
 import datetime
@@ -9,7 +10,7 @@ import html as html_lib
 from io import StringIO
 
 # =========================================================================
-# 1. 系統全域基礎配置、RWD 響應式樣式與資料載入
+# 1. 系統全域基礎配置、RWD 響應式樣式與捲軸位置鎖定器
 # =========================================================================
 st.set_page_config(
     layout="wide",
@@ -17,9 +18,14 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# 全域 RWD 響應式 CSS + 消除表格重繪殘影樣式 + 小巧下拉選單樣式
+# 全域 RWD 響應式 CSS + 消除表格重繪殘影樣式 + 關閉自動捲動錨點偏移
 st.markdown("""
 <style>
+/* 停用瀏覽器預設的 overflow-anchor，避免元件局部重繪時自動把捲軸拉回頂部 */
+* {
+    overflow-anchor: none !important;
+}
+
 div[data-baseweb="tab-list"] {
     overflow-x: auto !important;
     overflow-y: hidden !important;
@@ -35,7 +41,8 @@ div[data-baseweb="tab-list"] button {
 
 /* 隱藏 Streamlit 切換表格 Key 時瞬間產生的半透明舊元件殘影 */
 [data-stale="true"] {
-    display: none !important;
+    opacity: 1 !important;
+    transition: none !important;
 }
 
 .rwd-table-scroll {
@@ -131,6 +138,63 @@ div[data-testid="stSelectbox"]:has(input[aria-label="shipped_shuttle_filter"]) d
 </style>
 """, unsafe_allow_html=True)
 
+# 前端捲軸位置鎖定腳本：攔截勾選與彈出視窗開關造成的瞬間捲軸歸零，維持原閱讀位置
+components.html(
+    """
+    <script>
+    (function() {
+        try {
+            const pWin = window.parent;
+            const pDoc = pWin.document;
+            if (pWin.__tsriScrollKeeperInstalled) return;
+            pWin.__tsriScrollKeeperInstalled = true;
+
+            function getScroller() {
+                return pDoc.querySelector('section.main') || pDoc.querySelector('[data-testid="stAppViewContainer"]') || pDoc.scrollingElement || pDoc.documentElement;
+            }
+
+            let savedTop = 0;
+            let lastInteractTime = 0;
+            let isTabSwitch = false;
+
+            const recordPos = (e) => {
+                if (e && e.target && e.target.closest && e.target.closest('[data-baseweb="tab-list"]')) {
+                    isTabSwitch = true;
+                    savedTop = 0;
+                    return;
+                }
+                isTabSwitch = false;
+                const sc = getScroller();
+                if (sc && sc.scrollTop > 0) {
+                    savedTop = sc.scrollTop;
+                }
+                lastInteractTime = Date.now();
+            };
+
+            pDoc.addEventListener('pointerdown', recordPos, true);
+            pDoc.addEventListener('keydown', recordPos, true);
+
+            const observer = new MutationObserver(() => {
+                if (isTabSwitch) return;
+                if (Date.now() - lastInteractTime < 1800 && savedTop > 15) {
+                    const sc = getScroller();
+                    if (sc && sc.scrollTop < 10) {
+                        sc.scrollTop = savedTop;
+                        requestAnimationFrame(() => {
+                            if (sc.scrollTop < 10) sc.scrollTop = savedTop;
+                        });
+                    }
+                }
+            });
+
+            observer.observe(pDoc.body, { childList: true, subtree: true });
+        } catch (err) {}
+    })();
+    </script>
+    """,
+    height=0,
+)
+
 if "search_wafer_id_history" not in st.session_state:
     st.session_state.search_wafer_id_history = ""
 
@@ -140,7 +204,7 @@ if "ongoing_table_ver" not in st.session_state:
 if "ongoing_dialog_open" not in st.session_state:
     st.session_state.ongoing_dialog_open = False
 
-st.markdown("<div class='app-main-title' style='font-size: 20px; font-weight: bold; padding-top: 1rem; padding-bottom: 1rem;'>TSRI Lot Tracing System</div>", unsafe_allow_html=True)
+st.markdown("<div class='app-main-title' style='font-size: 20px; font-weight: bold; padding-top: 0.2rem; padding-bottom: 0.8rem;'>TSRI Lot Tracing System</div>", unsafe_allow_html=True)
 
 MY_ORGANIZATION_GAS_URL = "https://script.google.com/macros/s/AKfycbxSpHeSlbCyMgn0cH60fh62eM_nYoaCwkSCZF1UJMTeC-3z1wQJ1RVLXge1kvzadmKM/exec"
 SPREADSHEET_ID = "1RQt29KIb4rkVo4A-Y3GouMAezYEBakb1q283d1sgdZU"
@@ -169,6 +233,16 @@ def gas_safe_step(val):
         return str(f)
     except:
         return s
+
+def extract_lot_id_tag(wid):
+    s = str(wid).strip()
+    m = re.search(r'(lot\s*\d+)', s, re.IGNORECASE)
+    if m:
+        num = re.findall(r'\d+', m.group(1))[0]
+        return f"Lot{num}"
+    if "-" in s:
+        return s.split("-")[0].strip()
+    return ""
 
 # 統一日期格式為 YYYY-MM-DD (例如 2026/7/31、2026/3/9 -> 2026-07-31、2026-03-09)
 def normalize_date_str(raw_val, allow_fallback_text=False):
@@ -1113,83 +1187,247 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         }
         st.rerun()
 
-# 🎯 獨立局部刷新區塊：在 Wafer History 勾選、取消勾選站點或點擊 Edit Data 開啟彈出視窗時，皆不重新執行整頁也不重讀雲端母表
+# 🎯 獨立局部刷新區塊：Ongoing Wafer 勾選與關閉彈出視窗皆在局部容器內完成，不整頁重跑、不跳回最上面
 @optional_fragment
-def render_wafer_history_fragment(search_id, styled_display_route, col_cfg, original_display_route, display_route, hn_col_main, df_logs):
+def render_ongoing_table_fragment(wip_data_list):
+    if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
+        st.session_state.ongoing_dialog_open = False
+        old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+        st.session_state.ongoing_table_ver += 1
+        st.session_state.pop(old_key, None)
+
+    df_wip = pd.DataFrame(wip_data_list)
+    display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe", "Hold Note"]]
+    hold_flags = df_wip["_is_hold"].tolist()
+
+    def style_ongoing_rows(row):
+        if hold_flags[row.name]:
+            return ['background-color: #f8d7da; color: #721c24; font-weight: bold; text-align: center;'] * len(row)
+        return ['text-align: center;'] * len(row)
+
+    styled_df = display_df.style.apply(style_ongoing_rows, axis=1)
+    curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+
+    # 根據列數自動決定高度（超過 13 列啟用內部捲軸，避免外層網頁過長跳動）
+     calc_h = min(max(len(display_df) * 36 + 42, 180), 540) if len(display_df) > 12 else None
+
+    selection = st.dataframe(
+        styled_df,
+        use_container_width=True,
+        hide_index=True,
+        height=calc_h,
+        on_select="rerun",
+        selection_mode="single-row",
+        key=curr_table_key
+    )
+
+    curr_sel = selection.get("selection", {}).get("rows", [])
+
+    if curr_sel:
+        selected_idx = curr_sel[0]
+        selected_item = wip_data_list[selected_idx]
+
+        st.session_state.search_wafer_id_history = str(selected_item['ID (Wafer)']).strip()
+        st.session_state.ongoing_dialog_open = True
+
+        show_ongoing_action_dialog(
+            selected_item['ID (Wafer)'],
+            selected_item['_raw_step'],
+            selected_item['_row_dict'],
+            selected_item['_avail_steps']
+        )
+
+# 🎯 獨立局部刷新區塊：Wafer History 傳入純 DataFrame 並在內部套用樣式 + 固定表格高度 500px，勾選時不跳回頂部
+@optional_fragment
+def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, has_scrap, wip_is_hold, original_display_route, display_route, hn_col_main, df_logs):
+    col_cfg = {
+        "Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片")
+    }
+    for col_name in display_route_show.columns:
+        c_lower = str(col_name).lower().strip()
+        if c_lower in ["step description", "recipe", "hold note"]:
+            col_cfg[col_name] = st.column_config.TextColumn(width="large")
+
+    def highlight_wip_row(row):
+        if row.name == wip_row_idx and not has_scrap:
+            if wip_is_hold:
+                return ['background-color: #fff3cd; color: #856404; font-weight: bold;'] * len(row)
+            return ['background-color: #d4edda; color: #155724; font-weight: bold;'] * len(row)
+        return [''] * len(row)
+
+    styled_display_route = display_route_show.style.apply(highlight_wip_row, axis=1)
+
     selected_route_row = st.dataframe(
         styled_display_route, 
         use_container_width=True, 
         hide_index=True, 
+        height=500,
         on_select="rerun", 
         selection_mode="single-row", 
         key=f"history_route_table_{str(search_id).strip().upper()}", 
         column_config=col_cfg
     )
     
-    if selected_route_row and selected_route_row.get("selection", {}).get("rows"):
-        selected_idx = selected_route_row["selection"]["rows"][0]
-        target_step_no = clean_step(original_display_route.iloc[selected_idx].get("Step", ""))
-        target_row_data = original_display_route.iloc[selected_idx].to_dict()
-        if hn_col_main and not str(target_row_data.get(hn_col_main, "")).strip():
-            filled_hn = str(display_route.iloc[selected_idx].get(hn_col_main, "")).strip()
-            if filled_hn:
-                target_row_data[hn_col_main] = filled_hn
-        
-        st.markdown("---")
-        
-        hc1, hc2 = st.columns([4, 1], vertical_alignment="center")
-        hc1.markdown(f"<div style='font-size: 20px; font-weight: bold;'>Step {target_step_no} Action History</div>", unsafe_allow_html=True)
-        if hc2.button("Edit Data", use_container_width=True, type="secondary", key=f"hist_edit_btn_{search_id}_{target_step_no}"):
-            show_history_edit_dialog(search_id, target_step_no, target_row_data)
-        
-        step_logs = pd.DataFrame()
-        if not df_logs.empty:
-            log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c]
-            if log_wafer_cols and "Step" in df_logs.columns:
-                log_wafer_col = log_wafer_cols[0]
-                clean_log_steps = df_logs["Step"].apply(clean_step)
-                step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
-        
-        mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
-        result_html = ""
-        if mother_result_val.startswith("http"):
-            result_html = f'<a href="{mother_result_val}" target="_blank"><img src="{mother_result_val}" style="max-height: 80px; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); cursor: zoom-in;"></a>'
-        else:
-            result_html = mother_result_val
-
-        mother_spc_val = str(original_display_route.iloc[selected_idx].get("SPC data", "")).strip()
-        if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("Comments", "")).strip()
-        if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("備註", "")).strip()
-
-        if not step_logs.empty:
-            html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 650px; border-collapse: collapse; border: 1px solid #ddd;">']
-            html_parts.append('<tr style="background-color: #f8f9fa; color: #333;"><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 12%;">動作 (Action)</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">日期與時間</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 26%;">Action Record</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 22%;">SPC data</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">Result (檢驗圖片)</th></tr>')
+    # 預留固定底部區塊容器，避免展開與收合時頁面高度劇烈塌縮導致捲軸上跳
+    detail_box = st.container()
+    with detail_box:
+        if selected_route_row and selected_route_row.get("selection", {}).get("rows"):
+            selected_idx = selected_route_row["selection"]["rows"][0]
+            target_step_no = clean_step(original_display_route.iloc[selected_idx].get("Step", ""))
+            target_row_data = original_display_route.iloc[selected_idx].to_dict()
+            if hn_col_main and not str(target_row_data.get(hn_col_main, "")).strip():
+                filled_hn = str(display_route.iloc[selected_idx].get(hn_col_main, "")).strip()
+                if filled_hn:
+                    target_row_data[hn_col_main] = filled_hn
             
-            for _, log_row in step_logs.iterrows():
-                action_val = str(log_row.get("Action", "")).strip()
-                time_val = str(log_row.get("Check out Time", "")).strip()
-                hold_note_val = str(log_row.get("Hold Note", "")).strip()
-                
-                spc_val = mother_spc_val
-                if not spc_val: spc_val = str(log_row.get("SPC data", "")).strip()
-                if not spc_val: spc_val = str(log_row.get("Comments", "")).strip()
-                if not spc_val: spc_val = str(log_row.get("備註", "")).strip()
-                
-                bg_color = "#fff3cd" if action_val.upper() == "HOLD" else "#ffffff"
-                text_color = "#d9534f" if action_val.upper() == "HOLD" else "#000000"
-                
-                html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{hold_note_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
-            html_parts.append('</table></div>')
-            st.markdown("".join(html_parts), unsafe_allow_html=True)
-        
-        else:
-            st.info("No Record")
+            st.markdown("---")
+            
+            hc1, hc2 = st.columns([4, 1], vertical_alignment="center")
+            hc1.markdown(f"<div style='font-size: 20px; font-weight: bold;'>Step {target_step_no} Action History</div>", unsafe_allow_html=True)
+            if hc2.button("Edit Data", use_container_width=True, type="secondary", key=f"hist_edit_btn_{search_id}_{target_step_no}"):
+                show_history_edit_dialog(search_id, target_step_no, target_row_data)
+            
+            step_logs = pd.DataFrame()
+            if not df_logs.empty:
+                log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c]
+                if log_wafer_cols and "Step" in df_logs.columns:
+                    log_wafer_col = log_wafer_cols[0]
+                    clean_log_steps = df_logs["Step"].apply(clean_step)
+                    step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
+            
+            mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
+            result_html = ""
             if mother_result_val.startswith("http"):
-                st.markdown("---")
-                st.markdown("**Uploaded Result Image:**")
-                st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-width: 100%; max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
-            elif mother_result_val:
-                st.markdown(f"**Saved Result Record:** {mother_result_val}")
+                result_html = f'<a href="{mother_result_val}" target="_blank"><img src="{mother_result_val}" style="max-height: 80px; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); cursor: zoom-in;"></a>'
+            else:
+                result_html = mother_result_val
+
+            mother_spc_val = str(original_display_route.iloc[selected_idx].get("SPC data", "")).strip()
+            if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("Comments", "")).strip()
+            if not mother_spc_val: mother_spc_val = str(original_display_route.iloc[selected_idx].get("備註", "")).strip()
+
+            if not step_logs.empty:
+                html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 650px; border-collapse: collapse; border: 1px solid #ddd;">']
+                html_parts.append('<tr style="background-color: #f8f9fa; color: #333;"><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 12%;">動作 (Action)</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">日期與時間</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 26%;">Action Record</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 22%;">SPC data</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">Result (檢驗圖片)</th></tr>')
+                
+                for _, log_row in step_logs.iterrows():
+                    action_val = str(log_row.get("Action", "")).strip()
+                    time_val = str(log_row.get("Check out Time", "")).strip()
+                    hold_note_val = str(log_row.get("Hold Note", "")).strip()
+                    
+                    spc_val = mother_spc_val
+                    if not spc_val: spc_val = str(log_row.get("SPC data", "")).strip()
+                    if not spc_val: spc_val = str(log_row.get("Comments", "")).strip()
+                    if not spc_val: spc_val = str(log_row.get("備註", "")).strip()
+                    
+                    bg_color = "#fff3cd" if action_val.upper() == "HOLD" else "#ffffff"
+                    text_color = "#d9534f" if action_val.upper() == "HOLD" else "#000000"
+                    
+                    html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{hold_note_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
+                html_parts.append('</table></div>')
+                st.markdown("".join(html_parts), unsafe_allow_html=True)
+            
+            else:
+                st.info("No Record")
+                if mother_result_val.startswith("http"):
+                    st.markdown("---")
+                    st.markdown("**Uploaded Result Image:**")
+                    st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-width: 100%; max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
+                elif mother_result_val:
+                    st.markdown(f"**Saved Result Record:** {mother_result_val}")
+        else:
+            st.caption("👆 點擊上方表格左側核取方塊，即可於此處檢視該站點 Action History 與執行 Edit Data。")
+
+# 🎯 獨立局部刷新區塊：Bank Wafers 上方篩選與勾選皆為局部刷新，不跳回頂部也不重讀雲端
+@optional_fragment
+def render_bank_wafers_top_fragment(banked_wafers):
+    bank_filter_options = ["All Shuttles (全部)"]
+    bank_opt_to_shuttle = {}
+    if banked_wafers:
+        df_b_opt = pd.DataFrame(banked_wafers).sort_values("_Lot_Sort")
+        for sh_k, sh_grp in df_b_opt.groupby("_Shuttle_Key", sort=False):
+            lots_in_sh = []
+            for lt in sh_grp["_Lot_Tag"]:
+                if lt and lt not in lots_in_sh:
+                    lots_in_sh.append(lt)
+            opt_lbl = f"{sh_k} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_k
+            bank_filter_options.append(opt_lbl)
+            bank_opt_to_shuttle[opt_lbl] = sh_k
+
+    bk_h1, bk_h2 = st.columns([6.4, 1.6], vertical_alignment="bottom")
+    with bk_h1:
+        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.3rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
+    with bk_h2:
+        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+        selected_bank_opt = st.selectbox(
+            "bank_shuttle_filter",
+            options=bank_filter_options,
+            index=0,
+            label_visibility="collapsed"
+        )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    filtered_banked_wafers = banked_wafers
+    if selected_bank_opt in bank_opt_to_shuttle:
+        tgt_bank_sh = bank_opt_to_shuttle[selected_bank_opt]
+        filtered_banked_wafers = [bw for bw in banked_wafers if bw["_Shuttle_Key"] == tgt_bank_sh]
+            
+    if filtered_banked_wafers:
+        df_bank = pd.DataFrame(filtered_banked_wafers)
+        edited_bank_df = st.data_editor(
+            df_bank.drop(columns=["_Raw_Step", "_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"]), 
+            hide_index=True, 
+            use_container_width=True, 
+            disabled=["Shuttle Name", "Owner", "團隊", "ID (Wafer)", "Bank 停留站點", "備註"],
+            key=f"bank_editor_{selected_bank_opt}"
+        )
+        
+        selected_flags = edited_bank_df["Select"].tolist()
+        selected_wids = [filtered_banked_wafers[i]["ID (Wafer)"] for i, flag in enumerate(selected_flags) if flag]
+        selected_steps = [filtered_banked_wafers[i]["_Raw_Step"] for i, flag in enumerate(selected_flags) if flag]
+        
+        if selected_wids:
+            st.markdown("---")
+            if st.button("Bank Out/Kick-off", type="primary"):
+                urls_to_send = []
+                tw_tz = datetime.timezone(datetime.timedelta(hours=8))
+                now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+                enc_time = requests.utils.quote(now_str)
+                enc_comment = requests.utils.quote("[KICK OFF] 從 Bank Wafers 批次出庫下線")
+                
+                for w, s in zip(selected_wids, selected_steps):
+                    enc_s = requests.utils.quote(gas_safe_step(s))
+                    urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={requests.utils.quote(str(w))}&step_no={enc_s}&action=Kick%20off&comment={enc_comment}&time={enc_time}")
+                    
+                with st.spinner(f"Syncing Kick off for {len(selected_wids)} wafers..."):
+                    has_err = False
+                    
+                    def send_req(url):
+                        try:
+                            return requests.get(url, timeout=15, allow_redirects=False)
+                        except:
+                            return None
+                            
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
+                        results = executor.map(send_req, urls_to_send)
+                        
+                    for res in results:
+                        if res and res.status_code not in [200, 302] and "Error" in res.text:
+                            st.error(f"Cloud Error: {res.text}")
+                            has_err = True
+                            
+                    if has_err: 
+                        time.sleep(3)
+                    else:
+                        st.success("✅ 批次 Kick off 成功！")
+                        time.sleep(1.5)
+                    st.cache_data.clear()
+                    st.rerun()
+    else:
+        if banked_wafers:
+            st.info("目前所選的篩選條件下無處於 Bank 狀態的晶圓。")
+        else:
+            st.success("🎉 目前產線上沒有任何晶圓處於 Bank (入庫) 狀態。")
 
 # 無 Icon、純英文、無多餘註解且移除手動輸入的預計出貨日設定視窗
 @st.dialog("Set Estimated Ship Date", width="medium")
@@ -1662,7 +1900,7 @@ all_tabs = st.tabs([
 ])
 
 # =========================================================================
-# 🔍 頁籤 1: Ongoing Wafer (含右上角 Refresh Data 按鈕與 Hold Note 欄位)
+# 🔍 頁籤 1: Ongoing Wafer (局部刷新勾選不跳頂 + Refresh 按鈕 + Hold Note 欄)
 # =========================================================================
 with all_tabs[0]:
     og_h1, og_h2 = st.columns([3, 1], vertical_alignment="center")
@@ -1675,12 +1913,6 @@ with all_tabs[0]:
             st.session_state.ongoing_table_ver += 1
             st.session_state.pop(old_key, None)
             st.rerun()
-    
-    if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
-        st.session_state.ongoing_dialog_open = False
-        old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
-        st.session_state.ongoing_table_ver += 1
-        st.session_state.pop(old_key, None)
 
     if "ongoing_action" in st.session_state:
         pa = st.session_state.ongoing_action
@@ -1929,43 +2161,7 @@ with all_tabs[0]:
                     })
             
             if wip_data_list:
-                df_wip = pd.DataFrame(wip_data_list)
-                display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe", "Hold Note"]]
-                hold_flags = df_wip["_is_hold"].tolist()
-
-                def style_ongoing_rows(row):
-                    if hold_flags[row.name]:
-                        return ['background-color: #f8d7da; color: #721c24; font-weight: bold; text-align: center;'] * len(row)
-                    return ['text-align: center;'] * len(row)
-
-                styled_df = display_df.style.apply(style_ongoing_rows, axis=1)
-                
-                curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
-                
-                selection = st.dataframe(
-                    styled_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    on_select="rerun",
-                    selection_mode="single-row",
-                    key=curr_table_key
-                )
-                
-                curr_sel = selection.get("selection", {}).get("rows", [])
-                
-                if curr_sel:
-                    selected_idx = curr_sel[0]
-                    selected_item = wip_data_list[selected_idx]
-                    
-                    st.session_state.search_wafer_id_history = str(selected_item['ID (Wafer)']).strip()
-                    st.session_state.ongoing_dialog_open = True
-                    
-                    show_ongoing_action_dialog(
-                        selected_item['ID (Wafer)'], 
-                        selected_item['_raw_step'], 
-                        selected_item['_row_dict'], 
-                        selected_item['_avail_steps']
-                    )
+                render_ongoing_table_fragment(wip_data_list)
             else:
                 st.info("No Ongoing Wafers at this moment.")
         else:
@@ -1977,7 +2173,7 @@ with all_tabs[0]:
             st.rerun()
 
 # =========================================================================
-# 📜 頁籤 2: Wafer History (勾選/取消勾選站點與開啟 Edit Data 皆局部刷新零讀取)
+# 📜 頁籤 2: Wafer History (固定內部高度 + 局部刷新，勾選/取消勾選不跳回頂部)
 # =========================================================================
 with all_tabs[1]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Wafer History</div>", unsafe_allow_html=True)
@@ -2132,29 +2328,13 @@ with all_tabs[1]:
                 final_cols.append(est_col_hist)
                         
             display_route_show = display_route[final_cols]
-            
-            col_cfg = {
-                "Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片")
-            }
-            for col_name in display_route_show.columns:
-                c_lower = str(col_name).lower().strip()
-                if c_lower in ["step description", "recipe", "hold note"]:
-                    col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
-            def highlight_wip_row(row):
-                if row.name == wip_row_idx and not has_scrap:
-                    if wip_is_hold:
-                        return ['background-color: #fff3cd; color: #856404; font-weight: bold;'] * len(row)
-                    return ['background-color: #d4edda; color: #155724; font-weight: bold;'] * len(row)
-                return [''] * len(row)
-            
-            styled_display_route = display_route_show.style.apply(highlight_wip_row, axis=1)
-
-            # 呼叫獨立局部刷新元件：勾選、取消勾選或點擊 Edit Data 皆不重跑整頁與不重讀雲端資料
             render_wafer_history_fragment(
                 search_id,
-                styled_display_route,
-                col_cfg,
+                display_route_show,
+                wip_row_idx,
+                has_scrap,
+                wip_is_hold,
                 original_display_route,
                 display_route,
                 hn_col_main,
@@ -2207,7 +2387,7 @@ with all_tabs[2]:
             st.error(f"Failed to parse file: {str(e)}")
 
 # =========================================================================
-# 📦 頁籤 4: Bank Wafers (含右上角小巧 Shuttle(Lot) 篩選選單，僅篩選上方 Bank 表格)
+# 📦 頁籤 4: Bank Wafers (局部刷新篩選 + Shuttle Wafer Status 新增 Lot ID 欄)
 # =========================================================================
 with all_tabs[3]:
     df_route_bank, conn_status_bank = fetch_route_data_via_csv("route_template")
@@ -2262,9 +2442,8 @@ with all_tabs[3]:
                     first_row = w_group.iloc[0]
                     sh_val = str(first_row.get(shuttle_col, "")).strip()
                     sh_disp = sh_val if sh_val else "No Shuttle"
-                    lot_m = re.search(r'(lot\s*\d+)', str(wid), re.IGNORECASE)
-                    lot_tag = lot_m.group(1).replace(" ", "").capitalize() if lot_m else ""
-                    lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if lot_tag else 999999
+                    lot_tag = extract_lot_id_tag(wid)
+                    lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
 
                     banked_wafers.append({
                         "Select": False, 
@@ -2280,93 +2459,7 @@ with all_tabs[3]:
                         "備註": bank_comment
                     })
 
-            bank_filter_options = ["All Shuttles (全部)"]
-            bank_opt_to_shuttle = {}
-            if banked_wafers:
-                df_b_opt = pd.DataFrame(banked_wafers).sort_values("_Lot_Sort")
-                for sh_k, sh_grp in df_b_opt.groupby("_Shuttle_Key", sort=False):
-                    lots_in_sh = []
-                    for lt in sh_grp["_Lot_Tag"]:
-                        if lt and lt not in lots_in_sh:
-                            lots_in_sh.append(lt)
-                    opt_lbl = f"{sh_k} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_k
-                    bank_filter_options.append(opt_lbl)
-                    bank_opt_to_shuttle[opt_lbl] = sh_k
-
-            bk_h1, bk_h2 = st.columns([6.4, 1.6], vertical_alignment="bottom")
-            with bk_h1:
-                st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.3rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
-            with bk_h2:
-                st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
-                selected_bank_opt = st.selectbox(
-                    "bank_shuttle_filter",
-                    options=bank_filter_options,
-                    index=0,
-                    label_visibility="collapsed"
-                )
-                st.markdown('</div>', unsafe_allow_html=True)
-
-            filtered_banked_wafers = banked_wafers
-            if selected_bank_opt in bank_opt_to_shuttle:
-                tgt_bank_sh = bank_opt_to_shuttle[selected_bank_opt]
-                filtered_banked_wafers = [bw for bw in banked_wafers if bw["_Shuttle_Key"] == tgt_bank_sh]
-                    
-            if filtered_banked_wafers:
-                df_bank = pd.DataFrame(filtered_banked_wafers)
-                edited_bank_df = st.data_editor(
-                    df_bank.drop(columns=["_Raw_Step", "_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"]), 
-                    hide_index=True, 
-                    use_container_width=True, 
-                    disabled=["Shuttle Name", "Owner", "團隊", "ID (Wafer)", "Bank 停留站點", "備註"],
-                    key=f"bank_editor_{selected_bank_opt}"
-                )
-                
-                selected_flags = edited_bank_df["Select"].tolist()
-                selected_wids = [filtered_banked_wafers[i]["ID (Wafer)"] for i, flag in enumerate(selected_flags) if flag]
-                selected_steps = [filtered_banked_wafers[i]["_Raw_Step"] for i, flag in enumerate(selected_flags) if flag]
-                
-                if selected_wids:
-                    st.markdown("---")
-                    if st.button("Bank Out/Kick-off", type="primary"):
-                        urls_to_send = []
-                        tw_tz = datetime.timezone(datetime.timedelta(hours=8))
-                        now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
-                        enc_time = requests.utils.quote(now_str)
-                        enc_comment = requests.utils.quote("[KICK OFF] 從 Bank Wafers 批次出庫下線")
-                        
-                        for w, s in zip(selected_wids, selected_steps):
-                            enc_s = requests.utils.quote(gas_safe_step(s))
-                            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={requests.utils.quote(str(w))}&step_no={enc_s}&action=Kick%20off&comment={enc_comment}&time={enc_time}")
-                            
-                        with st.spinner(f"Syncing Kick off for {len(selected_wids)} wafers..."):
-                            has_err = False
-                            
-                            def send_req(url):
-                                try:
-                                    return requests.get(url, timeout=15, allow_redirects=False)
-                                except:
-                                    return None
-                                    
-                            with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
-                                results = executor.map(send_req, urls_to_send)
-                                
-                            for res in results:
-                                if res and res.status_code not in [200, 302] and "Error" in res.text:
-                                    st.error(f"Cloud Error: {res.text}")
-                                    has_err = True
-                                    
-                            if has_err: 
-                                time.sleep(3)
-                            else:
-                                st.success("✅ 批次 Kick off 成功！")
-                                time.sleep(1.5)
-                            st.cache_data.clear()
-                            st.rerun()
-            else:
-                if banked_wafers:
-                    st.info("目前所選的篩選條件下無處於 Bank 狀態的晶圓。")
-                else:
-                    st.success("🎉 目前產線上沒有任何晶圓處於 Bank (入庫) 狀態。")
+            render_bank_wafers_top_fragment(banked_wafers)
                 
             st.markdown("---")
             st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Shuttle Wafer Status</div>", unsafe_allow_html=True)
@@ -2396,6 +2489,7 @@ with all_tabs[3]:
                     rep_team = str(s_group.iloc[0].get(team_col, ""))
                 
                 inpr_count = bank_count = shipped_count = 0
+                shuttle_lot_ids = []
                 
                 for wid in s_group[wafer_col].unique():
                     w_group = s_group[s_group[wafer_col] == wid].reset_index(drop=True)
@@ -2420,14 +2514,21 @@ with all_tabs[3]:
                                     is_banked = True
                                 break
                     
-                    if has_scrap: continue
-                    elif is_banked: bank_count += 1
+                    if has_scrap:
+                        continue
+                    
+                    l_tag = extract_lot_id_tag(wid)
+                    if l_tag and l_tag not in shuttle_lot_ids:
+                        shuttle_lot_ids.append(l_tag)
+
+                    if is_banked: bank_count += 1
                     elif wip_idx == total_steps: shipped_count += 1
                     else: inpr_count += 1
                 
                 if (inpr_count + bank_count + shipped_count) > 0:
                     summary_data.append({
                         "Shuttle Name": shuttle,
+                        "Lot ID": " / ".join(shuttle_lot_ids),
                         "Owner": rep_owner,
                         "團隊": rep_team,
                         "INPR (在製中)": inpr_count,
@@ -2651,9 +2752,8 @@ with all_tabs[4]:
                     if is_shipped:
                         sh_clean = str(shuttle).strip()
                         sh_key = sh_clean if sh_clean else "No Shuttle"
-                        lot_m = re.search(r'(lot\s*\d+)', str(wid), re.IGNORECASE)
-                        lot_tag = lot_m.group(1).replace(" ", "").capitalize() if lot_m else ""
-                        lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if lot_tag else 999999
+                        lot_tag = extract_lot_id_tag(wid)
+                        lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
 
                         all_shipped_data.append({
                             "Shuttle Name": sh_clean,
@@ -2868,9 +2968,8 @@ with all_tabs[5]:
                         status_cat = "Normal Run"
                         bar_color = "#009944"
 
-                    lot_m = re.search(r'(lot\s*\d+)', str(wid), re.IGNORECASE)
-                    lot_tag = lot_m.group(1).replace(" ", "").capitalize() if lot_m else ""
-                    lot_num_sort = int(re.findall(r'\d+', lot_tag)[0]) if lot_tag else 999999
+                    lot_tag = extract_lot_id_tag(wid)
+                    lot_num_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
 
                     ksr_records.append({
                         "Wafer ID": str(wid).strip(),
