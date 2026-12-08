@@ -66,9 +66,10 @@ div[data-baseweb="tab-list"] button {
     margin-bottom: 16px;
 }
 
-/* 縮小 KSR 與 Bank Wafers 右上角下拉式選單尺寸 */
+/* 縮小 KSR、Bank Wafers 與 Shipped Wafers 右上角下拉式選單尺寸 */
 div[data-testid="stSelectbox"]:has(input[aria-label="ksr_shuttle_filter"]) div[data-baseweb="select"] > div,
 div[data-testid="stSelectbox"]:has(input[aria-label="bank_shuttle_filter"]) div[data-baseweb="select"] > div,
+div[data-testid="stSelectbox"]:has(input[aria-label="shipped_shuttle_filter"]) div[data-baseweb="select"] > div,
 .ksr-compact-filter div[data-baseweb="select"] > div {
     min-height: 32px !important;
     height: 32px !important;
@@ -168,6 +169,19 @@ def gas_safe_step(val):
         return str(f)
     except:
         return s
+
+def format_kickoff_date(raw_val):
+    s = str(raw_val).strip()
+    if not s or s.upper() in ["NAN", "NONE", "BANK", "HOLD", "INPR", "SCRP"]:
+        return ""
+    return s.split(" ")[0]
+
+def find_est_ship_col(columns):
+    for c in columns:
+        cl = str(c).strip().lower()
+        if any(k in cl for k in ["預計出貨", "預估出貨", "出貨日", "est. ship", "est ship", "estimated ship", "ship date", "delivery"]):
+            return c
+    return None
 
 # 強韌版 Google Sheets 下載器：母表強制使用 /export?format=csv&gid=0 保留 BANK / HOLD / SCRP 原始文字
 @st.cache_data(ttl=25, show_spinner=False)
@@ -1079,6 +1093,55 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         }
         st.rerun()
 
+@st.dialog("設定預計出貨日 (Estimated Ship Date)", width="medium")
+def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
+    if not est_col_name:
+        st.error("⚠️ 雲端試算表母表 (`route_template`) 中尚未偵測到「預計出貨日」欄位，請先確認試算表欄位名稱包含「預計出貨日」或「Est. Ship Date」。")
+        return
+
+    st.caption(f"💡 儲存後將直接更新至該 Wafer **最後一站** 的 `{est_col_name}` 欄位。")
+
+    wafer_labels = [f"{r['shuttle']} ｜ {r['id']} (最終站: Step {r['last_step']})" for r in inpr_wafer_records]
+    sel_idx = st.selectbox("選擇要設定的在製 Wafer：", options=range(len(wafer_labels)), format_func=lambda i: wafer_labels[i])
+    sel_rec = inpr_wafer_records[sel_idx]
+
+    curr_est = str(sel_rec.get("est_ship_date", "")).strip()
+    st.markdown(
+        f"**下線日期 (Step 1):** `{sel_rec['kickoff_date'] if sel_rec['kickoff_date'] else '無紀錄'}` ｜ "
+        f"**目前預計出貨日:** `{curr_est if curr_est else '空白'}`"
+    )
+
+    mode = st.radio(
+        "選擇設定方式：",
+        ["📅 使用日曆選擇日期", "✏️ 手動輸入文字 / 日期", "🗑️ 清空預計出貨日"],
+        horizontal=True,
+        key=f"est_mode_{sel_rec['id']}"
+    )
+
+    new_est_str = ""
+    if mode == "📅 使用日曆選擇日期":
+        default_dt = datetime.datetime.now().date()
+        if curr_est:
+            try:
+                default_dt = pd.to_datetime(curr_est).date()
+            except Exception:
+                pass
+        picked_dt = st.date_input("選擇預計出貨日期：", value=default_dt, key=f"est_dt_{sel_rec['id']}")
+        new_est_str = picked_dt.strftime("%Y-%m-%d")
+    elif mode == "✏️ 手動輸入文字 / 日期":
+        new_est_str = st.text_input("輸入預計出貨日 (例如 2026-12-25)：", value=curr_est, key=f"est_txt_{sel_rec['id']}").strip()
+    else:
+        new_est_str = ""
+
+    if st.button("儲存並更新至最後一站", type="primary", use_container_width=True):
+        st.session_state.est_ship_update_action = {
+            "w_id": sel_rec["id"],
+            "last_step": sel_rec["last_step"],
+            "col_name": est_col_name,
+            "new_val": new_est_str
+        }
+        st.rerun()
+
 all_tabs = st.tabs([
     "🔍 Ongoing Wafer", 
     "📜 Wafer History", 
@@ -1301,7 +1364,6 @@ with all_tabs[0]:
                     raw_step = clean_step(active_row.get(step_col, ""))
                     active_fco = str(active_row.get(fco_col, "")).strip().upper()
                     
-                    # 智慧撈取 Hold Note（優先讀取母表，若為空則從歷史紀錄補齊）
                     s_hold_note = ""
                     if active_fco in ["HOLD", "SCRP"]:
                         s_hold_note = str(active_row.get(hold_note_col, "")).strip()
@@ -1548,6 +1610,8 @@ with all_tabs[1]:
                 "check point", "spc data", "result", "check out time", "q time", 
                 "spc group", "target", "ucl", "lcl", "spc result", "hold note"
             ]
+            # 若母表已有預計出貨日欄位，也在 Wafer History 末端顯示方便檢視
+            est_col_hist = find_est_ship_col(display_route.columns)
             
             final_cols = []
             for tgt in target_cols_order:
@@ -1555,6 +1619,8 @@ with all_tabs[1]:
                     if str(c).strip().lower() == tgt:
                         final_cols.append(c)
                         break
+            if est_col_hist and est_col_hist not in final_cols:
+                final_cols.append(est_col_hist)
                         
             display_route_show = display_route[final_cols]
             
@@ -1942,11 +2008,36 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview (Step 92 未完成 Check out 時上限判定為 99%)
+# 📊 頁籤 5: Wafer Overview (含下線日期、預計出貨日最後一站讀寫、Shipped Wafers 篩選)
 # =========================================================================
 with all_tabs[4]:
-    st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
-    st.markdown("<div class='mobile-swipe-hint'>📱 手機檢視可左右滑動表格以維持最佳比例</div>", unsafe_allow_html=True)
+    # 處理「設定預計出貨日」送出並寫入該 Wafer 最後一站
+    if "est_ship_update_action" in st.session_state:
+        ea = st.session_state.est_ship_update_action
+        del st.session_state["est_ship_update_action"]
+
+        enc_w_id = requests.utils.quote(str(ea["w_id"]))
+        enc_s_no = requests.utils.quote(gas_safe_step(ea["last_step"]))
+        enc_col = requests.utils.quote(str(ea["col_name"]))
+        safe_val = ea["new_val"] if str(ea["new_val"]).strip() != "" else " "
+        enc_val = requests.utils.quote(safe_val)
+
+        target_url = f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={enc_col}&new_value={enc_val}"
+        with st.spinner(f"正在更新 {ea['w_id']} (最終站 Step {ea['last_step']}) 的預計出貨日..."):
+            try:
+                res = requests.get(target_url, timeout=20, allow_redirects=True)
+                if res.status_code not in [200, 302] or "Error" in res.text or "Exception" in res.text or "找不到對應的 Wafer ID 與 Step" in res.text:
+                    st.error(f"更新失敗：{res.text}")
+                    time.sleep(3)
+                else:
+                    st.success(f"✅ 已成功更新 `{ea['w_id']}` (Step {ea['last_step']}) 的預計出貨日！")
+                    time.sleep(1.0)
+            except Exception as e:
+                st.error(f"網路請求失敗：{e}")
+                time.sleep(3)
+            st.cache_data.clear()
+            st.rerun()
+
     df_route, conn_status = fetch_route_data_via_csv("route_template")
     
     if not df_route.empty:
@@ -1957,11 +2048,12 @@ with all_tabs[4]:
         team_col = next((c for c in df_route.columns if "customer" in str(c).lower()), "Customer")
         fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
         desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
+        est_ship_col = find_est_ship_col(df_route.columns)
         
         if wafer_col in df_route.columns:
             html_table = (
                 '<style>'
-                '.overview-table { width: 100%; min-width: 860px; border-collapse: collapse; font-family: sans-serif; font-size: 14px; }'
+                '.overview-table { width: 100%; min-width: 1040px; border-collapse: collapse; font-family: sans-serif; font-size: 14px; }'
                 '.overview-table th { background-color: #f8f9fa; padding: 12px 10px; border: 1px solid #dee2e6; text-align: left; font-weight: bold; color: #495057; white-space: nowrap; }'
                 '.overview-table td { padding: 10px; border: 1px solid #dee2e6; text-align: left; vertical-align: middle; color: #212529; }'
                 '.overview-table .merged-cell { text-align: center; vertical-align: middle; font-weight: bold; background-color: #ffffff; color: #0d6efd; white-space: nowrap; }'
@@ -1973,7 +2065,15 @@ with all_tabs[4]:
                 '.status-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }'
                 '</style>'
                 '<div class="rwd-table-scroll"><table class="overview-table">'
-                '<tr><th>Shuttle Name</th><th>Owner</th><th>團隊</th><th style="width: 75px; text-align: center;">已出貨</th><th>ID (Wafer)</th><th>Step</th><th>Status</th><th style="width: 220px;">進度條</th></tr>'
+                '<tr>'
+                '<th>Shuttle Name</th><th>Owner</th><th>團隊</th>'
+                '<th style="width: 75px; text-align: center;">已出貨</th>'
+                '<th>ID (Wafer)</th>'
+                '<th style="white-space: nowrap;">下線日期</th>'
+                '<th style="white-space: nowrap;">預計出貨日</th>'
+                '<th>Step</th><th>Status</th>'
+                '<th style="width: 220px;">進度條</th>'
+                '</tr>'
             )
             df_route[shuttle_col] = df_route[shuttle_col].fillna("")
             df_route[team_col] = df_route[team_col].fillna("")
@@ -1986,7 +2086,8 @@ with all_tabs[4]:
             df_route = df_route.sort_values(by=['_lot_num', wafer_col])
             
             valid_shuttles = {}
-            all_shipped_data = [] 
+            all_shipped_data = []
+            inpr_for_est_dialog = []
 
             for (shuttle, rep_team), s_group in df_route.groupby([shuttle_col, team_col], sort=False):
                 if str(shuttle).strip() == "": continue
@@ -1997,6 +2098,23 @@ with all_tabs[4]:
                     w_group = s_group[s_group[wafer_col] == wid].reset_index(drop=True)
                     total_steps = len(w_group)
                     has_scrap, is_banked, wip_idx = False, False, total_steps  
+
+                    # 1. 下線日期：自動擷取第 1 站 (Step 1) 的 Check out Time
+                    step1_fco_raw = ""
+                    for _, r_s1 in w_group.iterrows():
+                        if clean_step(r_s1.get(step_col, "")) == "1":
+                            step1_fco_raw = str(r_s1.get(fco_col, "")).strip()
+                            break
+                    if not step1_fco_raw and not w_group.empty:
+                        step1_fco_raw = str(w_group.iloc[0].get(fco_col, "")).strip()
+                    kickoff_date_str = format_kickoff_date(step1_fco_raw)
+
+                    # 2. 預計出貨日：只抓取該 Wafer 最後一站的欄位值，空白則維持空白
+                    last_row = w_group.iloc[-1]
+                    last_step_no = clean_step(last_row.get(step_col, ""))
+                    est_ship_str = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
+                    if est_ship_str.lower() in ["nan", "none"]:
+                        est_ship_str = ""
                     
                     for idx, row in w_group.iterrows():
                         fco = str(row.get(fco_col, "")).strip().upper()
@@ -2074,20 +2192,38 @@ with all_tabs[4]:
                             step_display = f"{curr_main_val}/92"
                             prog_display = f'<div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div>'
                     
-                    team_valid_wafers.append({
-                        "id": wid, 
+                    w_record = {
+                        "id": str(wid).strip(), 
+                        "shuttle": str(shuttle).strip(),
+                        "kickoff_date": kickoff_date_str,
+                        "est_ship_date": est_ship_str,
+                        "last_step": last_step_no,
                         "step": step_display, 
                         "status": status_html, 
                         "is_shipped": is_shipped, 
                         "prog_display": prog_display
-                    })
+                    }
+                    team_valid_wafers.append(w_record)
+                    if not is_shipped:
+                        inpr_for_est_dialog.append(w_record)
                     
                     if is_shipped:
+                        sh_clean = str(shuttle).strip()
+                        sh_key = sh_clean if sh_clean else "No Shuttle"
+                        lot_m = re.search(r'(lot\s*\d+)', str(wid), re.IGNORECASE)
+                        lot_tag = lot_m.group(1).replace(" ", "").capitalize() if lot_m else ""
+                        lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if lot_tag else 999999
+
                         all_shipped_data.append({
-                            "Shuttle Name": shuttle,
+                            "Shuttle Name": sh_clean,
+                            "_Shuttle_Key": sh_key,
+                            "_Lot_Tag": lot_tag,
+                            "_Lot_Sort": lot_sort,
                             "Owner": rep_owner,
                             "團隊": rep_team,
-                            "ID (Wafer)": wid,
+                            "ID (Wafer)": str(wid).strip(),
+                            "下線日期": kickoff_date_str,
+                            "預計出貨日": est_ship_str,
                             "Step": step_display.split("<br>")[0],
                             "Status": "🟢 Shipped (已出貨)"
                         })
@@ -2095,6 +2231,17 @@ with all_tabs[4]:
                 if team_valid_wafers:
                     if shuttle not in valid_shuttles: valid_shuttles[shuttle] = {"owner": rep_owner, "teams": []}
                     valid_shuttles[shuttle]["teams"].append({"team_name": rep_team, "wafers": team_valid_wafers})
+
+            # 頂部標題列與右上角「📅 設定預計出貨日」按鈕
+            ov_h1, ov_h2 = st.columns([6.4, 1.6], vertical_alignment="center")
+            with ov_h1:
+                st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
+            with ov_h2:
+                if inpr_for_est_dialog:
+                    if st.button("📅 設定預計出貨日", use_container_width=True, key="open_est_ship_dialog_btn"):
+                        show_est_ship_edit_dialog(inpr_for_est_dialog, est_ship_col)
+
+            st.markdown("<div class='mobile-swipe-hint'>📱 手機檢視可左右滑動表格以維持最佳比例</div>", unsafe_allow_html=True)
             
             has_inpr_wafers = False
             for shuttle, s_data in valid_shuttles.items():
@@ -2114,15 +2261,23 @@ with all_tabs[4]:
                     for w_data in inpr_wafers:
                         html_table += "<tr>"
                         if is_first_in_shuttle:
-                            html_table += f'<td class="merged-cell" rowspan="{shuttle_inpr_count}">{shuttle}</td><td class="owner-team-cell" rowspan="{shuttle_inpr_count}">{s_data["owner"]}</td>'
+                            html_table += f'<td class="merged-cell" rowspan="{shuttle_inpr_count}">{html_lib.escape(str(shuttle))}</td><td class="owner-team-cell" rowspan="{shuttle_inpr_count}">{html_lib.escape(str(s_data["owner"]))}</td>'
                             is_first_in_shuttle = False
                         
                         if is_first_in_team:
-                            html_table += f'<td class="owner-team-cell" rowspan="{team_rowspan}">{t_data["team_name"]}</td><td class="merged-cell" rowspan="{team_rowspan}">{shipped_count}</td>'
+                            html_table += f'<td class="owner-team-cell" rowspan="{team_rowspan}">{html_lib.escape(str(t_data["team_name"]))}</td><td class="merged-cell" rowspan="{team_rowspan}">{shipped_count}</td>'
                             is_first_in_team = False
                         
-                        html_table += f"<td style='white-space: nowrap;'>{w_data['id']}</td><td style='white-space: nowrap;'>{w_data['step']}</td><td>{w_data['status']}</td>"
-                        html_table += f"<td>{w_data['prog_display']}</td>"
+                        ko_disp = html_lib.escape(w_data["kickoff_date"])
+                        est_disp = html_lib.escape(w_data["est_ship_date"])
+                        html_table += (
+                            f"<td style='white-space: nowrap;'>{html_lib.escape(w_data['id'])}</td>"
+                            f"<td style='white-space: nowrap;'>{ko_disp}</td>"
+                            f"<td style='white-space: nowrap;'>{est_disp}</td>"
+                            f"<td style='white-space: nowrap;'>{w_data['step']}</td>"
+                            f"<td>{w_data['status']}</td>"
+                            f"<td>{w_data['prog_display']}</td>"
+                        )
                         html_table += "</tr>"
                         
             html_table += "</table></div>"
@@ -2133,20 +2288,57 @@ with all_tabs[4]:
                 st.info("目前產線上沒有任何進行中 (INPR) 的晶圓。")
                 
             st.markdown("---")
-            st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Shipped Wafers</div>", unsafe_allow_html=True)
+
+            # Shipped Wafers 區塊：新增右上角小巧 Shuttle (Lot) 下拉篩選選單
+            shipped_filter_options = ["All Shuttles (全部)"]
+            shipped_opt_to_shuttle = {}
             if all_shipped_data:
-                df_shipped = pd.DataFrame(all_shipped_data)
-                st.dataframe(
-                    df_shipped,
-                    hide_index=True,
-                    use_container_width=True
+                df_sh_opt = pd.DataFrame(all_shipped_data).sort_values("_Lot_Sort")
+                for sh_k, sh_grp in df_sh_opt.groupby("_Shuttle_Key", sort=False):
+                    lots_in_sh = []
+                    for lt in sh_grp["_Lot_Tag"]:
+                        if lt and lt not in lots_in_sh:
+                            lots_in_sh.append(lt)
+                    opt_lbl = f"{sh_k} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_k
+                    shipped_filter_options.append(opt_lbl)
+                    shipped_opt_to_shuttle[opt_lbl] = sh_k
+
+            sh_h1, sh_h2 = st.columns([6.4, 1.6], vertical_alignment="bottom")
+            with sh_h1:
+                st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.3rem;'>Shipped Wafers</div>", unsafe_allow_html=True)
+            with sh_h2:
+                st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+                selected_shipped_opt = st.selectbox(
+                    "shipped_shuttle_filter",
+                    options=shipped_filter_options,
+                    index=0,
+                    label_visibility="collapsed"
                 )
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            if all_shipped_data:
+                filtered_shipped_data = all_shipped_data
+                if selected_shipped_opt in shipped_opt_to_shuttle:
+                    tgt_sh_key = shipped_opt_to_shuttle[selected_shipped_opt]
+                    filtered_shipped_data = [sd for sd in all_shipped_data if sd["_Shuttle_Key"] == tgt_sh_key]
+
+                if filtered_shipped_data:
+                    df_shipped = pd.DataFrame(filtered_shipped_data).drop(columns=["_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"])
+                    st.dataframe(
+                        df_shipped,
+                        hide_index=True,
+                        use_container_width=True
+                    )
+                else:
+                    st.info("目前所選的篩選條件下無已出貨的晶圓。")
             else:
                 st.success("目前無已出貨的晶圓。")
                 
         else:
+            st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
             st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
     else:
+        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
         st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
         if st.button("🔄 清除快取並重新連線", key="retry_overview_btn"):
             st.cache_data.clear()
