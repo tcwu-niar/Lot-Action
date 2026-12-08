@@ -1211,7 +1211,7 @@ def render_ongoing_table_fragment(wip_data_list):
     # 根據列數自動決定高度（超過 13 列啟用內部捲軸，避免外層網頁過長跳動）
         calc_h = min(max(len(display_df) * 36 + 42, 180), 540) if len(display_df) > 12 else None
 
-    selection = st.dataframe(
+        selection = st.dataframe(
         styled_df,
         use_container_width=True,
         hide_index=True,
