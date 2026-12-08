@@ -1524,10 +1524,21 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
         if filtered_shipped_data:
             df_shipped = pd.DataFrame(filtered_shipped_data).drop(columns=["_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"])
+            df_shipped["經過時間"] = pd.to_numeric(df_shipped["經過時間"], errors="coerce")
+            # 預設依經過時間數值由小到大排序（若想預設由大到小可改 ascending=False，或註解掉下一行維持按 Lot 順序）
+            df_shipped = df_shipped.sort_values(by="經過時間", ascending=True, na_position="last")
+
             st.dataframe(
                 df_shipped,
                 hide_index=True,
-                use_container_width=True
+                use_container_width=True,
+                column_config={
+                    "經過時間": st.column_config.NumberColumn(
+                        "經過時間",
+                        format="%d 天"
+                    )
+                }
+            )
             )
         else:
             st.info("目前所選的篩選條件下無已出貨的晶圓。")
@@ -2770,15 +2781,15 @@ with all_tabs[4]:
                         lot_tag = extract_lot_id_tag(wid)
                         lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
 
-                        # 計算經過時間 (出貨日 - 下線日期)
-                        elapsed_days_str = ""
+                        # 計算經過時間：改存純整數 (int)，方便表格依真實數字大小排序
+                        elapsed_days_num = None
                         if kickoff_date_str and actual_ship_date_str:
                             try:
                                 ko_dt = pd.to_datetime(kickoff_date_str).date()
                                 sh_dt = pd.to_datetime(actual_ship_date_str).date()
-                                elapsed_days_str = f"{(sh_dt - ko_dt).days} 天"
+                                elapsed_days_num = int((sh_dt - ko_dt).days)
                             except Exception:
-                                elapsed_days_str = ""
+                                elapsed_days_num = None
 
                         all_shipped_data.append({
                             "Shuttle Name": sh_clean,
@@ -2790,7 +2801,7 @@ with all_tabs[4]:
                             "ID (Wafer)": str(wid).strip(),
                             "下線日期": kickoff_date_str,
                             "出貨日": actual_ship_date_str,
-                            "經過時間": elapsed_days_str
+                            "經過時間": elapsed_days_num
                         })
                 
                 if team_valid_wafers:
