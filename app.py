@@ -196,7 +196,7 @@ components.html(
 )
 
 if "search_wafer_id_history" not in st.session_state:
-    st.session_state.search_wafer_id_history = ""
+    st.session_state.search_wafer_id_history = "LOT4-11F0"
 
 if "ongoing_table_ver" not in st.session_state:
     st.session_state.ongoing_table_ver = 0
@@ -1209,9 +1209,9 @@ def render_ongoing_table_fragment(wip_data_list):
     curr_table_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
 
     # 根據列數自動決定高度（超過 13 列啟用內部捲軸，避免外層網頁過長跳動）
-        calc_h = min(max(len(display_df) * 36 + 42, 180), 540) if len(display_df) > 12 else None
+     calc_h = min(max(len(display_df) * 36 + 42, 180), 540) if len(display_df) > 12 else None
 
-        selection = st.dataframe(
+    selection = st.dataframe(
         styled_df,
         use_container_width=True,
         hide_index=True,
