@@ -2770,7 +2770,16 @@ with all_tabs[4]:
                         lot_tag = extract_lot_id_tag(wid)
                         lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
 
-                        # Shipped Wafers：移除預計出貨日與 Status，改為顯示「出貨日」(最後一站 Check out Time)
+                        # 計算經過時間 (出貨日 - 下線日期)
+                        elapsed_days_str = ""
+                        if kickoff_date_str and actual_ship_date_str:
+                            try:
+                                ko_dt = pd.to_datetime(kickoff_date_str).date()
+                                sh_dt = pd.to_datetime(actual_ship_date_str).date()
+                                elapsed_days_str = f"{(sh_dt - ko_dt).days} 天"
+                            except Exception:
+                                elapsed_days_str = ""
+
                         all_shipped_data.append({
                             "Shuttle Name": sh_clean,
                             "_Shuttle_Key": sh_key,
@@ -2781,7 +2790,7 @@ with all_tabs[4]:
                             "ID (Wafer)": str(wid).strip(),
                             "下線日期": kickoff_date_str,
                             "出貨日": actual_ship_date_str,
-                            "Step": step_display.split("<br>")[0]
+                            "經過時間": elapsed_days_str
                         })
                 
                 if team_valid_wafers:
