@@ -71,6 +71,7 @@ div[data-baseweb="tab-list"] button {
     margin-bottom: 16px;
 }
 
+div[data-testid="stSelectbox"]:has(input[aria-label="ksr_tech_filter"]) div[data-baseweb="select"] > div,
 div[data-testid="stSelectbox"]:has(input[aria-label="ksr_shuttle_filter"]) div[data-baseweb="select"] > div,
 div[data-testid="stSelectbox"]:has(input[aria-label="bank_shuttle_filter"]) div[data-baseweb="select"] > div,
 div[data-testid="stSelectbox"]:has(input[aria-label="shipped_shuttle_filter"]) div[data-baseweb="select"] > div,
@@ -276,6 +277,52 @@ def find_tech_col(columns):
         if "tech" in cl:
             return c
     return None
+
+def extract_wafer_tech(w_group, tech_col):
+    if not tech_col:
+        return ""
+    for _, r_tc in w_group.iterrows():
+        tv = str(r_tc.get(tech_col, "")).strip()
+        if tv and tv.lower() not in ["nan", "none"]:
+            return tv
+    return ""
+
+def is_tsv15_wafer(tech_str, w_group=None, step_col="Step"):
+    t_clean = str(tech_str).strip().upper().replace(" ", "")
+    if "1.5" in t_clean:
+        return True
+    if "1.0" in t_clean:
+        return False
+    if w_group is not None and step_col in w_group.columns:
+        max_num = 0
+        for s in w_group[step_col]:
+            cs = clean_step(s)
+            if "." in cs:
+                return True
+            nums = re.findall(r'\d+', cs)
+            if nums:
+                v = int(nums[0])
+                if v > max_num:
+                    max_num = v
+        if max_num > 92:
+            return True
+    return False
+
+def get_total_target_steps(tech_str, w_group=None, step_col="Step"):
+    if is_tsv15_wafer(tech_str, w_group, step_col):
+        return 116
+    return 92
+
+def normalize_tech_category(tech_str, is_15):
+    t_raw = str(tech_str).strip()
+    t_up = t_raw.upper().replace(" ", "")
+    if "1.5" in t_up:
+        return "TSV1.5"
+    if "1.0" in t_up:
+        return "TSV1.0"
+    if t_raw:
+        return t_raw
+    return "TSV1.5" if is_15 else "TSV1.0"
 
 def optional_fragment(func):
     if hasattr(st, "fragment"):
@@ -1492,21 +1539,16 @@ def render_shipped_wafers_fragment(all_shipped_data):
         st.success("目前無已出貨的晶圓。")
 
 @optional_fragment
-def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
-    filter_options = ["All Shuttles (全部)"]
-    opt_to_shuttle = {}
+def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
+    # 右上角並排雙篩選選單：左側 Tech. (All Tech. / TSV1.0 / TSV1.5) ｜ 右側 Shuttle (Lot)
+    tech_filter_options = ["All Tech.", "TSV1.0", "TSV1.5"]
     if ksr_records:
-        df_tmp_opt = pd.DataFrame(ksr_records).sort_values("Lot_Sort")
-        for sh_name, sh_grp in df_tmp_opt.groupby("Shuttle", sort=False):
-            lots_in_sh = []
-            for lt in sh_grp["Lot_Tag"]:
-                if lt and lt not in lots_in_sh:
-                    lots_in_sh.append(lt)
-            opt_label = f"{sh_name} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_name
-            filter_options.append(opt_label)
-            opt_to_shuttle[opt_label] = sh_name
+        for r in ksr_records:
+            tc_v = r.get("Tech_Cat", "")
+            if tc_v and tc_v not in tech_filter_options:
+                tech_filter_options.append(tc_v)
 
-    h_col1, h_col2, h_col3 = st.columns([1.6, 4.8, 1.6], vertical_alignment="bottom")
+    h_col1, h_col2, h_col_tech, h_col_sh = st.columns([1.5, 4.1, 1.0, 1.5], vertical_alignment="bottom")
     with h_col1:
         st.markdown(
             '<div class="ksr-legend">'
@@ -1518,7 +1560,34 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
         )
     with h_col2:
         st.markdown('<div class="ksr-title">Wafer in Process by Stage</div>', unsafe_allow_html=True)
-    with h_col3:
+    with h_col_tech:
+        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+        selected_tech_opt = st.selectbox(
+            "ksr_tech_filter",
+            options=tech_filter_options,
+            index=0,
+            label_visibility="collapsed"
+        )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    tech_filtered_records = ksr_records
+    if selected_tech_opt != "All Tech.":
+        tech_filtered_records = [r for r in ksr_records if r.get("Tech_Cat") == selected_tech_opt]
+
+    filter_options = ["All Shuttles (全部)"]
+    opt_to_shuttle = {}
+    if tech_filtered_records:
+        df_tmp_opt = pd.DataFrame(tech_filtered_records).sort_values("Lot_Sort")
+        for sh_name, sh_grp in df_tmp_opt.groupby("Shuttle", sort=False):
+            lots_in_sh = []
+            for lt in sh_grp["Lot_Tag"]:
+                if lt and lt not in lots_in_sh:
+                    lots_in_sh.append(lt)
+            opt_label = f"{sh_name} ({'/'.join(lots_in_sh)})" if lots_in_sh else sh_name
+            filter_options.append(opt_label)
+            opt_to_shuttle[opt_label] = sh_name
+
+    with h_col_sh:
         st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
         selected_ksr_opt = st.selectbox(
             "ksr_shuttle_filter",
@@ -1534,10 +1603,10 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
         st.warning("⚠️ 母表中找不到 Wafer ID 欄位。")
         return
 
-    filtered_ksr_records = ksr_records
+    filtered_ksr_records = tech_filtered_records
     if selected_ksr_opt in opt_to_shuttle:
         target_sh = opt_to_shuttle[selected_ksr_opt]
-        filtered_ksr_records = [r for r in ksr_records if r["Shuttle"] == target_sh]
+        filtered_ksr_records = [r for r in tech_filtered_records if r["Shuttle"] == target_sh]
 
     if not filtered_ksr_records:
         st.info("目前所選的篩選條件下，產線沒有任何在製中 (WIP) 的晶圓。")
@@ -1575,33 +1644,84 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
     unit_h = max_bar_area_h / float(max_cnt)
 
     sections_meta = [
-        ("sec_w2w", "W2W Bonding", B_POS[1], B_POS[27]),
-        ("sec_grinding", "Grinding", B_POS[27], B_POS[37]),
-        ("sec_etch", "TSV Etch Section", B_POS[37], B_POS[61]),
-        ("sec_cu_ecp", "TSV Cu ECP", B_POS[61], B_POS[68]),
-        ("sec_cu_pad", "T-Pad", B_POS[68], B_POS[69]),
-        ("sec_bump", "Bumping Section", B_POS[69], B_POS[88]),
-        ("sec_dicing", "Dicing", B_POS[88], B_POS[92]),
+        ("sec_w2w", "W2W Bonding", S_POS["w2w_s"], S_POS["grind_s"]),
+        ("sec_grinding", "Grinding", S_POS["grind_s"], S_POS["etch_s"]),
+        ("sec_etch", "TSV Etch Section", S_POS["etch_s"], S_POS["ecp_s"]),
+        ("sec_cu_ecp", "TSV Cu ECP", S_POS["ecp_s"], S_POS["tpad_s"]),
+        ("sec_cu_pad", "T-Pad", S_POS["tpad_s"], S_POS["bump_s"]),
+        ("sec_bump", "Bumping Section", S_POS["bump_s"], S_POS["dice_s"]),
+        ("sec_dicing", "Dicing", S_POS["dice_s"], S_POS["end"]),
     ]
     sec_bounds_map = {
-        "W2W Bonding": (B_POS[1], B_POS[27]),
-        "Grinding": (B_POS[27], B_POS[37]),
-        "TSV Etch Section": (B_POS[37], B_POS[61]),
-        "TSV Cu ECP": (B_POS[61], B_POS[68]),
-        "T-Pad": (B_POS[68], B_POS[69]),
-        "Bumping Section": (B_POS[69], B_POS[88]),
-        "Dicing": (B_POS[88], B_POS[92]),
+        "W2W Bonding": (S_POS["w2w_s"], S_POS["grind_s"]),
+        "Grinding": (S_POS["grind_s"], S_POS["etch_s"]),
+        "TSV Etch Section": (S_POS["etch_s"], S_POS["ecp_s"]),
+        "TSV Cu ECP": (S_POS["ecp_s"], S_POS["tpad_s"]),
+        "T-Pad": (S_POS["tpad_s"], S_POS["bump_s"]),
+        "Bumping Section": (S_POS["bump_s"], S_POS["dice_s"]),
+        "Dicing": (S_POS["dice_s"], S_POS["end"]),
     }
-    boundaries = [
-        ("1", B_POS[1]),
-        ("27", B_POS[27]),
-        ("37", B_POS[37]),
-        ("61", B_POS[61]),
-        ("68", B_POS[68]),
-        ("69", B_POS[69]),
-        ("88", B_POS[88]),
-        ("92", B_POS[92]),
-    ]
+
+    # 依所選 Tech. 動態切換 X 軸區間邊界數字：TSV1.0 尾端 92 (無 T-Pad)；TSV1.5 尾端 116 (含 T-Pad 69~92)
+    is_tsv10_only = (selected_tech_opt == "TSV1.0")
+    if selected_tech_opt == "TSV1.0":
+        boundaries = [
+            ("1", S_POS["w2w_s"]),
+            ("27", S_POS["grind_s"]),
+            ("37", S_POS["etch_s"]),
+            ("61", S_POS["ecp_s"]),
+            ("68", S_POS["tpad_s"]),
+            ("69", S_POS["bump_s"]),
+            ("88", S_POS["dice_s"]),
+            ("92", S_POS["end"]),
+        ]
+    elif selected_tech_opt == "TSV1.5":
+        boundaries = [
+            ("1", S_POS["w2w_s"]),
+            ("27", S_POS["grind_s"]),
+            ("37", S_POS["etch_s"]),
+            ("61", S_POS["ecp_s"]),
+            ("69", S_POS["tpad_s"]),
+            ("93", S_POS["bump_s"]),
+            ("112", S_POS["dice_s"]),
+            ("116", S_POS["end"]),
+        ]
+    else:
+        # All Tech. 時，根據當前過濾後的晶圓是否皆為單一 Tech 智慧決定，若混合則顯示雙軌對照標記
+        present_techs = set(df_items["Tech_Cat"].unique())
+        if present_techs == {"TSV1.0"}:
+            boundaries = [
+                ("1", S_POS["w2w_s"]),
+                ("27", S_POS["grind_s"]),
+                ("37", S_POS["etch_s"]),
+                ("61", S_POS["ecp_s"]),
+                ("68", S_POS["tpad_s"]),
+                ("69", S_POS["bump_s"]),
+                ("88", S_POS["dice_s"]),
+                ("92", S_POS["end"]),
+            ]
+        elif present_techs == {"TSV1.5"}:
+            boundaries = [
+                ("1", S_POS["w2w_s"]),
+                ("27", S_POS["grind_s"]),
+                ("37", S_POS["etch_s"]),
+                ("61", S_POS["ecp_s"]),
+                ("69", S_POS["tpad_s"]),
+                ("93", S_POS["bump_s"]),
+                ("112", S_POS["dice_s"]),
+                ("116", S_POS["end"]),
+            ]
+        else:
+            boundaries = [
+                ("1", S_POS["w2w_s"]),
+                ("27", S_POS["grind_s"]),
+                ("37", S_POS["etch_s"]),
+                ("61", S_POS["ecp_s"]),
+                ("69", S_POS["tpad_s"]),
+                ("69/93", S_POS["bump_s"]),
+                ("88/112", S_POS["dice_s"]),
+                ("92/116", S_POS["end"]),
+            ]
 
     raw_records = df_totals.to_dict("records")
     min_bar_gap = 14.0
@@ -1642,9 +1762,19 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
         '<defs>'
         '<marker id="ksr-arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#666666"/></marker>'
         '<marker id="ksr-arr-l" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 10 1 L 0 5 L 10 9 z" fill="#666666"/></marker>'
+        '<marker id="ksr-arr-r-mute" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#cccccc"/></marker>'
+        '<marker id="ksr-arr-l-mute" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 10 1 L 0 5 L 10 9 z" fill="#cccccc"/></marker>'
         '<marker id="ksr-axis-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#000000"/></marker>'
         '</defs>'
     )
+
+    # 當選擇 TSV1.0 時，將 T-Pad 區間塗上淡灰色留白底色，視覺清楚區分無此製程段
+    if is_tsv10_only:
+        tp_x1 = to_px_x(S_POS["tpad_s"])
+        tp_x2 = to_px_x(S_POS["bump_s"])
+        svg_parts.append(
+            f'<rect x="{tp_x1:.1f}" y="18" width="{tp_x2 - tp_x1:.1f}" height="{base_y - 18:.1f}" fill="#f8f9fa" />'
+        )
 
     active_px_list = [r["draw_px"] for r in raw_records]
     for b_lbl, bx in boundaries:
@@ -1652,23 +1782,27 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
         svg_parts.append(f'<line x1="{px:.1f}" y1="15" x2="{px:.1f}" y2="{base_y + 52:.1f}" stroke="#dcdcdc" stroke-width="1.5" stroke-dasharray="5,4" />')
         if all(abs(px - apx) > 22.0 for apx in active_px_list):
             svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y - 6:.1f}" x2="{px:.1f}" y2="{base_y + 6:.1f}" stroke="#999999" stroke-width="1.5" />')
-            svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="13" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
+            svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="12.5" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
 
     sec_click_labels = []
     for s_id, s_name, sx1, sx2 in sections_meta:
         px1 = to_px_x(sx1) + 4.0
         px2 = to_px_x(sx2) - 4.0
         pmid = (px1 + px2) / 2.0
-        svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#666666" stroke-width="1.5" marker-start="url(#ksr-arr-l)" marker-end="url(#ksr-arr-r)" />')
-        svg_parts.append(f'<text class="sec-svg-txt-{s_id}" x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="13.5" fill="#777777" font-family="sans-serif">{html_lib.escape(s_name)}</text>')
-        l_pct = (px1 / svg_w) * 100.0
-        w_pct = ((px2 - px1) / svg_w) * 100.0
-        sec_click_labels.append(
-            f'<label for="pf_rad_{s_id}" class="ksr-sec-hit hit-open-{s_id}" title="點擊顯示 {html_lib.escape(s_name)} Process Flow" '
-            f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
-            f'<label for="pf_rad_none" class="ksr-sec-hit hit-close-{s_id}" title="點擊收合 Process Flow" '
-            f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
-        )
+        if is_tsv10_only and s_id == "sec_cu_pad":
+            svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#d0d0d0" stroke-width="1.3" stroke-dasharray="4,3" marker-start="url(#ksr-arr-l-mute)" marker-end="url(#ksr-arr-r-mute)" />')
+            svg_parts.append(f'<text x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="13" fill="#c0c0c0" font-family="sans-serif">T-Pad (N/A)</text>')
+        else:
+            svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#666666" stroke-width="1.5" marker-start="url(#ksr-arr-l)" marker-end="url(#ksr-arr-r)" />')
+            svg_parts.append(f'<text class="sec-svg-txt-{s_id}" x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="13.5" fill="#777777" font-family="sans-serif">{html_lib.escape(s_name)}</text>')
+            l_pct = (px1 / svg_w) * 100.0
+            w_pct = ((px2 - px1) / svg_w) * 100.0
+            sec_click_labels.append(
+                f'<label for="pf_rad_{s_id}" class="ksr-sec-hit hit-open-{s_id}" title="點擊顯示 {html_lib.escape(s_name)} Process Flow" '
+                f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
+                f'<label for="pf_rad_none" class="ksr-sec-hit hit-close-{s_id}" title="點擊收合 Process Flow" '
+                f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
+            )
 
     axis_end_x = svg_w - pad_r + 18.0
     svg_parts.append(f'<line x1="{pad_l - 15:.1f}" y1="{base_y:.1f}" x2="{axis_end_x:.1f}" y2="{base_y:.1f}" stroke="#000000" stroke-width="2" marker-end="url(#ksr-axis-r)" />')
@@ -1725,7 +1859,8 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
 
         wafer_lines_list = []
         for it in items_sorted:
-            line_str = f'<div style="margin-top: 4px;"><span style="color: {it["Color"]};">●</span> {html_lib.escape(it["Shuttle"])} <b>({html_lib.escape(it["Wafer ID"])})</b>'
+            tc_badge = f' [{html_lib.escape(it["Tech_Cat"])}]' if it.get("Tech_Cat") else ""
+            line_str = f'<div style="margin-top: 4px;"><span style="color: {it["Color"]};">●</span> {html_lib.escape(it["Shuttle"])} <b>({html_lib.escape(it["Wafer ID"])})</b><span style="color: #adb5bd; font-size: 11px;">{tc_badge}</span>'
             if it["Status"] == "Hold Wafer":
                 h_txt = html_lib.escape(it["Hold_Note"]) if it["Hold_Note"] else "無備註 (No Hold Note)"
                 line_str += f'<div style="color: #e599f7; font-size: 11.5px; margin-left: 14px; white-space: normal;">↳ Hold Note: {h_txt}</div>'
@@ -1761,7 +1896,8 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs):
             hold_cards.append(
                 f'<div style="margin: 4px 0; font-size: 14px; line-height: 1.5;">'
                 f'<span style="color: #92278f; font-weight: bold;">● Step {html_lib.escape(st_disp)}</span> ｜ '
-                f'<b>{html_lib.escape(hrow["Shuttle"])} ({html_lib.escape(hrow["Wafer ID"])})</b> — '
+                f'<b>{html_lib.escape(hrow["Shuttle"])} ({html_lib.escape(hrow["Wafer ID"])})</b> '
+                f'<span style="color: #6c757d; font-size: 12.5px;">[{html_lib.escape(hrow.get("Tech_Cat", ""))}]</span> — '
                 f'<span style="color: #c92a2a; font-weight: bold;">Hold Note: {h_note}</span>'
                 f'</div>'
             )
@@ -1855,7 +1991,7 @@ all_tabs = st.tabs([
 ])
 
 # =========================================================================
-# 🔍 頁籤 1: Ongoing Wafer
+# 🔍 頁籤 1: Ongoing Wafer (依 TSV1.0=92步 / TSV1.5=116步 顯示進度)
 # =========================================================================
 with all_tabs[0]:
     og_h1, og_h2 = st.columns([3, 1], vertical_alignment="center")
@@ -2007,6 +2143,7 @@ with all_tabs[0]:
         recipe_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), "Recipe")
         module_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
         hold_note_col = next((c for c in df_route.columns if "hold note" in str(c).lower() or "hold_note" in str(c).lower()), "Hold Note")
+        tech_col_og = find_tech_col(df_route.columns)
         
         if wafer_col in df_route.columns:
             def get_lot_number(wid):
@@ -2066,30 +2203,25 @@ with all_tabs[0]:
                         if not s_hold_note:
                             s_hold_note = ongoing_hold_map.get((str(wid).strip().upper(), raw_step), "")
                     
+                    w_tech_str = extract_wafer_tech(w_group, tech_col_og)
+                    target_denom = get_total_target_steps(w_tech_str, w_group, step_col)
+
                     sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
                     has_sub_route = len(sub_steps) > 0
-                    curr_main_val = 0
-                    curr_sub_val = 0
                     
                     if "." in raw_step:
                         parts = raw_step.split(".")
                         curr_main_val = int(re.findall(r'\d+', parts[0])[0]) if re.findall(r'\d+', parts[0]) else 0
-                        curr_sub_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 0
+                        wip_step_no = f"{curr_main_val}/92 (Sub: {parts[1]}/{len(sub_steps)})"
+                    elif has_sub_route:
+                        curr_main_val = int(re.findall(r'\d+', raw_step)[0]) if re.findall(r'\d+', raw_step) else 0
+                        sub_main_str = sub_steps[0].split(".")[0]
+                        sub_main_val = int(re.findall(r'\d+', sub_main_str)[0]) if re.findall(r'\d+', sub_main_str) else 0
+                        curr_sub_val = len(sub_steps) if curr_main_val > sub_main_val else 0
+                        wip_step_no = f"{curr_main_val}/92 (Sub: {curr_sub_val}/{len(sub_steps)})"
                     else:
                         curr_main_val = int(re.findall(r'\d+', raw_step)[0]) if re.findall(r'\d+', raw_step) else 0
-                        if has_sub_route:
-                            sub_main_str = sub_steps[0].split(".")[0]
-                            sub_main_val = int(re.findall(r'\d+', sub_main_str)[0]) if re.findall(r'\d+', sub_main_str) else 0
-                            if curr_main_val > sub_main_val:
-                                curr_sub_val = len(sub_steps)
-                            else:
-                                curr_sub_val = 0
-                                
-                    if has_sub_route:
-                        actual_sub_val = raw_step.split(".")[1] if "." in raw_step else curr_sub_val
-                        wip_step_no = f"{curr_main_val}/92 (Sub: {actual_sub_val}/{len(sub_steps)})"
-                    else:
-                        wip_step_no = f"{curr_main_val}/92"
+                        wip_step_no = f"{curr_main_val}/{target_denom}"
                     
                     wip_data_list.append({
                         "Lot Owner": lot_owner,
@@ -2506,7 +2638,7 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview
+# 📊 頁籤 5: Wafer Overview (TSV1.0 以 92 步計 / TSV1.5 以 116 步計)
 # =========================================================================
 with all_tabs[4]:
     if "est_ship_update_action" in st.session_state:
@@ -2603,13 +2735,8 @@ with all_tabs[4]:
                     total_steps = len(w_group)
                     has_scrap, is_banked, wip_idx = False, False, total_steps  
 
-                    tech_val_str = ""
-                    if tech_col:
-                        for _, r_tc in w_group.iterrows():
-                            tv = str(r_tc.get(tech_col, "")).strip()
-                            if tv and tv.lower() not in ["nan", "none"]:
-                                tech_val_str = tv
-                                break
+                    tech_val_str = extract_wafer_tech(w_group, tech_col)
+                    target_denom = get_total_target_steps(tech_val_str, w_group, step_col)
 
                     step1_fco_raw = ""
                     for _, r_s1 in w_group.iterrows():
@@ -2673,41 +2800,35 @@ with all_tabs[4]:
                     has_sub_route = len(sub_steps) > 0
                     max_main_cap = 100 if is_shipped else 99
                     
+                    # 連續整數步數計算：TSV1.0 以 92 步計百分比，TSV1.5 以 116 步計百分比（同時向下相容舊小數點支線）
                     if "." in wip_step_no:
                         parts = wip_step_no.split(".")
                         curr_main_val = int(re.findall(r'\d+', parts[0])[0]) if re.findall(r'\d+', parts[0]) else 0
                         curr_sub_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 0
-                        
                         sub_total = sum(1 for s in w_group[step_col] if str(s).strip().startswith(f"{curr_main_val}."))
                         if sub_total == 0:
                             sub_total = 24
-                        
                         main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
                         sub_pct = min(int((curr_sub_val / sub_total) * 100), 99)
-                        
+                        step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
+                        prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
+                    elif has_sub_route:
+                        curr_main_val = int(re.findall(r'\d+', wip_step_no)[0]) if re.findall(r'\d+', wip_step_no) else 0
+                        main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
+                        sub_main_str = sub_steps[0].split(".")[0]
+                        sub_main_val = int(re.findall(r'\d+', sub_main_str)[0]) if re.findall(r'\d+', sub_main_str) else 0
+                        sub_total = len(sub_steps)
+                        if curr_main_val > sub_main_val:
+                            curr_sub_val, sub_pct = sub_total, 100
+                        else:
+                            curr_sub_val, sub_pct = 0, 0
                         step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
                         prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
                     else:
                         curr_main_val = int(re.findall(r'\d+', wip_step_no)[0]) if re.findall(r'\d+', wip_step_no) else 0
-                        main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
-                        
-                        if has_sub_route:
-                            sub_main_str = sub_steps[0].split(".")[0]
-                            sub_main_val = int(re.findall(r'\d+', sub_main_str)[0]) if re.findall(r'\d+', sub_main_str) else 0
-                            
-                            sub_total = len(sub_steps)
-                            if curr_main_val > sub_main_val:
-                                curr_sub_val = sub_total
-                                sub_pct = 100
-                            else:
-                                curr_sub_val = 0
-                                sub_pct = 0
-                                
-                            step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
-                            prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
-                        else:
-                            step_display = f"{curr_main_val}/92"
-                            prog_display = f'<div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div>'
+                        main_pct = min(int((curr_main_val / float(target_denom)) * 100), max_main_cap)
+                        step_display = f"{curr_main_val}/{target_denom}"
+                        prog_display = f'<div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div>'
                     
                     w_record = {
                         "id": str(wid).strip(), 
@@ -2825,47 +2946,66 @@ with all_tabs[4]:
             st.rerun()
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR)
+# 📈 頁籤 6: Key Stage Report (KSR) - 雙規格步數 (92 / 116) + Tech. 與 Shuttle 雙篩選
 # =========================================================================
 with all_tabs[5]:
     df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
     df_ksr_logs, _ = fetch_route_data_via_csv("wafer_status")
 
-    B_POS = {
-        1: 0.0,
-        27: 15.5,
-        37: 25.0,
-        61: 45.5,
-        68: 56.0,
-        69: 71.0,
-        88: 88.5,
-        92: 100.0
+    # 七大製程區間的統一相對比例錨點
+    S_POS = {
+        "w2w_s": 0.0,
+        "grind_s": 15.5,
+        "etch_s": 25.0,
+        "ecp_s": 45.5,
+        "tpad_s": 56.0,
+        "bump_s": 71.0,
+        "dice_s": 88.5,
+        "end": 100.0
     }
 
-    def step_to_x_pos(step_str):
+    def step_to_x_pos_by_tech(step_str, is_15):
         if "." in step_str:
             parts = step_str.split(".")
             s_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 1
             s_val = max(1, min(s_val, 24))
-            span = B_POS[69] - B_POS[68]
-            return B_POS[68] + (s_val / 25.0) * span
+            return S_POS["tpad_s"] + (s_val / 25.0) * (S_POS["bump_s"] - S_POS["tpad_s"])
+
+        m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
+        if is_15:
+            # TSV1.5 (1 ~ 116 步): T-Pad=69~92, Bumping=93~111, Dicing=112~116
+            m_val = max(1, min(m_val, 116))
+            if m_val <= 27:
+                return S_POS["w2w_s"] + ((m_val - 1) / 26.0) * (S_POS["grind_s"] - S_POS["w2w_s"])
+            elif m_val <= 37:
+                return S_POS["grind_s"] + ((m_val - 27) / 10.0) * (S_POS["etch_s"] - S_POS["grind_s"])
+            elif m_val <= 61:
+                return S_POS["etch_s"] + ((m_val - 37) / 24.0) * (S_POS["ecp_s"] - S_POS["etch_s"])
+            elif m_val <= 68:
+                return S_POS["ecp_s"] + ((m_val - 61) / 8.0) * (S_POS["tpad_s"] - S_POS["ecp_s"])
+            elif m_val <= 92:
+                return S_POS["tpad_s"] + ((m_val - 69) / 24.0) * (S_POS["bump_s"] - S_POS["tpad_s"])
+            elif m_val <= 111:
+                return S_POS["bump_s"] + ((m_val - 93) / 19.0) * (S_POS["dice_s"] - S_POS["bump_s"])
+            else:
+                return S_POS["dice_s"] + ((m_val - 112) / 4.0) * (S_POS["end"] - S_POS["dice_s"])
         else:
-            m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
+            # TSV1.0 (1 ~ 92 步): 無 T-Pad, Bumping=69~87, Dicing=88~92
             m_val = max(1, min(m_val, 92))
             if m_val <= 27:
-                return B_POS[1] + ((m_val - 1) / 26.0) * (B_POS[27] - B_POS[1])
+                return S_POS["w2w_s"] + ((m_val - 1) / 26.0) * (S_POS["grind_s"] - S_POS["w2w_s"])
             elif m_val <= 37:
-                return B_POS[27] + ((m_val - 27) / 10.0) * (B_POS[37] - B_POS[27])
+                return S_POS["grind_s"] + ((m_val - 27) / 10.0) * (S_POS["etch_s"] - S_POS["grind_s"])
             elif m_val <= 61:
-                return B_POS[37] + ((m_val - 37) / 24.0) * (B_POS[61] - B_POS[37])
+                return S_POS["etch_s"] + ((m_val - 37) / 24.0) * (S_POS["ecp_s"] - S_POS["etch_s"])
             elif m_val <= 68:
-                return B_POS[61] + ((m_val - 61) / 7.0) * (B_POS[68] - B_POS[61])
+                return S_POS["ecp_s"] + ((m_val - 61) / 7.0) * (S_POS["tpad_s"] - S_POS["ecp_s"])
             elif m_val == 69:
-                return B_POS[69]
+                return S_POS["bump_s"]
             elif m_val <= 88:
-                return B_POS[69] + ((m_val - 69) / 19.0) * (B_POS[88] - B_POS[69])
+                return S_POS["bump_s"] + ((m_val - 69) / 19.0) * (S_POS["dice_s"] - S_POS["bump_s"])
             else:
-                return B_POS[88] + ((m_val - 88) / 4.0) * (B_POS[92] - B_POS[88])
+                return S_POS["dice_s"] + ((m_val - 88) / 4.0) * (S_POS["end"] - S_POS["dice_s"])
 
     def format_step_label(step_str):
         if "." in step_str:
@@ -2874,22 +3014,38 @@ with all_tabs[5]:
             return f"T{s_val}"
         return step_str
 
-    def get_section_name(step_str):
+    def get_section_name_by_tech(step_str, is_15):
         if "." in step_str:
             return "T-Pad"
         m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
-        if m_val < 27:
-            return "W2W Bonding"
-        elif m_val < 37:
-            return "Grinding"
-        elif m_val < 61:
-            return "TSV Etch Section"
-        elif m_val <= 68:
-            return "TSV Cu ECP"
-        elif m_val < 88:
-            return "Bumping Section"
+        if is_15:
+            if m_val < 27:
+                return "W2W Bonding"
+            elif m_val < 37:
+                return "Grinding"
+            elif m_val < 61:
+                return "TSV Etch Section"
+            elif m_val <= 68:
+                return "TSV Cu ECP"
+            elif m_val <= 92:
+                return "T-Pad"
+            elif m_val <= 111:
+                return "Bumping Section"
+            else:
+                return "Dicing"
         else:
-            return "Dicing"
+            if m_val < 27:
+                return "W2W Bonding"
+            elif m_val < 37:
+                return "Grinding"
+            elif m_val < 61:
+                return "TSV Etch Section"
+            elif m_val <= 68:
+                return "TSV Cu ECP"
+            elif m_val < 88:
+                return "Bumping Section"
+            else:
+                return "Dicing"
 
     if not df_ksr.empty:
         wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
@@ -2898,6 +3054,7 @@ with all_tabs[5]:
         fco_col = next((c for c in df_ksr.columns if "check out" in str(c).lower()), "Check out Time")
         desc_col = next((c for c in df_ksr.columns if "description" in str(c).lower()), "Step description")
         hold_note_col = next((c for c in df_ksr.columns if "hold note" in str(c).lower() or "hold_note" in str(c).lower()), "Hold Note")
+        tech_col_ksr = find_tech_col(df_ksr.columns)
 
         log_hold_map = build_log_hold_note_map(df_ksr_logs)
         ksr_records = []
@@ -2921,6 +3078,10 @@ with all_tabs[5]:
                         break
                 if not shuttle_val:
                     shuttle_val = "No Shuttle"
+
+                w_tech_raw = extract_wafer_tech(w_group, tech_col_ksr)
+                is_15 = is_tsv15_wafer(w_tech_raw, w_group, step_col)
+                tech_cat_str = normalize_tech_category(w_tech_raw, is_15)
 
                 for idx, row in w_group.iterrows():
                     fco = str(row.get(fco_col, "")).strip().upper()
@@ -2946,6 +3107,10 @@ with all_tabs[5]:
                 if active_row is not None:
                     raw_step = clean_step(active_row.get(step_col, ""))
                     step_str = str(wip_idx + 1) if raw_step in ["", "nan", "NaN", "None"] else raw_step
+                    # 若舊 TSV1.5 資料在改成 1~116 前仍暫存主線 69~92 + 支線小數點，自動換算為對應 116 步位置
+                    sub_steps_ksr = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
+                    is_15_effective = is_15 and (len(sub_steps_ksr) == 0)
+
                     axis_lbl = format_step_label(step_str)
                     fco_status = str(active_row.get(fco_col, "")).strip().upper()
                     
@@ -2969,20 +3134,21 @@ with all_tabs[5]:
                     ksr_records.append({
                         "Wafer ID": str(wid).strip(),
                         "Shuttle": shuttle_val,
+                        "Tech_Cat": tech_cat_str,
                         "Lot_Tag": lot_tag,
                         "Lot_Sort": lot_num_sort,
                         "Step": step_str,
                         "Step_Label": axis_lbl,
-                        "Section": get_section_name(step_str),
+                        "Section": get_section_name_by_tech(step_str, is_15_effective),
                         "Status": status_cat,
                         "Color": bar_color,
                         "Hold_Note": hold_note_str,
                         "Step Description": str(active_row.get(desc_col, "")).strip(),
-                        "x_pos": step_to_x_pos(step_str)
+                        "x_pos": step_to_x_pos_by_tech(step_str, is_15_effective)
                     })
 
         pf_svgs_cached = build_process_flow_svgs()
-        render_ksr_chart_fragment(ksr_records, has_wafer_col, B_POS, pf_svgs_cached)
+        render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs_cached)
     else:
         st.markdown('<div class="ksr-title">Wafer in Process by Stage</div><div class="ksr-divider"></div>', unsafe_allow_html=True)
         st.error(f"⚠️ 無法連線讀取雲端母表：{ksr_status}")
