@@ -8,6 +8,11 @@ import re
 import concurrent.futures
 import html as html_lib
 from io import StringIO
+try:
+    from weekly_report import generate_weekly_pptx_bytes
+    HAS_PPTX_GEN = True
+except ImportError:
+    HAS_PPTX_GEN = False
 
 # =========================================================================
 # 0. 內建雙範本資料庫 (純文字結構，無須 zlib/base64，穩定不損毀)
@@ -1751,12 +1756,65 @@ def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
         }
         st.rerun()
 
+@st.dialog("Generate Weekly Progress Report (.pptx)", width="medium")
+def show_weekly_report_dialog():
+    if not HAS_PPTX_GEN:
+        st.error("尚未安裝 `python-pptx` 或找不到 `weekly_report.py`。請在 `requirements.txt` 加入 `python-pptx` 並確認已上傳 `weekly_report.py`。")
+        return
+
+    tw_tz_dlg = datetime.timezone(datetime.timedelta(hours=8))
+    today_tw_dlg = datetime.datetime.now(tw_tz_dlg).date()
+    default_cutoff = today_tw_dlg - datetime.timedelta(days=7)
+
+    st.markdown("自動擷取雲端最新數據，產出 **2 頁式可編輯 PowerPoint 週報**（第 1 頁為龍頭 Wafer 總表，第 2 頁為 KSR 站點分佈與上週➔本週推進軌跡）。")
+
+    cutoff_picked = st.date_input(
+        "上週比較基準日 (以此日 23:59 前的站點作為上週進度)",
+        value=default_cutoff,
+        max_value=today_tw_dlg,
+    )
+
+    wafer_scope = st.radio(
+        "第 1 頁表格顯示範圍",
+        ["僅列各組龍頭 Wafer + 本週新出貨代表 (依範本格式)", "列出所有在製中 (WIP) Wafers"],
+        index=0,
+    )
+    only_lead = wafer_scope.startswith("僅列")
+
+    df_r_ppt, _ = fetch_route_data_via_csv("route_template")
+    df_l_ppt, _ = fetch_route_data_via_csv("wafer_status")
+
+    if df_r_ppt.empty:
+        st.error("目前無法讀取雲端母表資料，請稍後再試。")
+        return
+
+    pptx_bytes = generate_weekly_pptx_bytes(
+        df_r_ppt,
+        df_l_ppt,
+        cutoff_date=cutoff_picked,
+        only_leading_wafer=only_lead,
+    )
+
+    file_dt_str = today_tw_dlg.strftime("%Y%m%d")
+    st.download_button(
+        label="⬇️ 下載可編輯每週進度報告 (.pptx)",
+        data=pptx_bytes,
+        file_name=f"TSRI_Weekly_Progress_Report_{file_dt_str}.pptx",
+        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        type="primary",
+        use_container_width=True,
+    )
+
+
 @optional_fragment
 def render_overview_header_fragment(inpr_for_est_dialog, est_ship_col):
-    ov_h1, ov_h2 = st.columns([6.4, 1.6], vertical_alignment="center")
+    ov_h1, ov_h2, ov_h3 = st.columns([5.0, 1.5, 1.6], vertical_alignment="center")
     with ov_h1:
         st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
     with ov_h2:
+        if st.button("📊 Weekly Report", use_container_width=True, key="open_weekly_ppt_btn"):
+            show_weekly_report_dialog()
+    with ov_h3:
         if inpr_for_est_dialog:
             if st.button("Set Est. Ship Date", use_container_width=True, key="open_est_ship_dialog_btn"):
                 show_est_ship_edit_dialog(inpr_for_est_dialog, est_ship_col)
