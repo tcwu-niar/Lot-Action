@@ -521,20 +521,60 @@ def optional_fragment(func):
         return st.experimental_fragment(func)
     return func
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _discover_sheet_gid_map():
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+    gid_map = {"route_template": "0"}
+    try:
+        for u in [
+            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/htmlview",
+            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit"
+        ]:
+            resp = requests.get(u, headers=headers, timeout=12)
+            if resp.status_code == 200:
+                txt = resp.text
+                # 解析 htmlview 的 items.push({name: "...", ..., gid: "..."})
+                for m in re.finditer(r'name:\s*"([^"]+)"[^}]*?gid:\s*"(\d+)"', txt):
+                    gid_map[m.group(1).strip().lower()] = m.group(2)
+                # 解析 edit 頁面的 JSON 結構 [gid, ["sheet_name", ...]] 或 "sheetId":gid,"title":"..."
+                for m in re.finditer(r'"sheetId":(\d+),"title":"([^"]+)"', txt):
+                    gid_map[m.group(2).strip().lower()] = m.group(1)
+                for m in re.finditer(r'\[\d+,\d+,"(\d+)",\[\{"1":\[\[0,0,"([^"]+)"', txt):
+                    gid_map[m.group(2).strip().lower()] = m.group(1)
+                if len(gid_map) > 1:
+                    break
+    except Exception:
+        pass
+    return gid_map
+
 @st.cache_data(ttl=120, show_spinner=False)
 def _download_sheet_from_google(sheet_name="route_template"):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
-    enc_sheet = requests.utils.quote(sheet_name)
-    if sheet_name == "route_template":
-        candidate_urls = [
-            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0"
-        ]
+    clean_target = str(sheet_name).strip()
+    enc_sheet = requests.utils.quote(clean_target)
+    candidate_urls = []
+
+    if clean_target == "route_template":
+        candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0")
     else:
-        candidate_urls = [
-            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&sheet={enc_sheet}"
-        ]
+        # 1. 優先透過自動解析出的分頁 gid 使用 /export?format=csv，100% 完整匯出不受篩選器與 gviz 表頭合併影響
+        gid_map = _discover_sheet_gid_map()
+        matched_gid = gid_map.get(clean_target.lower())
+        if not matched_gid:
+            for k_name, v_gid in gid_map.items():
+                if clean_target.lower() in k_name or k_name in clean_target.lower():
+                    matched_gid = v_gid
+                    break
+        if matched_gid:
+            candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={matched_gid}")
+
+        # 2. 備援使用 gviz 並強制指定 headers=1 (防止把無數值的多列資料合併進表頭！) 與相容分頁尾端空白
+        candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&headers=1&sheet={enc_sheet}")
+        candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&headers=1&sheet={enc_sheet}%20")
 
     last_err = ""
     for url in candidate_urls:
@@ -550,9 +590,17 @@ def _download_sheet_from_google(sheet_name="route_template"):
                     df_data = pd.read_csv(StringIO(response.text), dtype=str)
                     if df_data.empty and len(df_data.columns) <= 1:
                         last_err = f"分頁 `{sheet_name}` 目前無資料或分頁名稱不符"
-                        continue
+                        break
 
-                    df_data.columns = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
+                    # 防護檢查：若未使用 headers=1 或回退到了預設頁籤 (gid=0)，檢查欄位是否包含預期欄位
+                    cols_clean = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
+                    if clean_target == "wafer_status":
+                        cols_lower = [c.lower() for c in cols_clean]
+                        if not any("action" == c or "action record" == c or "hold note" == c for c in cols_lower):
+                            last_err = f"分頁 `{sheet_name}` 欄位結構不符: {cols_clean[:5]}"
+                            break
+
+                    df_data.columns = cols_clean
                     df_data = df_data.fillna("")
                     for col in df_data.columns:
                         df_data[col] = df_data[col].astype(str).str.strip()
@@ -562,7 +610,7 @@ def _download_sheet_from_google(sheet_name="route_template"):
                     last_err = f"Google 伺服器回傳 HTTP {response.status_code}"
             except Exception as e:
                 last_err = f"網路連線逾時或異常 ({e})"
-            time.sleep(0.6)
+            time.sleep(0.5)
 
     raise RuntimeError(last_err)
 
@@ -1493,7 +1541,8 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
     with detail_box:
         if selected_route_row and selected_route_row.get("selection", {}).get("rows"):
             selected_idx = selected_route_row["selection"]["rows"][0]
-            target_step_no = clean_step(original_display_route.iloc[selected_idx].get("Step", ""))
+            orig_step_col = next((c for c in original_display_route.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+            target_step_no = clean_step(original_display_route.iloc[selected_idx].get(orig_step_col, ""))
             target_row_data = original_display_route.iloc[selected_idx].to_dict()
             if hn_col_main and not str(target_row_data.get(hn_col_main, "")).strip():
                 filled_hn = str(display_route.iloc[selected_idx].get(hn_col_main, "")).strip()
@@ -1534,12 +1583,13 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                 
                 for _, log_row in step_logs.iterrows():
                     action_val = str(log_row.get("Action", "")).strip()
-                    time_val = str(log_row.get("Check out Time", "")).strip()
+                    fco_log_col = next((c for c in step_logs.columns if "check out" in str(c).lower()), "Check out Time")
+                    act_log_col = next((c for c in step_logs.columns if str(c).strip().lower() == "action"), "Action")
+                    action_val = str(log_row.get(act_log_col, "")).strip()
+                    time_val = str(log_row.get(fco_log_col, "")).strip()
                     action_rec_val = str(log_row.get(rec_col_log, log_row.get("Hold Note", ""))).strip()
                     
-                    spc_val = mother_spc_val
-                    if not spc_val:
-                        spc_val = str(log_row.get("SPC data", "")).strip()
+                    spc_val = str(log_row.get("SPC data", "")).strip() or mother_spc_val
                     if not spc_val:
                         spc_val = str(log_row.get("Comments", "")).strip()
                     if not spc_val:
@@ -2579,7 +2629,9 @@ with all_tabs[1]:
             st.rerun()
 
     df_route, route_status = fetch_route_data_via_csv("route_template")
-    df_logs, _ = fetch_route_data_via_csv("wafer_status")
+    df_logs, log_status = fetch_route_data_via_csv("wafer_status")
+    if df_logs.empty and log_status != "Connected":
+        st.warning(f"⚠️ 歷史紀錄分頁 (`wafer_status`) 讀取異常：{log_status}")
     
     if df_route.empty:
         st.error(f"⚠️ 無法連線讀取雲端母表：{route_status}")
