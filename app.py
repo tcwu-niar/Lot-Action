@@ -26,7 +26,7 @@ TPL_NO_FS_B64 = (
     "PKq2dV0/O6qehehy4V5BZv70/b9u//FVPvl2noSC0/HCuwpknBct76ylexp5wUzYkIeIgAQQ8FK8FsEY4Z9/+8/bH77PRwV9TaM/"
     "A9h0Is9H1c8fU0mj8Wu4EMkjiTXbsPDHH758//c/5tMieeqswa5opSFWPmPe1ZyjnncJFFgATsomvFSnhZWYUsCVdLuUqY5NHbf0"
     "DP1mrqWonmzM5DgvCg3V2lVOur+ZUbBoNcX26QiPPST/CGN24HXRCrPQmEUrLWy/6K0DffiFN4PSIZ4ITQ0QYmggUjcSH10ArIn6"
-    "Zy9cfwk59d/vbv//VeP9t9/e/v53+bRlxCqSJXBZsgKUG3t78RkEefdGr68gOlcCYkBIY2KK3yK/MvJ0hDxjHgkxFHH8ZAyGUtd"
+    "Zy9cfwk59d/vbv/9VeP9t9/e/v53+bRlxCqSJXBZsgKUG3t78RkEefdGr68gOlcCYkBIY2KK3yK/MvJ0hDxjHgkxFHH8ZAyGUtd"
     "oGCxuiqosBIkAoYGwQx2h49+0TENHJpimGoSo3z3PAlHmrXpZBoVaJMuhF8bsMUJNqiPkP29MfQNrMhpoZRDyFjp142sNi8va6Fxy"
     "EpjfhdiNweRAsxRLY4sle8UW4RLt9A1GKUqFTYMqHCuzl6Cm6sczN5q9dK/ZFsQbkzaSGE+IbteMkhDfokI+uweBPIMCnROHdm9C"
     "9c+xtvomG3ot/UBrANEBMkMmbhjKrATXlAh++EqG/hB8vP48y9+s6yL0qRJhJ0pNbNYppvCzYW7hvmPvJHYPqlGfQxcgw8hS2S0e"
@@ -279,9 +279,6 @@ components.html(
 
 if "search_wafer_id_history" not in st.session_state:
     st.session_state.search_wafer_id_history = ""
-
-if "_pending_sync_history_wid" not in st.session_state:
-    st.session_state._pending_sync_history_wid = None
 
 if "ongoing_table_ver" not in st.session_state:
     st.session_state.ongoing_table_ver = 0
@@ -1295,13 +1292,15 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         }
         st.rerun()
 
-# 🎯 不掛載 @optional_fragment，讓勾選當下直接走記憶體快取瞬間同步第二頁 (不重新向 Google 請求資料，且捲軸鎖定器會維持畫面高度)
+@optional_fragment
 def render_ongoing_table_fragment(wip_data_list):
     if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
         st.session_state.ongoing_dialog_open = False
         old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
         st.session_state.ongoing_table_ver += 1
         st.session_state.pop(old_key, None)
+        # 關閉視窗時走記憶體快取瞬間同步整頁，讓第二頁 Wafer History 自動切換為剛才點選的 Wafer ID
+        st.rerun()
 
     df_wip = pd.DataFrame(wip_data_list)
     display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe", "Hold Note"]]
@@ -1330,12 +1329,8 @@ def render_ongoing_table_fragment(wip_data_list):
     if curr_sel:
         selected_idx = curr_sel[0]
         selected_item = wip_data_list[selected_idx]
-        picked_wid = str(selected_item['ID (Wafer)']).strip()
-
-        # 寫入跨頁中繼變數，確保第二頁 text_input 在渲染前安全接手新 Wafer ID
-        st.session_state._pending_sync_history_wid = picked_wid
+        st.session_state.search_wafer_id_history = str(selected_item['ID (Wafer)']).strip()
         st.session_state.ongoing_dialog_open = True
-
         show_ongoing_action_dialog(
             selected_item['ID (Wafer)'],
             selected_item['_raw_step'],
@@ -1642,6 +1637,7 @@ def render_shipped_wafers_fragment(all_shipped_data):
     else:
         st.success("目前無已出貨的晶圓。")
 
+# 🎯 修正版 KSR 區塊：即使篩選條件下為 0 片 (如切到 TSV1.0)，依然完整繪製出 KSR 座標軸與 Process Flow 供檢視！
 @optional_fragment
 def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
     tech_filter_options = ["All Tech.", "TSV1.0", "TSV1.5"]
@@ -2118,7 +2114,7 @@ with all_tabs[0]:
         pa = st.session_state.ongoing_action
         del st.session_state["ongoing_action"]
         st.session_state.ongoing_dialog_open = False
-        st.session_state._pending_sync_history_wid = str(pa["w_id"]).strip()
+        st.session_state.search_wafer_id_history = str(pa["w_id"]).strip()
         
         tw_tz = datetime.timezone(datetime.timedelta(hours=8))
         now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
@@ -2364,7 +2360,7 @@ with all_tabs[0]:
             st.rerun()
 
 # =========================================================================
-# 📜 頁籤 2: Wafer History (在輸入框建立前先接收第一頁同步過來的 Wafer ID)
+# 📜 頁籤 2: Wafer History
 # =========================================================================
 with all_tabs[1]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Wafer History</div>", unsafe_allow_html=True)
@@ -2446,11 +2442,6 @@ with all_tabs[1]:
             time.sleep(1)
             st.rerun()
     
-    # 🎯 在 text_input 渲染前接收第一頁傳來的 Wafer ID，100% 合法覆寫輸入框內容且不被舊前端狀態吃掉
-    if st.session_state.get("_pending_sync_history_wid"):
-        st.session_state.search_wafer_id_history = st.session_state._pending_sync_history_wid
-        st.session_state._pending_sync_history_wid = None
-
     col_input1, col_input2 = st.columns([3, 1], vertical_alignment="bottom")
     with col_input1: 
         search_id = st.text_input("Please Key in Wafer ID", key="search_wafer_id_history")
@@ -2551,6 +2542,7 @@ with all_tabs[1]:
 with all_tabs[2]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Upload New Wafer</div>", unsafe_allow_html=True)
 
+    # 方式一：從內建範本快速生成 (有正面製程 / 無正面製程)
     with st.container(border=True):
         st.markdown("**1. 使用內建製程範本建立 (Built-in Route Templates)**")
         tp_c1, tp_c2 = st.columns([2.2, 1.8], vertical_alignment="center")
@@ -2613,6 +2605,7 @@ with all_tabs[2]:
                     sub_df["Customer"] = in_customer.strip()
                     if "Tech." in sub_df.columns:
                         sub_df["Tech."] = in_tech_val.strip()
+                    # 第 1 站預設標為 BANK 入庫待命
                     if not sub_df.empty and "Check out Time" in sub_df.columns:
                         sub_df.at[sub_df.index[0], "Check out Time"] = "BANK"
                     frames.append(sub_df)
@@ -2627,6 +2620,7 @@ with all_tabs[2]:
                 st.session_state.upload_editor_ver += 1
                 st.rerun()
 
+    # 方式二：上傳外部 .csv 檔案
     with st.expander("📂 或從電腦上傳自訂 .csv 檔案 (Upload Custom CSV)", expanded=(st.session_state.upload_working_df is None)):
         uploaded_file = st.file_uploader("Only .csv", type=["csv"], key="custom_csv_uploader")
         if uploaded_file is not None:
@@ -2660,11 +2654,13 @@ with all_tabs[2]:
                 except Exception as e:
                     st.error(f"Failed to parse file: {str(e)}")
 
+    # 預覽、編輯與送出區塊
     if st.session_state.upload_working_df is not None:
         st.markdown("---")
         st.markdown("**2. 預覽與編輯上傳內容 (可直接雙擊儲存格修改、亦可在底部新增或選取刪除列)**")
         curr_work_df = st.session_state.upload_working_df
 
+        # 提供一鍵批次套用欄位小工具，方便載入後隨時補填或統一修改團隊/Shuttle/Lot/Wafer ID
         with st.expander("⚡ 批次填入 / 覆寫欄位值 (Batch Fill Tool)", expanded=False):
             bf1, bf2, bf3, bf4, bf5 = st.columns([1.4, 1.4, 1.4, 1.4, 1.0], vertical_alignment="bottom")
             with bf1:
@@ -2703,6 +2699,7 @@ with all_tabs[2]:
             if upload_wafer_col in edited_df.columns and any(str(w).strip() == "" for w in edited_df[upload_wafer_col]):
                 st.error("⚠️ 偵測到尚有空白的 `Wafer ID`！請先於表格（或上方批次填入工具）填妥 Wafer ID 後再上傳。")
             else:
+                # 確保每片晶圓的第 1 站若未填時間則預設為 BANK
                 final_submit_df = edited_df.fillna("").copy()
                 upload_fco_col = next((c for c in final_submit_df.columns if "check out" in str(c).lower()), "Check out Time")
                 if upload_wafer_col in final_submit_df.columns and upload_fco_col in final_submit_df.columns:
@@ -2813,6 +2810,7 @@ with all_tabs[3]:
             df_route_bank['_lot_num'] = df_route_bank[wafer_col].apply(get_lot_number)
             df_route_bank = df_route_bank.sort_values(by=['_lot_num', wafer_col])
 
+            # 先以 Wafer ID 為主鍵統一彙整狀態，避免同片晶圓部分列漏填 Shuttle/Customer 被重複拆開計算
             shuttle_agg = {}
             for wid, w_group in df_route_bank.groupby(wafer_col, sort=False):
                 if not str(wid).strip():
@@ -2907,7 +2905,7 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview
+# 📊 頁籤 5: Wafer Overview (以 Wafer ID 唯一歸戶杜絕 SKIP/空團隊分身誤判出貨)
 # =========================================================================
 with all_tabs[4]:
     if "est_ship_update_action" in st.session_state:
@@ -2994,6 +2992,7 @@ with all_tabs[4]:
             all_shipped_data = []
             inpr_for_est_dialog = []
 
+            # 🎯 核心修正：以 Wafer ID 為唯一單位進行完整站點判斷，再歸入對應的 Shuttle 與主要團隊！
             for wid, w_group in df_route.groupby(wafer_col, sort=False):
                 if not str(wid).strip():
                     continue
@@ -3035,6 +3034,7 @@ with all_tabs[4]:
                 raw_est_val = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
                 est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
 
+                # 出貨日：從最後一站往回找最後一個有效完成日期 (避免最後一站是 SKIP 字樣導致日期空白)
                 actual_ship_date_str = ""
                 for rev_idx in range(len(w_group) - 1, -1, -1):
                     cand_dt = normalize_date_str(w_group.iloc[rev_idx].get(fco_col, ""), allow_fallback_text=False)
@@ -3241,7 +3241,7 @@ with all_tabs[4]:
             st.rerun()
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR)
+# 📈 頁籤 6: Key Stage Report (KSR) - 雙規格步數 (92 / 116) + 0 片時依然顯示空圖表
 # =========================================================================
 with all_tabs[5]:
     df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
