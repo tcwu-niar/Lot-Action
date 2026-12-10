@@ -479,7 +479,7 @@ def extract_wafer_tech(w_group, tech_col):
 
 def is_tsv15_wafer(tech_str, w_group=None, step_col="Step"):
     t_clean = str(tech_str).strip().upper().replace(" ", "")
-    if "1.5" in t_clean:
+    if "1.5" in t_clean or "2.0" in t_clean:
         return True
     if "1.0" in t_clean:
         return False
@@ -506,6 +506,10 @@ def get_total_target_steps(tech_str, w_group=None, step_col="Step"):
 def normalize_tech_category(tech_str, is_15):
     t_raw = str(tech_str).strip()
     t_up = t_raw.upper().replace(" ", "")
+    if "1.5" in t_up and "2.0" in t_up:
+        return "TSV1.5+TSV2.0"
+    if "2.0" in t_up:
+        return "TSV2.0"
     if "1.5" in t_up:
         return "TSV1.5"
     if "1.0" in t_up:
@@ -1794,10 +1798,32 @@ def render_shipped_wafers_fragment(all_shipped_data):
         if filtered_shipped_data:
             df_shipped = pd.DataFrame(filtered_shipped_data).drop(columns=["_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"])
             df_shipped["經過時間"] = pd.to_numeric(df_shipped["經過時間"], errors="coerce")
-            df_shipped = df_shipped.sort_values(by="經過時間", ascending=True, na_position="last")
+            df_shipped = df_shipped.sort_values(by="經過時間", ascending=True, na_position="last").reset_index(drop=True)
+
+            tw_tz_sh = datetime.timezone(datetime.timedelta(hours=8))
+            today_tw_sh = datetime.datetime.now(tw_tz_sh).date()
+            curr_iso_yr, curr_iso_wk, _ = today_tw_sh.isocalendar()
+
+            def _is_shipped_this_week(d_val):
+                s = str(d_val).strip()
+                if not s:
+                    return False
+                try:
+                    dt = pd.to_datetime(s).date()
+                    iy, iw, _ = dt.isocalendar()
+                    return (iy == curr_iso_yr) and (iw == curr_iso_wk)
+                except Exception:
+                    return False
+
+            def _style_this_week_shipped(row):
+                if _is_shipped_this_week(row.get("出貨日", "")):
+                    return ["color: #0d6efd; font-weight: bold;"] * len(row)
+                return [""] * len(row)
+
+            styled_shipped = df_shipped.style.apply(_style_this_week_shipped, axis=1)
 
             st.dataframe(
-                df_shipped,
+                styled_shipped,
                 hide_index=True,
                 use_container_width=True,
                 column_config={
@@ -1814,14 +1840,14 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
 @optional_fragment
 def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
-    tech_filter_options = ["All Tech.", "TSV1.0", "TSV1.5"]
+    tech_filter_options = ["All Tech.", "TSV1.0", "TSV1.5", "TSV1.5+TSV2.0", "TSV2.0"]
     if ksr_records:
         for r in ksr_records:
             tc_v = r.get("Tech_Cat", "")
             if tc_v and tc_v not in tech_filter_options:
                 tech_filter_options.append(tc_v)
 
-    h_col1, h_col2, h_col_tech, h_col_sh = st.columns([1.5, 4.1, 1.0, 1.5], vertical_alignment="bottom")
+    h_col1, h_col2, h_col_tech, h_col_sh = st.columns([1.5, 3.9, 1.2, 1.5], vertical_alignment="bottom")
     with h_col1:
         st.markdown(
             '<div class="ksr-legend">'
@@ -1949,7 +1975,7 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
             ("88", S_POS["dice_s"]),
             ("92", S_POS["end"]),
         ]
-    elif selected_tech_opt == "TSV1.5":
+    elif selected_tech_opt in ["TSV1.5", "TSV1.5+TSV2.0", "TSV2.0"]:
         boundaries = [
             ("1", S_POS["w2w_s"]),
             ("27", S_POS["grind_s"]),
@@ -1973,7 +1999,7 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
                 ("88", S_POS["dice_s"]),
                 ("92", S_POS["end"]),
             ]
-        elif present_techs == {"TSV1.5"}:
+        elif present_techs and ("TSV1.0" not in present_techs):
             boundaries = [
                 ("1", S_POS["w2w_s"]),
                 ("27", S_POS["grind_s"]),
