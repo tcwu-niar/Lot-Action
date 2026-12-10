@@ -5,95 +5,163 @@ import requests
 import datetime
 import time      
 import re
-import zlib
-import base64
 import concurrent.futures
 import html as html_lib
 from io import StringIO
 
 # =========================================================================
-# 0. 內建雙範本資料庫 (TSV1.5 無正面製程 101列 / 有正面製程 116列，已清空團隊/Shuttle/Lot)
+# 0. 內建雙範本資料庫 (純文字結構，無須 zlib/base64，穩定不損毀)
 # =========================================================================
-TPL_NO_FS_B64 = (
-    "eNq1Wk9v28gVv+tTDHiSkZHEoTSkFCwKWJSSOJAtrcWNt70IjDS2CIukQA6T9bVFt5dddNFjF0V72V6LFCi2QNo95AP0U6w3+zH6"
-    "ZoaSKJmiGK8TwDb/zfv/fu+9mVy4lyxCJz085myJT8NZsmDyGs1YPI28JffCAI+icMriGDlhuMDnbOotGbbnbHqNlqEXcFjgXjE0"
-    "fB2wCNtJzEMfLmDRLJly5NzA158ix/NXi8KEq9vxPOF8wdCZCzfPwsUMnYUcHo9sNHO5C6ziZMGx40ZXjOPP7AEewI94vXrDpvN6"
-    "BRN82sfahdRFsag641MbtTXtSMPDUwyMveXSC67wT3958/5Pf8XZf874BanTCjbw4MTBiso4iS7dKUP2grkBHvdrut6p6QY+C+uk"
-    "2tTjI4xvv/7zj2/fNm6//NvPf3ibS7ApxMpIJSVZUR4dl6BAOlKm49mcxd4rhqahy0ELFAZI0QVZ6NFaPgIG8Zdh5EY3qBsGs9X3"
-    "k7YXTOdlRDZ0IbMz96bXgfD4KXPjJGI+Ay/DNwg0kC8nThdrdMlj8MQ0jGaVqh15nEWe+xgZ5rs3rf/9xwfT5zM0TNzUsWFk2BKp"
-    "59OFCzxfS81ee3yOuouEIceFAHriLXw0cH0vcHkY4VK6KIf22EthioV7A1TBcIpJ1dLJYcOhyzCClTGsnEkyH2BJ6X3FbDcGeuyS"
-    "TXkZIq2MXRSVHqvx+xqESmqgOeq610I9w9BtVCUUqGSN8WzUVIpOxAcT+b4UA/MXR7xh4ZE7vQY8wRfGBdp2ixQRtICgrzX1qilE"
-    "PKq2dV0/O6qehehy4V5BZv70/b9u//FVPvl2noSC0/HCuwpknBct76ylexp5wUzYkIeIgAQQ8FK8FsEY4Z9/+8/bH77PRwV9TaM/"
-    "A9h0Is9H1c8fU0mj8Wu4EMkjiTXbsPDHH758//c/5tMieeqswa5opSFWPmPe1ZyjnncJFFgATsomvFSnhZWYUsCVdLuUqY5NHbf0"
-    "DP1mrqWonmzM5DgvCg3V2lVOur+ZUbBoNcX26QiPPST/CGN24HXRCrPQmEUrLWy/6K0DffiFN4PSIZ4ITQ0QYmggUjcSH10ArIn6"
-    "Zy9cfwk59d/vbv/9VeP9t9/e/v53+bRlxCqSJXBZsgKUG3t78RkEefdGr68gOlcCYkBIY2KK3yK/MvJ0hDxjHgkxFHH8ZAyGUtd"
-    "oGCxuiqosBIkAoYGwQx2h49+0TENHJpimGoSo3z3PAlHmrXpZBoVaJMuhF8bsMUJNqiPkP29MfQNrMhpoZRDyFjp142sNi8va6Fxy"
-    "EpjfhdiNweRAsxRLY4sle8UW4RLt9A1GKUqFTYMqHCuzl6Cm6sczN5q9dK/ZFsQbkzaSGE+IbteMkhDfokI+uweBPIMCnROHdm9C"
-    "9c+xtvomG3ot/UBrANEBMkMmbhjKrATXlAh++EqG/hB8vP48y9+s6yL0qRJhJ0pNbNYppvCzYW7hvmPvJHYPqlGfQxcgw8hS2S0e"
-    "1GBZ3yG1cfgUi3vZ5K6cVZQSMsW3mRz3T9YGFWEw2Xo9UZywpj4+Z77rBVlFP4GaFOToCDmt4xrJ8O6Uj7cCFaAACEN1wxjUBsxl"
-    "Qn1lIBOPh08n/VEPDYYXkGiQGCm99999c/vN1xnMoZgAbBOS8QCVFQ4oSoNON7AMjXnUGDOG+DwKk6v5LrUt6QwpHY/9KfQRHOaT"
-    "1MoFbjSkGwt1lqm6Re+O17JvldMgNLeW/ALfUZXdEPUxh1FNKkJa+HjKeBiwBlAOX8EgViKrKS0sfSUImNLCYMEezI1pjQejrh/U"
-    "oJGUFlW3ZVODWvetfpnit8tgf3GjbVnIBx5Msg9bxmnnIyhiSEUMqQjZ1sTU8zwqeEwjqG3g1UaZmdgk0q/O+Pxkf+ZoO6nTFI6u"
-    "VE+CWuzxBB1HV6CJEzGXC0UhsPeD46c1uTFwVw7jTq4prVKrrV51I9HQlqDXfFB3ZNmQ5ia6xGCQdUoLjyCcHK9hJwiwa6aGUviq"
-    "Ib4MVNroTUxos+54E/FwYidQT3UdPUKE1tObzIyzV0P6EBm5lzrkuz2SRgJVRgs1LVczowsUNbx6vkX6oOCWbNyBbKZx1+B2PrtE"
-    "1NJjxJaoetoYHVXUw0eQz7H8hapDeKwVdvmmLLat5RL5G2+j6njOGBS6tPmkWGtrGupDDyOdpUGMqw8AqJNfAQIAlyImnWw/eN4b"
-    "QJ9LKHSyBtgnr9GF/pCWAWpLv9vb7nS19qqnLUWP5DSumb61FA1j35wGlWkuJ8wyVJr4ou+kubFBl1bxzGbJGXGzKO0QThPu1XzG"
-    "RfUbLlnQGM/DiBcSog9VS62PVAotKw/RzxmMKckKDYuWq9ImstWdIVtos6lwqNraJK6Bn4cvawLyJi0Qv0Rxs+5X3JwT+7Oi8pZl"
-    "0dbTcR6WwgWqks0myYG5vk0+vnR7UyC/ky6StnkXOtQQvAc6ysRku3UQNjLDcCmKtBg4Sg+8bXOf6bRc21XWoKKVoa4GuAPdPlj5"
-    "g4e2du6+TKmmJIdY56HQp6PfA32KROvc2WLcny3aFhpVMsmjFbKQ2QPIJCiHAq5jAdeIs1i0D/dA844qJj1vkXAmOhQxj7pQ52ep"
-    "cbfryr5WpJPt1+Ktfo0eaNdKdGidrRR6Pj6HUTaNI0vsUDxq1OhqV1mlOnwzaeuJn27OE8M8m5ypfbHc7RaLvntD87db9gpl3kGK"
-    "u50FYAWyanD7MvGXtWUUfuH5Hr9B3XoXCaFweXbWrg1yocTofABJmZg9ttzZnlrDypalKxZNpKUT/wOM1NlOMiR3z/Zm2uF2GiJH"
-    "9tNiLODJDBpPqHBqcx68COIZm/Jsrb/S6y16DNEomN+r1SY6yZwC5BkrfVWeoCH1GAdKBREfKVpDMKYBvdZjHBxfgRKEHjdgaMpq"
-    "wYUWUWmmzftpkUdKFUoRIpEE3RUUiycpDItDV3lgVuYAV6eHu7YyZMwHhnWiWxIiN1No6Z6b6DLD4rQ6n6OXN8hPFsJnAqJ30bqY"
-    "VO72o5ZWfNnMV6pdEUUjxhYQGsVzFyFqPkpbJrlQtbp3DhUmZrr73QQ8FXE6lSU2DZXZ5kTsEwTjXhkfEbI+8up5U5mM7pKtzmg9"
-    "KJJ3D20LTugI9E8rek+iMODiPAJdyaPg7JG0inJTTpHQLapNfXnQhow6vTjAI/e4IWv+quIVL0N+VEyqlSPuQC6W/4sCjLuSFLrO"
-    "9hNNq41HJ2faAQHp5jxYnX9HN8K0GVoHCJi7Xilzsvp/+eIdZQ=="
-)
-
-TPL_WITH_FS_B64 = (
-    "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"
-    "ctNmaB0gYGzvSpnJ6v8BFsGOuw=="
-)
+BASE_TSV15_STEPS = [
+    ('1', 'ME', 'Wafer Check (TSMC 8")', 'OM', '', 'Chipping', '育德', '', '', '', ''),
+    ('2', 'LIT', 'Wafer Surface Clean', 'SE-009-02', 'No.1(30s)', '', '博任/冠臻', '', '', '', ''),
+    ('3', 'ME', 'Wafer Check', 'OM', '', 'Surface PA', '博任/冠臻', '', '', '', ''),
+    ('4', 'PVD', 'Ti/Cu seedlayer 100/500nm', 'SE-003', '153.Ti_1000_Cu_5000', '', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('5', 'LIT', 'Litho. AZ4620 10μm (EBR)', 'SE-009-01', '', '', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('6', 'LIT', 'Litho. Dose:', 'SE-035', '450 mJ/cm2', '', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('7', 'LIT', 'Litho. Develop ', 'SE-009-02', 'No.19', '', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('8', 'ME', 'Wafer Check', 'OM', '', 'Defect', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('9', 'ME', 'PR Thickness Measurement', 'SE-023', '', 'PR height: >10um', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('10', 'ECP', 'SnAg ECP 7μm', 'SE-047', 'Ref.:0.05A_380s_5.2um', '', '淵富', 'Q-Time', '', '', ''),
+    ('11', 'ME', 'Depth by 3DOM ', 'SE-023', '', '', '淵富', '', '', '', ''),
+    ('12', 'LIT', 'PR strip', 'SE-023', 'Acetone with ultrasonic 30s', '', '博任/冠臻', '', '', '', ''),
+    ('13', 'ETC', 'O2 Descum', 'SE-037', 'O2 Descum-20C', 'Descum Time Record', '東璟', '', '', '', ''),
+    ('14', 'ME', 'Wafer Check', 'OM', '', 'Residue Check', '東璟', '', '', '', ''),
+    ('15', 'WET', 'Seedlayer Etch', 'SE-034', '', '', '育德', '', '', '', ''),
+    ('16', 'ME', 'Surface R by Multimeter', 'Muti-meter', '', 'Open', '育德', '', '', '', ''),
+    ('17', 'ME', 'Depth Measurement', 'SE-023', '', 'Sn bump height\n(Criteria: 7±2μm)', '育德', '', '', '', ''),
+    ('18', 'ME', 'Wafer Check', 'OM', '', '', '育德', '', '', '', ''),
+    ('19', 'LIT', 'Adhesive coating on Wafer (305)', 'SE-009-01', 'Temporary Bond coating_8inch', '', '博任/冠臻', '', '', '', ''),
+    ('20', 'ME', 'Thickness Measurement', 'TSV OM', 'Thick_TB', '5pts Record\n(Criteria: 26±4μm)', '博任/冠臻', '', '26', '30', '22'),
+    ('21', 'LIT', 'Glass wafer with Blue Tape', 'Film Laminator', '', '', '博任/冠臻', '', '', '', ''),
+    ('22', 'LIT', 'Debond layer on Glass (701)', 'SE-009-01', 'Temporary Bond coating for laser debond_8inch', '', '博任/冠臻', '', '', '', ''),
+    ('23', 'ME', 'Glass Wafer Check', 'OM', '', 'Defect', '博任/冠臻', '', '', '', ''),
+    ('24', 'LIT', 'Glass Wafer De-tape', 'Film Laminator', '', '', '博任/冠臻', '', '', '', ''),
+    ('25', 'LIT', '701 Baking 220C (15min)', 'SE-009-01', 'HP3_8inch_220C_15min', '', '博任/冠臻', '', '', '', ''),
+    ('26', 'ME', 'Wafer Check', 'OM', '', 'Surface PA', '博任/冠臻', '', '', '', ''),
+    ('27', 'Package', 'W2W Temporary Bond', 'SE-025', '305-30(6inch)(8000N)(No flag)', '', '淵富', '', '', '', ''),
+    ('28', 'ME', 'Wafer Check', 'OM', '', 'W2W Alignment', '淵富', '', '', '', ''),
+    ('29', 'Package', 'Grinding to 1000μm', 'SE-041', '', '', '育德', '', '', '', ''),
+    ('30', 'Package', 'Edge Trim (X:500μm/Y:50μm)', 'SE-038', '', '', '來福', '', '', '', ''),
+    ('31', 'ME', 'Wafer Check', 'OM', '', 'Chipping', '來福', '', '', '', ''),
+    ('32', 'ME', 'Height Difference Measurement', 'SE-044', '', 'Edge X:500/Y:50μm', '來福', '', '50', '60', '40'),
+    ('33', 'Package', 'Grinding to 50um', 'SE-041', '', 'TTV', '育德', '', '', '', ''),
+    ('34', 'ME', 'Wafer Check', 'SE-023', '', 'Chipping', '育德', '', '', '', ''),
+    ('35', 'CMP', 'Si CMP', 'SE-039', '', '', '育德', '', '', '', ''),
+    ('36', 'ME', 'Wafer Check', 'OM', '', 'Chipping', '育德', '', '', '', ''),
+    ('37', 'CVD', 'Surface Oxide CVD', 'SE-042', 'SiO2 1.2um Without Clamp', '', '彥希/盛元', '', '', '', ''),
+    ('38', 'ME', 'Oxide Thickness Measurement', 'TSV OM', 'Thick_SiO2 on Si', '5pts Record\n(Criteria: 1.2±0.4μm)', '彥希/盛元', '', '12000', '16000', '8000'),
+    ('39', 'ME', 'Stress Record', 'FSM', '', 'Record Only', '東璟', '', '', '', ''),
+    ('40', 'LIT', 'Litho.  AZ4620 6um (no EBR)', 'SE-009-01', 'AZ4620 6um no EBR', '', '博任/冠臻', '', '', '', ''),
+    ('41', 'LIT', 'Litho. Dose:  350  mJ/cm2', 'SE-035\nLot4 Mask', 'Lot4-PR 6um for BacksideTSV', '', '博任/冠臻', '', '', '', ''),
+    ('42', 'LIT', 'Litho. Develop ', 'SE-009-02', 'No.12', '', '博任/冠臻', '', '', '', ''),
+    ('43', 'ME', 'Wafer Check', 'OM', '', 'Surface Defect Record', '博任/冠臻', '', '', '', ''),
+    ('44', 'LIT', 'Hardbake', 'SE-009-01', 'HP2_8 inch_110C-2min', '', '博任/冠臻', '', '', '', ''),
+    ('45', 'ME', 'CD Width Measurement', 'TSV OM', 'CD_50X', 'CD Width\n(Criteria: 40±4μm)', '博任/冠臻', '', '40', '44', '36'),
+    ('46', 'ME', 'PR Thickness Measurement', 'TSV OM', 'Thick_PR on SiO2', 'Thickness\n(Criteria: 6.0±0.5μm)', '東璟', '', '6', '6.5', '5.5'),
+    ('47', 'ETC', 'Surface Oxide Dry Etch', 'SE-037', 'SiO2 Etch-TSVET1-SoG', 'Etch Time Record', '東璟', '', '', '', ''),
+    ('48', 'ME', 'Surface Oxide AEI', 'TSV OM', 'Check_Surface Oxide_TSVET1', 'Oxide Remain\n(Criteria: < 10nm)', '東璟', '', '0', '10', '-1'),
+    ('49', 'ME', 'Wafer Check', 'OM', '', 'Surface Defect Record', '東璟', '', '', '', ''),
+    ('50', 'ETC', 'Bosch Si etch ', 'SE-036', 'SOG_EPD LOW', 'Loop Record', '祐名', '', '125', '135', '115'),
+    ('51', 'ME', 'Si Etch check', 'OM', '', 'Clear/See through', '祐名', '', '', '', ''),
+    ('52', 'ETC', 'tsmc Bottom Oxide Etch', 'SE-037', 'SiO2 Etch-TSVET2-SoG', '', '東璟', '', '', '', ''),
+    ('53', 'ME', 'Bottom Oxide AEI', 'TSV OM', 'Check_Bottom Oxide_TSVET2', 'Bottom Oxide Remain\n(Criteria: < 10nm)', '東璟', '', '0', '10', '-1'),
+    ('54', 'LIT', 'PR strip', 'SE-014', 'Acetone/Remover', '', '博任/冠臻', '', '', '', ''),
+    ('55', 'ME', 'Wafer Check', 'OM', '', 'Chipping', '博任/冠臻', '', '', '', ''),
+    ('56', 'ETC', 'O2 Descum', 'SE-037', 'O2 Descum-20C-SoG', 'Descum Time Record', '東璟', '', '', '', ''),
+    ('57', 'ME', 'Oxide Thickness Measurement', 'TSV OM', 'Thick_SiO2 on Si', '5pts Record', '東璟', '', '12000', '16000', '8000'),
+    ('58', 'CVD', 'Liner Oxide CVD', 'SE-042', 'SiO2 1.2um Without Clamp', '', '彥希/盛元', '', '', '', ''),
+    ('59', 'ME', 'Oxide Thickness Measurement', 'TSV OM', 'Thick_SiO2 on Si', '5pts Record', '東璟', '', '22000', '26000', '18000'),
+    ('60', 'ME', 'Wafer Check', 'OM', '', 'TSV cracking/Chipping', '東璟', '', '', '', ''),
+    ('61', 'ETC', 'TSRI Bottom Oxide Etch', 'SE-037', 'SiO2 Etch-TSVET3-SoG\n(In-situ Argon Treatment)', 'Etch Time Record', '東璟', 'Q-Time', '', '', ''),
+    ('62', 'ME', 'Bottom Oxide Check', 'TSV OM', '', 'Bottom Bright', '東璟', 'Q-Time', '', '', ''),
+    ('63', 'ME', 'Oxide Thickness Measurement', 'TSV OM', 'Thick_SiO2 on Si', '5pts Record', '東璟', 'Q-Time', '13000', '16000', '10000'),
+    ('64', 'PVD', 'Ti/Cu Seedlayer 100/1000nm', 'SE-003', '153.Ti_1000_Cu_5000 + 15.Cu_5000', '', '淵富', 'Q-Time', '', '', ''),
+    ('65', 'ETC', 'O2 Descum', 'SE-037', 'O2 Descum-20C-SoG', 'Descum Time Record', '東璟', 'Q-Time', '', '', ''),
+    ('66', 'ECP', 'TSV Cu Plating (50μm)', 'SE-048', '', 'Plating Time Record', '淵富', 'Q-Time', '', '', ''),
+    ('67', 'CMP', 'Cu CMP', 'SE-039', 'Cu hdf 570s ep (M/P)\nCu hdf+120s+120s (O/P)', '', '育德', '', '', '', ''),
+    ('68', 'ME', '4pp measurement (Sheet R)', 'SE-005', '8" ECD Ti/Cu', 'Sheet R\n(Cu>2um)', '育德', '', '', '', ''),
+    ('69', 'LIT', 'Litho. RDL AZ1520 2μm (no EBR)', 'SE-009-01', 'No.5', '', '博任/冠臻', '', '', '', ''),
+    ('70', 'LIT', 'Litho. Dose: mJ/cm2', 'SE-035\nC4 Mask', '', '', '博任/冠臻', '', '', '', ''),
+    ('71', 'LIT', 'Litho. Develop', 'SE-009-02', '', '', '博任/冠臻', '', '', '', ''),
+    ('72', 'ME', 'Wafer Check', 'SE-023', '', 'PR height', '博任/冠臻', '', '', '', ''),
+    ('73', 'WET', 'Ti/Cu Etch', 'SE-034', '', '', '育德', '', '', '', ''),
+    ('74', 'ME', 'Ti/Cu Etch check', 'Muti-meter', '', 'Open/Short', '育德', '', '', '', ''),
+    ('75', 'LIT', 'PR strip', 'SE-014', 'Acetone/Remover', '', '博任/冠臻', '', '', '', ''),
+    ('76', 'ETC', 'O2 Descum', 'SE-037', 'O2 Descum-20C-SoG', 'Descum Time Record', '東璟', '', '', '', ''),
+    ('77', 'ME', 'Wafer Check', 'OM', '', 'Residue Check', '東璟', '', '', '', ''),
+    ('78', 'CVD', 'Cu Pad Cover Oxide CVD (4μm)', 'SE-042', 'Job-SiO2_4um', '', '彥希/盛元', '', '', '', ''),
+    ('79', 'ME', 'Oxide Thickness Measurement', 'TSV OM', 'Thick_SiO2 on TICU', '5pts Record', '東璟', '', '', '', ''),
+    ('80', 'CMP', 'SiO2 CMP (1μm)', 'SE-039', '', '', '育德', '', '', '', ''),
+    ('81', 'ME', 'Oxide Thickness Measurement', 'TSV OM', 'Thick_SiO2 on TICU', '5pts Record', '東璟', '', '', '', ''),
+    ('82', 'ME', 'Wafer Check', 'SE-023', '', 'Surface Defect Record', '育德', '', '', '', ''),
+    ('83', 'LIT', 'Litho. RDL AZ4620 6μm (no EBR)', 'SE-009-01', '', '', '博任/冠臻', '', '', '', ''),
+    ('84', 'LIT', 'Litho. Dose: mJ/cm2', 'SE-035\nLot4 Mask', '', '', '博任/冠臻', '', '', '', ''),
+    ('85', 'LIT', 'Litho. Develop', 'SE-009-02', 'No.12', '', '博任/冠臻', '', '', '', ''),
+    ('86', 'ME', 'Wafer Check', 'SE-023', '', 'Surface Defect Record\nPR height', '博任/冠臻', '', '', '', ''),
+    ('87', 'ETC', 'Oxide Etch', 'SE-037', 'SiO2 Etch-TSVRDL-SoG', 'Etch Time Record', '東璟', '', '', '', ''),
+    ('88', 'ME', 'Oxide Thickness Check', 'TSV OM', '', 'Bottom Bright', '東璟', '', '', '', ''),
+    ('89', 'LIT', 'PR strip', 'SE-014', 'Acetone/Remover', '', '博任/冠臻', '', '', '', ''),
+    ('90', 'ETC', 'O2 Descum', 'SE-037', 'O2 Descum-20C-SoG', 'Descum Time', '東璟', '', '', '', ''),
+    ('91', 'ME', 'Wafer Check', 'TSV OM', 'Thick_SiO2 on TICU', 'Residue Check\n5pts Record', '東璟', '', '', '', ''),
+    ('92', 'ME', 'Cu TSV open/short testing', 'Muti-meter', '', 'Open/Short', '育德', '', '', '', ''),
+    ('93', 'WET', 'Dilute Cu etchant dip', 'SE-034', '', '', '育德', 'Q-Time', '', '', ''),
+    ('94', 'PVD', 'Ti/Cu seedlayer 100/500nm', 'SE-003', '153.Ti_1000_Cu_5000', '', '淵富', 'Q-Time', '', '', ''),
+    ('95', 'LIT', 'Litho. JSR thickness75μm+/-5μm', 'SE-009-01', 'JSR_80um_8inch_126N_No EBR', 'CD Width\n(Criteria: 75±5μm)', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('96', 'LIT', 'Litho. Dose:', 'SE-035\nC4 Mask', 'Lot 7-C4 bump-proximity B.B 126N', '', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('97', 'LIT', 'Litho. JSR Develop', 'SE-009-02', 'No.29', '', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('98', 'ME', 'Depth Measurement', 'SE-023', '', 'JSR thickness\n75um+/-5um', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('99', 'ETC', 'O2 Descum 2min', 'SE-037', 'O2 Descum-20C-SoG', '', '東璟', 'Q-Time', '', '', ''),
+    ('100', 'ECP', 'Cu Stud ECP (Height: 7+/-2μm)', 'SE-047', 'Cu Stud 0.45A 10min', 'Plating Time Record', '淵富', 'Q-Time', '', '', ''),
+    ('101', 'ME', 'Height Measurement', 'SE-023', '', 'Height Record', '淵富', 'Q-Time', '', '', ''),
+    ('102', 'ECP', 'Sn ECP (bump height 75+/-5μm)', 'SE-047', 'SnAg 0.15A/130min', 'Plating time record', '淵富', 'Q-Time', '', '', ''),
+    ('103', 'ME', 'Height Measurement', 'SE-023', '', 'Height Record', '淵富', '', '', '', ''),
+    ('104', 'LIT', 'JSR remove', 'SE-014', 'JSR Remover (30min)', '', '博任/冠臻', '', '', '', ''),
+    ('105', 'ME', 'Wafer Check', 'OM', '', 'Residue Check', '博任/冠臻', '', '', '', ''),
+    ('106', 'ETC', 'O2 Descum', 'SE-037', 'O2 Descum-20C-SoG', 'Descum Time', '東璟', '', '', '', ''),
+    ('107', 'WET', 'Seedlayer Etch', 'SE-034', '', '', '育德', '', '', '', ''),
+    ('108', 'ME', 'surface R by multimeter', 'Muti-meter', '', 'Open', '育德', '', '', '', ''),
+    ('109', 'ME', 'Wafer Check', 'OM', '', 'Defect check\n(Bump Peeling)', '育德', '', '', '', ''),
+    ('110', 'LIT', 'AZ4620 Bump Cover ', 'SE-009-01', 'AZ4620_6 inch_13um_bumpcover', 'Height difference < 2um', '博任/冠臻', '', '', '', ''),
+    ('111', 'Package', 'Dicing Tape Lamination ', 'Film Laminator', '', '', '來福', '', '', '', ''),
+    ('112', 'Package', 'Frontside glass laser debond', 'SE-026-01', 'NDL 8 inch 50um 2.5W', '', '來福', '', '', '', ''),
+    ('113', 'ME', 'Wafer Check', 'OM', '', 'Defect check(laser spot)', '來福', '', '', '', ''),
+    ('114', 'Package', 'Frontside Laser Cleaner', 'SE-026-02', '8F"-SPIN', '', '來福', '', '', '', ''),
+    ('115', 'Package', 'Wafer Drying ', 'SE-026-02', '', '', '來福', '', '', '', ''),
+    ('116', 'Package', 'Dicing ', 'SE-038', '', '', '來福', '', '', '', ''),
+]
 
 def load_builtin_template_df(tpl_key):
-    raw_b64 = TPL_WITH_FS_B64 if tpl_key == "with_fs" else TPL_NO_FS_B64
-    csv_text = zlib.decompress(base64.b64decode(raw_b64)).decode("utf-8")
-    df_tpl = pd.read_csv(StringIO(csv_text), dtype=str).fillna("")
-    return df_tpl
+    skip_steps = set() if tpl_key == "with_fs" else {str(i) for i in range(4, 19)}
+    rows = []
+    for stp, mod, desc, tool, rec, cp, owner, qt, tgt, ucl, lcl in BASE_TSV15_STEPS:
+        if stp in skip_steps:
+            continue
+        st_owner = "東璟" if (tpl_key != "with_fs" and stp == "1") else owner
+        rows.append({
+            "Wafer ID": "",
+            "Step": stp,
+            "Module": mod,
+            "Step description": desc,
+            "Process Tool": tool,
+            "Recipe": rec,
+            "Check point": cp,
+            "Stage Owner": st_owner,
+            "Customer": "",
+            "Product Type": "",
+            "Q Time": qt,
+            "Check out Time": "",
+            "Shuttle Name": "",
+            "Hold Note": "",
+            "SPC data": "",
+            "Result": "",
+            "Target": tgt,
+            "UCL": ucl,
+            "LCL": lcl,
+            "SPC Result": "",
+            "Tech.": "TSV1.5"
+        })
+    return pd.DataFrame(rows)
 
 # =========================================================================
 # 1. 系統全域基礎配置、RWD 響應式樣式與捲軸位置鎖定器
@@ -280,6 +348,9 @@ components.html(
 if "search_wafer_id_history" not in st.session_state:
     st.session_state.search_wafer_id_history = ""
 
+if "_pending_sync_history_wid" not in st.session_state:
+    st.session_state._pending_sync_history_wid = None
+
 if "ongoing_table_ver" not in st.session_state:
     st.session_state.ongoing_table_ver = 0
 
@@ -369,6 +440,28 @@ def find_tech_col(columns):
     for c in columns:
         cl = str(c).strip().lower()
         if "tech" in cl:
+            return c
+    return None
+
+def find_log_record_col(columns):
+    for c in columns:
+        cl = str(c).strip().lower()
+        if cl in ["action record", "hold note", "hold_note"]:
+            return c
+    for c in columns:
+        cl = str(c).strip().lower()
+        if "action record" in cl or "hold note" in cl:
+            return c
+    return "Action Record"
+
+def find_mother_record_col(columns):
+    for c in columns:
+        cl = str(c).strip().lower()
+        if cl in ["action record", "hold note", "hold_note"]:
+            return c
+    for c in columns:
+        cl = str(c).strip().lower()
+        if "action record" in cl or "hold note" in cl:
             return c
     return None
 
@@ -485,14 +578,15 @@ def fetch_route_data_via_csv(sheet_name="route_template"):
             return st.session_state[backup_key], f"Cached ({err_msg})"
         return pd.DataFrame(), err_msg
 
+# 1. 供 Ongoing / KSR 抓取目前有效 HOLD / SCRP 備註 (同時支援 Action Record 與 Hold Note 欄位名)
 def build_log_hold_note_map(df_logs):
     hold_map = {}
     if df_logs is None or df_logs.empty:
         return hold_map
     lw_cols = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
-    ls_col = next((c for c in df_logs.columns if "step" in str(c).lower()), "Step")
-    lh_col = next((c for c in df_logs.columns if "hold note" in str(c).lower()), "Hold Note")
-    la_col = next((c for c in df_logs.columns if "action" in str(c).lower()), "Action")
+    ls_col = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+    lh_col = find_log_record_col(df_logs.columns)
+    la_col = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
     if lw_cols and ls_col in df_logs.columns and lh_col in df_logs.columns:
         lw_col = lw_cols[0]
         for _, lrow in df_logs.iterrows():
@@ -504,6 +598,26 @@ def build_log_hold_note_map(df_logs):
             elif act_v in ["UNHOLD", "UNSCRAP"]:
                 hold_map.pop(k, None)
     return hold_map
+
+# 2. 供 Wafer History 依 Step 號碼從 wafer_status 對應讀取所有 Action Record (含 SKIP / HOLD / 備註)
+def build_step_action_record_map(df_logs, target_wafer_id):
+    rec_map = {}
+    if df_logs is None or df_logs.empty or not str(target_wafer_id).strip():
+        return rec_map
+    lw_cols = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+    ls_col = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+    lh_col = find_log_record_col(df_logs.columns)
+    if not lw_cols or ls_col not in df_logs.columns or lh_col not in df_logs.columns:
+        return rec_map
+    lw_col = lw_cols[0]
+    wid_u = str(target_wafer_id).strip().upper()
+    sub_logs = df_logs[df_logs[lw_col].astype(str).str.strip().str.upper() == wid_u]
+    for _, lrow in sub_logs.iterrows():
+        s_key = clean_step(lrow.get(ls_col, ""))
+        note_v = str(lrow.get(lh_col, "")).strip()
+        if s_key and note_v:
+            rec_map[s_key] = note_v
+    return rec_map
 
 def make_auto_dismiss_dialog(title, width="large"):
     try:
@@ -1037,13 +1151,14 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     df_route_hist, _ = fetch_route_data_via_csv("route_template")
     df_logs_hist, _ = fetch_route_data_via_csv("wafer_status")
     hold_map_hist = build_log_hold_note_map(df_logs_hist) if not df_logs_hist.empty else {}
+    step_rec_map_hist = build_step_action_record_map(df_logs_hist, tw_id) if not df_logs_hist.empty else {}
 
     fco_key = next((k for k in target_row_dict.keys() if "check out" in str(k).lower()), "Check out Time")
     current_status = str(target_row_dict.get(fco_key, "")).strip().upper()
     is_held = (current_status == "HOLD")
     is_scrap = (current_status == "SCRP")
     
-    hn_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() == "hold note"), "Hold Note")
+    hn_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ["action record", "hold note"]), "Hold Note")
     active_hold_note = str(target_row_dict.get(hn_key, "")).strip()
     if not active_hold_note:
         active_hold_note = hold_map_hist.get((str(tw_id).strip().upper(), safe_ts_no), "")
@@ -1146,14 +1261,16 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                     if "Step" in display_route.columns:
                         display_route["Step"] = display_route["Step"].apply(clean_step)
                     
-                    hn_col_hist = next((c for c in display_route.columns if str(c).strip().lower() == "hold note"), None)
-                    if hn_col_hist and hold_map_hist:
-                        wid_upper = str(tw_id).strip().upper()
+                    hn_col_hist = find_mother_record_col(display_route.columns)
+                    if not hn_col_hist:
+                        display_route["Action Record"] = ""
+                        hn_col_hist = "Action Record"
+
+                    if step_rec_map_hist:
                         for idx, r in display_route.iterrows():
-                            if not str(r.get(hn_col_hist, "")).strip():
-                                s_clean = clean_step(r.get("Step", ""))
-                                if (wid_upper, s_clean) in hold_map_hist:
-                                    display_route.at[idx, hn_col_hist] = hold_map_hist[(wid_upper, s_clean)]
+                            s_clean = clean_step(r.get("Step", ""))
+                            if s_clean in step_rec_map_hist:
+                                display_route.at[idx, hn_col_hist] = step_rec_map_hist[s_clean]
 
                     wip_row_idx = 0
                     wip_is_hold = False
@@ -1177,7 +1294,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                     target_cols_order = [
                         "step", "stage owner", "step description", "process tool", "recipe", 
                         "check point", "spc data", "result", "check out time", "q time", 
-                        "spc group", "target", "ucl", "lcl", "spc result", "hold note"
+                        "spc group", "target", "ucl", "lcl", "spc result"
                     ]
                     final_cols = []
                     for tgt in target_cols_order:
@@ -1185,12 +1302,16 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                             if str(c).strip().lower() == tgt:
                                 final_cols.append(c)
                                 break
+                    if hn_col_hist and hn_col_hist not in final_cols:
+                        final_cols.append(hn_col_hist)
                                 
                     display_route_show = display_route[final_cols]
                     col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片")}
                     for col_name in display_route_show.columns:
                         c_lower = str(col_name).lower().strip()
-                        if c_lower in ["step description", "recipe", "hold note"]:
+                        if c_lower in ["hold note", "hold_note", "action record"]:
+                            col_cfg[col_name] = st.column_config.TextColumn("Action Record", width="large")
+                        elif c_lower in ["step description", "recipe"]:
                             col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
                     def highlight_wip_row(row):
@@ -1232,9 +1353,9 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         st.markdown("**SPC Data**")
         spc_data = st.text_input("Update SPC Data:", value=current_comment, label_visibility="collapsed")
     with cd_hn:
-        st.markdown("**Hold Note**")
-        hn_col_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() == "hold note"), "Hold Note")
-        edit_hold_note = st.text_input("Update Hold Note:", value=str(target_row_dict.get(hn_col_key, "")).strip(), label_visibility="collapsed")
+        st.markdown("**Action Record**")
+        hn_col_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ["action record", "hold note", "hold_note"]), "Hold Note")
+        edit_hold_note = st.text_input("Update Action Record:", value=str(target_row_dict.get(hn_col_key, "")).strip(), label_visibility="collapsed")
     
     st.markdown("**Result Image**")
     result_image = st.file_uploader("Upload new image to overwrite", type=["png", "jpg", "jpeg"], key=f"hist_img_{tw_id}_{ts_no}")
@@ -1292,15 +1413,12 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         }
         st.rerun()
 
-@optional_fragment
 def render_ongoing_table_fragment(wip_data_list):
     if st.session_state.ongoing_dialog_open and "ongoing_action" not in st.session_state:
         st.session_state.ongoing_dialog_open = False
         old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
         st.session_state.ongoing_table_ver += 1
         st.session_state.pop(old_key, None)
-        # 關閉視窗時走記憶體快取瞬間同步整頁，讓第二頁 Wafer History 自動切換為剛才點選的 Wafer ID
-        st.rerun()
 
     df_wip = pd.DataFrame(wip_data_list)
     display_df = df_wip[["Lot Owner", "ID (Wafer)", "Step", "Stage Owner", "Module", "Step Description", "Process Tool", "Recipe", "Hold Note"]]
@@ -1329,8 +1447,11 @@ def render_ongoing_table_fragment(wip_data_list):
     if curr_sel:
         selected_idx = curr_sel[0]
         selected_item = wip_data_list[selected_idx]
-        st.session_state.search_wafer_id_history = str(selected_item['ID (Wafer)']).strip()
+        picked_wid = str(selected_item['ID (Wafer)']).strip()
+
+        st.session_state._pending_sync_history_wid = picked_wid
         st.session_state.ongoing_dialog_open = True
+
         show_ongoing_action_dialog(
             selected_item['ID (Wafer)'],
             selected_item['_raw_step'],
@@ -1343,7 +1464,9 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
     col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片")}
     for col_name in display_route_show.columns:
         c_lower = str(col_name).lower().strip()
-        if c_lower in ["step description", "recipe", "hold note"]:
+        if c_lower in ["hold note", "hold_note", "action record"]:
+            col_cfg[col_name] = st.column_config.TextColumn("Action Record", width="large")
+        elif c_lower in ["step description", "recipe"]:
             col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
     def highlight_wip_row(row):
@@ -1385,11 +1508,12 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
             
             step_logs = pd.DataFrame()
             if not df_logs.empty:
-                log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "晶圓" in c]
-                if log_wafer_cols and "Step" in df_logs.columns:
+                log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "wafer" in c or "晶圓" in c]
+                log_step_col = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+                if log_wafer_cols and log_step_col in df_logs.columns:
                     log_wafer_col = log_wafer_cols[0]
-                    clean_log_steps = df_logs["Step"].apply(clean_step)
-                    step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.upper() == search_id.upper()) & (clean_log_steps == target_step_no)]
+                    clean_log_steps = df_logs[log_step_col].apply(clean_step)
+                    step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.strip().str.upper() == search_id.strip().upper()) & (clean_log_steps == target_step_no)]
             
             mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
             if mother_result_val.startswith("http"):
@@ -1404,13 +1528,14 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                 mother_spc_val = str(original_display_route.iloc[selected_idx].get("備註", "")).strip()
 
             if not step_logs.empty:
+                rec_col_log = find_log_record_col(step_logs.columns)
                 html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 650px; border-collapse: collapse; border: 1px solid #ddd;">']
                 html_parts.append('<tr style="background-color: #f8f9fa; color: #333;"><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 12%;">動作 (Action)</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">日期與時間</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 26%;">Action Record</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 22%;">SPC data</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">Result (檢驗圖片)</th></tr>')
                 
                 for _, log_row in step_logs.iterrows():
                     action_val = str(log_row.get("Action", "")).strip()
                     time_val = str(log_row.get("Check out Time", "")).strip()
-                    hold_note_val = str(log_row.get("Hold Note", "")).strip()
+                    action_rec_val = str(log_row.get(rec_col_log, log_row.get("Hold Note", ""))).strip()
                     
                     spc_val = mother_spc_val
                     if not spc_val:
@@ -1422,7 +1547,7 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     
                     bg_color = "#fff3cd" if action_val.upper() == "HOLD" else "#ffffff"
                     text_color = "#d9534f" if action_val.upper() == "HOLD" else "#000000"
-                    html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{hold_note_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
+                    html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{action_rec_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
                 html_parts.append('</table></div>')
                 st.markdown("".join(html_parts), unsafe_allow_html=True)
             else:
@@ -1637,7 +1762,6 @@ def render_shipped_wafers_fragment(all_shipped_data):
     else:
         st.success("目前無已出貨的晶圓。")
 
-# 🎯 修正版 KSR 區塊：即使篩選條件下為 0 片 (如切到 TSV1.0)，依然完整繪製出 KSR 座標軸與 Process Flow 供檢視！
 @optional_fragment
 def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
     tech_filter_options = ["All Tech.", "TSV1.0", "TSV1.5"]
@@ -2114,7 +2238,7 @@ with all_tabs[0]:
         pa = st.session_state.ongoing_action
         del st.session_state["ongoing_action"]
         st.session_state.ongoing_dialog_open = False
-        st.session_state.search_wafer_id_history = str(pa["w_id"]).strip()
+        st.session_state._pending_sync_history_wid = str(pa["w_id"]).strip()
         
         tw_tz = datetime.timezone(datetime.timedelta(hours=8))
         now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
@@ -2161,7 +2285,7 @@ with all_tabs[0]:
         raw_comment_str = str(pa.get("comment", "")).strip()
         enc_comment = requests.utils.quote(raw_comment_str)
         act = pa["name"]
-        hn_actual_col = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "hold note"), None)
+        hn_actual_col = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() in ["action record", "hold note", "hold_note"]), None)
         
         if act == "Check out":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Check%20out&comment={enc_comment}&time={enc_time}")
@@ -2248,7 +2372,7 @@ with all_tabs[0]:
         tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
         recipe_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), "Recipe")
         module_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
-        hold_note_col = next((c for c in df_route.columns if "hold note" in str(c).lower() or "hold_note" in str(c).lower()), "Hold Note")
+        hold_note_col = find_mother_record_col(df_route.columns) or "Hold Note"
         tech_col_og = find_tech_col(df_route.columns)
         
         if wafer_col in df_route.columns:
@@ -2360,7 +2484,7 @@ with all_tabs[0]:
             st.rerun()
 
 # =========================================================================
-# 📜 頁籤 2: Wafer History
+# 📜 頁籤 2: Wafer History (Hold Note 改為 Action Record，依 Step 號碼對應讀取)
 # =========================================================================
 with all_tabs[1]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Wafer History</div>", unsafe_allow_html=True)
@@ -2442,6 +2566,10 @@ with all_tabs[1]:
             time.sleep(1)
             st.rerun()
     
+    if st.session_state.get("_pending_sync_history_wid"):
+        st.session_state.search_wafer_id_history = st.session_state._pending_sync_history_wid
+        st.session_state._pending_sync_history_wid = None
+
     col_input1, col_input2 = st.columns([3, 1], vertical_alignment="bottom")
     with col_input1: 
         search_id = st.text_input("Please Key in Wafer ID", key="search_wafer_id_history")
@@ -2459,25 +2587,30 @@ with all_tabs[1]:
         wafer_col_list = [c for c in df_route.columns if "Wafer" in c or "wafer" in c]
         if wafer_col_list:
             actual_string_col = wafer_col_list[0]
-            filtered_route = df_route[df_route[actual_string_col].astype(str).str.upper() == search_id.upper()]
+            filtered_route = df_route[df_route[actual_string_col].astype(str).str.strip().str.upper() == search_id.strip().upper()]
         else:
             filtered_route = df_route
             
         if not filtered_route.empty:
             display_route = filtered_route.copy().reset_index(drop=True)
-            if "Step" in display_route.columns:
-                display_route["Step"] = display_route["Step"].apply(clean_step)
+            step_col_hist = next((c for c in display_route.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+            if step_col_hist in display_route.columns:
+                display_route[step_col_hist] = display_route[step_col_hist].apply(clean_step)
 
             original_display_route = display_route.copy()
-            hn_col_main = next((c for c in display_route.columns if str(c).strip().lower() == "hold note"), None)
-            if hn_col_main and not df_logs.empty:
-                hold_map_main = build_log_hold_note_map(df_logs)
-                wid_upper = str(search_id).strip().upper()
+
+            hn_col_main = find_mother_record_col(display_route.columns)
+            if not hn_col_main:
+                display_route["Action Record"] = ""
+                hn_col_main = "Action Record"
+
+            # 依 Step 號碼從 wafer_status 讀取所有最新 Action Record (包含 SKIP 備註、HOLD 原因等)
+            if not df_logs.empty:
+                step_rec_map = build_step_action_record_map(df_logs, search_id)
                 for idx, r in display_route.iterrows():
-                    if not str(r.get(hn_col_main, "")).strip():
-                        s_clean = clean_step(r.get("Step", ""))
-                        if (wid_upper, s_clean) in hold_map_main:
-                            display_route.at[idx, hn_col_main] = hold_map_main[(wid_upper, s_clean)]
+                    s_clean = clean_step(r.get(step_col_hist, ""))
+                    if s_clean in step_rec_map:
+                        display_route.at[idx, hn_col_main] = step_rec_map[s_clean]
             
             wip_row_idx = 0
             wip_is_hold = False
@@ -2501,7 +2634,7 @@ with all_tabs[1]:
             target_cols_order = [
                 "step", "stage owner", "step description", "process tool", "recipe", 
                 "check point", "spc data", "result", "check out time", "q time", 
-                "spc group", "target", "ucl", "lcl", "spc result", "hold note"
+                "spc group", "target", "ucl", "lcl", "spc result"
             ]
             final_cols = []
             for tgt in target_cols_order:
@@ -2509,6 +2642,9 @@ with all_tabs[1]:
                     if str(c).strip().lower() == tgt:
                         final_cols.append(c)
                         break
+
+            if hn_col_main and hn_col_main not in final_cols:
+                final_cols.append(hn_col_main)
 
             tech_col_hist = find_tech_col(display_route.columns)
             if tech_col_hist and tech_col_hist not in final_cols:
@@ -2537,12 +2673,11 @@ with all_tabs[1]:
         st.info("請先於上方搜尋欄輸入特定 Wafer ID 並從表格中選擇特定站點。")
 
 # =========================================================================
-# 📤 頁籤 3: Upload New Wafer (內建有/無正面製程雙範本 + 欄位選填 + 上傳前即時編輯)
+# 📤 頁籤 3: Upload New Wafer
 # =========================================================================
 with all_tabs[2]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Upload New Wafer</div>", unsafe_allow_html=True)
 
-    # 方式一：從內建範本快速生成 (有正面製程 / 無正面製程)
     with st.container(border=True):
         st.markdown("**1. 使用內建製程範本建立 (Built-in Route Templates)**")
         tp_c1, tp_c2 = st.columns([2.2, 1.8], vertical_alignment="center")
@@ -2605,7 +2740,6 @@ with all_tabs[2]:
                     sub_df["Customer"] = in_customer.strip()
                     if "Tech." in sub_df.columns:
                         sub_df["Tech."] = in_tech_val.strip()
-                    # 第 1 站預設標為 BANK 入庫待命
                     if not sub_df.empty and "Check out Time" in sub_df.columns:
                         sub_df.at[sub_df.index[0], "Check out Time"] = "BANK"
                     frames.append(sub_df)
@@ -2620,7 +2754,6 @@ with all_tabs[2]:
                 st.session_state.upload_editor_ver += 1
                 st.rerun()
 
-    # 方式二：上傳外部 .csv 檔案
     with st.expander("📂 或從電腦上傳自訂 .csv 檔案 (Upload Custom CSV)", expanded=(st.session_state.upload_working_df is None)):
         uploaded_file = st.file_uploader("Only .csv", type=["csv"], key="custom_csv_uploader")
         if uploaded_file is not None:
@@ -2654,13 +2787,11 @@ with all_tabs[2]:
                 except Exception as e:
                     st.error(f"Failed to parse file: {str(e)}")
 
-    # 預覽、編輯與送出區塊
     if st.session_state.upload_working_df is not None:
         st.markdown("---")
         st.markdown("**2. 預覽與編輯上傳內容 (可直接雙擊儲存格修改、亦可在底部新增或選取刪除列)**")
         curr_work_df = st.session_state.upload_working_df
 
-        # 提供一鍵批次套用欄位小工具，方便載入後隨時補填或統一修改團隊/Shuttle/Lot/Wafer ID
         with st.expander("⚡ 批次填入 / 覆寫欄位值 (Batch Fill Tool)", expanded=False):
             bf1, bf2, bf3, bf4, bf5 = st.columns([1.4, 1.4, 1.4, 1.4, 1.0], vertical_alignment="bottom")
             with bf1:
@@ -2699,7 +2830,6 @@ with all_tabs[2]:
             if upload_wafer_col in edited_df.columns and any(str(w).strip() == "" for w in edited_df[upload_wafer_col]):
                 st.error("⚠️ 偵測到尚有空白的 `Wafer ID`！請先於表格（或上方批次填入工具）填妥 Wafer ID 後再上傳。")
             else:
-                # 確保每片晶圓的第 1 站若未填時間則預設為 BANK
                 final_submit_df = edited_df.fillna("").copy()
                 upload_fco_col = next((c for c in final_submit_df.columns if "check out" in str(c).lower()), "Check out Time")
                 if upload_wafer_col in final_submit_df.columns and upload_fco_col in final_submit_df.columns:
@@ -2810,7 +2940,6 @@ with all_tabs[3]:
             df_route_bank['_lot_num'] = df_route_bank[wafer_col].apply(get_lot_number)
             df_route_bank = df_route_bank.sort_values(by=['_lot_num', wafer_col])
 
-            # 先以 Wafer ID 為主鍵統一彙整狀態，避免同片晶圓部分列漏填 Shuttle/Customer 被重複拆開計算
             shuttle_agg = {}
             for wid, w_group in df_route_bank.groupby(wafer_col, sort=False):
                 if not str(wid).strip():
@@ -2905,7 +3034,7 @@ with all_tabs[3]:
             st.rerun()
 
 # =========================================================================
-# 📊 頁籤 5: Wafer Overview (以 Wafer ID 唯一歸戶杜絕 SKIP/空團隊分身誤判出貨)
+# 📊 頁籤 5: Wafer Overview
 # =========================================================================
 with all_tabs[4]:
     if "est_ship_update_action" in st.session_state:
@@ -2992,7 +3121,6 @@ with all_tabs[4]:
             all_shipped_data = []
             inpr_for_est_dialog = []
 
-            # 🎯 核心修正：以 Wafer ID 為唯一單位進行完整站點判斷，再歸入對應的 Shuttle 與主要團隊！
             for wid, w_group in df_route.groupby(wafer_col, sort=False):
                 if not str(wid).strip():
                     continue
@@ -3034,7 +3162,6 @@ with all_tabs[4]:
                 raw_est_val = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
                 est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
 
-                # 出貨日：從最後一站往回找最後一個有效完成日期 (避免最後一站是 SKIP 字樣導致日期空白)
                 actual_ship_date_str = ""
                 for rev_idx in range(len(w_group) - 1, -1, -1):
                     cand_dt = normalize_date_str(w_group.iloc[rev_idx].get(fco_col, ""), allow_fallback_text=False)
@@ -3241,7 +3368,7 @@ with all_tabs[4]:
             st.rerun()
 
 # =========================================================================
-# 📈 頁籤 6: Key Stage Report (KSR) - 雙規格步數 (92 / 116) + 0 片時依然顯示空圖表
+# 📈 頁籤 6: Key Stage Report (KSR)
 # =========================================================================
 with all_tabs[5]:
     df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
@@ -3345,7 +3472,7 @@ with all_tabs[5]:
         shuttle_col = next((c for c in df_ksr.columns if "shuttle" in str(c).lower()), "Shuttle Name")
         fco_col = next((c for c in df_ksr.columns if "check out" in str(c).lower()), "Check out Time")
         desc_col = next((c for c in df_ksr.columns if "description" in str(c).lower()), "Step description")
-        hold_note_col = next((c for c in df_ksr.columns if "hold note" in str(c).lower() or "hold_note" in str(c).lower()), "Hold Note")
+        hold_note_col = find_mother_record_col(df_ksr.columns) or "Hold Note"
         tech_col_ksr = find_tech_col(df_ksr.columns)
 
         log_hold_map = build_log_hold_note_map(df_ksr_logs)
