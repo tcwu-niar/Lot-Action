@@ -5,6 +5,7 @@ import requests
 import datetime
 import time      
 import re
+import base64
 import concurrent.futures
 import html as html_lib
 from io import StringIO, BytesIO
@@ -1837,15 +1838,199 @@ def show_est_ship_edit_dialog(inpr_wafer_records, est_col_name):
         st.rerun()
 
 # =========================================================================
-# 2.5 內建每週進度報告 (.pptx) 自動生成器 (100% 原生可編輯物件，單檔整合免額外檔案)
+# 2.5 內建每週進度報告 (.pptx) 自動生成器 (100% 原生可編輯物件，對齊最新 TSRI 簡報格式)
 # =========================================================================
+TSRI_LOGO_B64 = (
+    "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"
+)
+
 def _ppt_step_to_int(step_str):
     nums = re.findall(r"\d+", str(step_str))
     return int(nums[0]) if nums else 1
-
-def _ppt_short_wafer_id(wid):
-    s = str(wid).strip()
-    return s.split("-", 1)[1].strip() if "-" in s else s
 
 def _ppt_extract_lot_label(wid):
     s = str(wid).strip()
@@ -1853,18 +2038,6 @@ def _ppt_extract_lot_label(wid):
     if m:
         return f"Lot {m.group(1)}"
     return s.split("-")[0].strip() if "-" in s else ""
-
-def _ppt_format_mmdd(date_str):
-    s = str(date_str).strip()
-    if not s:
-        return ""
-    try:
-        dt = pd.to_datetime(s)
-        if pd.notna(dt):
-            return f"{dt.month}/{dt.day}"
-    except Exception:
-        pass
-    return s
 
 def _ppt_parse_dt(raw_val):
     s = str(raw_val).strip()
@@ -1877,6 +2050,12 @@ def _ppt_parse_dt(raw_val):
     except Exception:
         pass
     return None
+
+def _ppt_format_tech_label(tech_str, is_15):
+    cat = normalize_tech_category(tech_str, is_15)
+    if cat == "TSV1.5+TSV2.0":
+        return "TSV1.5 + TSV2.0"
+    return cat
 
 def _ppt_add_arrow_ends(line_format, head=False, tail=True):
     ln = line_format._get_or_add_ln()
@@ -1897,14 +2076,32 @@ def _ppt_add_arrow_ends(line_format, head=False, tail=True):
         te.set("len", "med")
         ln.append(te)
 
-def _ppt_set_cell_text(cell, text, font_size=10, bold=False, color=(33, 37, 41), align=None):
+def _ppt_set_cell_border(cell, border_color="DEE2E6", border_width="12700"):
+    tcPr = cell._tc.get_or_add_tcPr()
+    for edge in ("lnL", "lnR", "lnT", "lnB"):
+        old = tcPr.find(qn(f"a:{edge}"))
+        if old is not None:
+            tcPr.remove(old)
+        ln = OxmlElement(f"a:{edge}")
+        ln.set("w", str(border_width))
+        ln.set("cap", "flat")
+        ln.set("cmpd", "sng")
+        ln.set("algn", "ctr")
+        sf = OxmlElement("a:solidFill")
+        srgb = OxmlElement("a:srgbClr")
+        srgb.set("val", border_color)
+        sf.append(srgb)
+        ln.append(sf)
+        tcPr.append(ln)
+
+def _ppt_set_cell_text(cell, text, font_size=8.5, bold=False, color=(33, 37, 41), align=None):
     if align is None:
-        align = PP_ALIGN.CENTER
+        align = PP_ALIGN.LEFT
     cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-    cell.margin_left = Inches(0.05)
+    cell.margin_left = Inches(0.06)
     cell.margin_right = Inches(0.05)
-    cell.margin_top = Inches(0.03)
-    cell.margin_bottom = Inches(0.03)
+    cell.margin_top = Inches(0.02)
+    cell.margin_bottom = Inches(0.02)
     tf = cell.text_frame
     tf.word_wrap = True
     tf.clear()
@@ -1919,40 +2116,73 @@ def _ppt_set_cell_text(cell, text, font_size=10, bold=False, color=(33, 37, 41),
         run.font.bold = bold
         run.font.color.rgb = RGBColor(*color)
 
-def _ppt_set_progress_cell(cell, pct, is_done=False):
+def _ppt_set_status_cell(cell, dot_rgb, status_text, bold=False):
     cell.vertical_anchor = MSO_ANCHOR.MIDDLE
     cell.margin_left = Inches(0.06)
     cell.margin_right = Inches(0.05)
+    cell.margin_top = Inches(0.02)
+    cell.margin_bottom = Inches(0.02)
     tf = cell.text_frame
-    tf.word_wrap = False
+    tf.word_wrap = True
     tf.clear()
     p = tf.paragraphs[0]
     p.alignment = PP_ALIGN.LEFT
 
-    blocks_filled = max(0, min(10, int(round((pct / 100.0) * 10))))
-    blocks_empty = 10 - blocks_filled
-    bar_color = RGBColor(13, 110, 253) if is_done else RGBColor(40, 167, 69)
-
-    if blocks_filled > 0:
-        r_fill = p.add_run()
-        r_fill.text = "█" * blocks_filled
-        r_fill.font.name = "Consolas"
-        r_fill.font.size = Pt(9.5)
-        r_fill.font.color.rgb = bar_color
-
-    if blocks_empty > 0:
-        r_emp = p.add_run()
-        r_emp.text = "█" * blocks_empty
-        r_emp.font.name = "Consolas"
-        r_emp.font.size = Pt(9.5)
-        r_emp.font.color.rgb = RGBColor(226, 230, 234)
+    r_dot = p.add_run()
+    r_dot.text = "● "
+    r_dot.font.name = "Arial"
+    r_dot.font.size = Pt(8.5)
+    r_dot.font.color.rgb = RGBColor(*dot_rgb)
 
     r_txt = p.add_run()
-    r_txt.text = f"  {pct}%"
+    r_txt.text = str(status_text)
     r_txt.font.name = "Microsoft JhengHei"
-    r_txt.font.size = Pt(9.5)
-    r_txt.font.bold = True
+    r_txt.font.size = Pt(8.5)
+    r_txt.font.bold = bold
     r_txt.font.color.rgb = RGBColor(33, 37, 41)
+
+def _ppt_add_tsri_logo(slide):
+    try:
+        logo_bytes = base64.b64decode(TSRI_LOGO_B64)
+        slide.shapes.add_picture(
+            BytesIO(logo_bytes),
+            Inches(10.18),
+            Inches(0.08),
+            width=Inches(3.00),
+        )
+    except Exception:
+        pass
+
+def _ppt_add_bullet_header(tf, is_first, title_text, font_size=13.5):
+    p = tf.paragraphs[0] if is_first else tf.add_paragraph()
+    p.space_before = Pt(2 if is_first else 8)
+    p.space_after = Pt(2)
+    r_b = p.add_run()
+    r_b.text = "•   "
+    r_b.font.name = "Arial"
+    r_b.font.size = Pt(font_size)
+    r_b.font.bold = True
+    r_b.font.color.rgb = RGBColor(0, 0, 0)
+
+    r_t = p.add_run()
+    r_t.text = title_text
+    r_t.font.name = "Microsoft JhengHei"
+    r_t.font.size = Pt(font_size)
+    r_t.font.bold = True
+    r_t.font.color.rgb = RGBColor(0, 0, 0)
+    return p
+
+def _ppt_add_sub_line(tf, text, color=(0, 0, 0), bold=False, font_size=12.5):
+    p = tf.add_paragraph()
+    p.space_before = Pt(1)
+    p.space_after = Pt(2)
+    r = p.add_run()
+    r.text = f"      {text}"
+    r.font.name = "Microsoft JhengHei"
+    r.font.size = Pt(font_size)
+    r.font.bold = bold
+    r.font.color.rgb = RGBColor(*color)
+    return p
 
 _PPT_S_POS = {
     "w2w_s": 0.0,
@@ -2033,39 +2263,6 @@ def _ppt_get_section_name(step_str, is_15):
             return "Bumping Section"
         return "Dicing"
 
-def _ppt_suggest_next_week_stage(step_str, is_15, is_shipped):
-    if is_shipped:
-        return "Done"
-    m_val = _ppt_step_to_int(step_str)
-    if is_15:
-        if m_val <= 18:
-            return "W2W Bonding"
-        if m_val <= 28:
-            return "Grinding & CMP"
-        if m_val <= 36:
-            return "TSV Etch"
-        if m_val <= 60:
-            return "TSV Cu & CMP"
-        if m_val <= 68:
-            return "T-Pad (RDL)"
-        if m_val <= 92:
-            return "Bumping"
-        if m_val <= 110:
-            return "Dicing"
-        return "Dicing"
-    else:
-        if m_val <= 26:
-            return "Grinding & CMP"
-        if m_val <= 36:
-            return "TSV Etch"
-        if m_val <= 60:
-            return "TSV Cu & CMP"
-        if m_val <= 68:
-            return "Bumping"
-        if m_val <= 87:
-            return "Dicing"
-        return "Dicing"
-
 def _ppt_reconstruct_prev_step(w_group, df_logs, wid, step_col, fco_col, cutoff_dt):
     route_steps = [clean_step(s) for s in w_group[step_col].tolist() if clean_step(s)]
     if not route_steps:
@@ -2129,7 +2326,7 @@ def _ppt_reconstruct_prev_step(w_group, df_logs, wid, step_col, fco_col, cutoff_
     final_idx = min(probe_idx, len(route_steps) - 1)
     return (route_steps[final_idx], False)
 
-def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading_wafer=True):
+def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None, only_leading_wafer=False):
     tw_tz = datetime.timezone(datetime.timedelta(hours=8))
     now_tw = datetime.datetime.now(tw_tz).replace(tzinfo=None)
     today_date = now_tw.date()
@@ -2139,6 +2336,22 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
     else:
         cutoff_dt = datetime.datetime.combine(cutoff_date, datetime.time(23, 59, 59))
 
+    # 解析 Case Center 機況紀錄 (判定 UP / DACT)
+    case_down_map = {}
+    if df_case is not None and not df_case.empty:
+        tid_c = next((c for c in df_case.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        down_c = next((c for c in df_case.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+        rec_c = next((c for c in df_case.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        for _, cr in df_case.iterrows():
+            tk = str(cr.get(tid_c, "")).strip().upper()
+            if not tk:
+                continue
+            hd = str(cr.get(down_c, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
+            rc_txt = " / ".join([ln.strip() for ln in str(cr.get(rec_c, "")).splitlines() if ln.strip()])
+            case_down_map[tk] = {"had_downtime": hd, "note": rc_txt}
+
+    log_hold_map = build_log_hold_note_map(df_logs) if (df_logs is not None and not df_logs.empty) else {}
+
     wafer_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
     step_col = next((c for c in df_route.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
     shuttle_col = next((c for c in df_route.columns if "shuttle" in str(c).lower()), "Shuttle Name")
@@ -2146,6 +2359,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
     team_col = next((c for c in df_route.columns if "customer" in str(c).lower()), "Customer")
     fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
     desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
+    tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
+    hold_note_col = find_mother_record_col(df_route.columns) or "Hold Note"
     est_ship_col = find_est_ship_col(df_route.columns)
     tech_col = find_tech_col(df_route.columns)
 
@@ -2155,11 +2370,13 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
     )
     df_work = df_work.sort_values(by=["_lot_n", wafer_col])
 
-    shuttle_groups = {}
+    valid_shuttles = {}
+    team_map_per_shuttle = {}
     ksr_wip_list = []
     this_week_shipped_list = []
-    bank_wafer_names = []
-    curr_iy, curr_iw, _ = today_date.isocalendar()
+    this_week_kickoff_list = []
+    stalled_wafers_list = []
+    next_tool_watch = {}
 
     for wid, w_grp in df_work.groupby(wafer_col, sort=False):
         wid_s = str(wid).strip()
@@ -2172,19 +2389,25 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
             continue
 
         owner, team = "", ""
+        step1_fco_raw = ""
         for _, r in w_grp.iterrows():
             if clean_step(r.get(step_col, "")) == "1":
                 owner = str(r.get(owner_col, "")).strip()
                 team = str(r.get(team_col, "")).strip()
+                step1_fco_raw = str(r.get(fco_col, "")).strip()
                 break
         if not owner:
             owner = extract_first_non_empty(w_grp, owner_col)
         if not team:
             team = extract_first_non_empty(w_grp, team_col)
-        tech_str = extract_wafer_tech(w_grp, tech_col)
+        if not step1_fco_raw and not w_grp.empty:
+            step1_fco_raw = str(w_grp.iloc[0].get(fco_col, "")).strip()
 
-        is_15 = is_tsv15_wafer(tech_str, w_grp, step_col)
-        denom = 116 if is_15 else 92
+        kickoff_date_str = normalize_date_str(step1_fco_raw, allow_fallback_text=False)
+        tech_raw = extract_wafer_tech(w_grp, tech_col)
+        is_15 = is_tsv15_wafer(tech_raw, w_grp, step_col)
+        tech_disp_label = _ppt_format_tech_label(tech_raw, is_15)
+        denom = get_total_target_steps(tech_raw, w_grp, step_col)
 
         total_rows = len(w_grp)
         has_scrap, is_banked, wip_idx = False, False, total_rows
@@ -2202,14 +2425,12 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
                     break
 
         if is_banked:
-            bank_wafer_names.append(f"{shuttle}({wid_s})")
-            continue
-        if has_scrap:
             continue
 
-        is_shipped = (wip_idx == total_rows)
+        is_shipped = (wip_idx == total_rows and not has_scrap)
         last_row = w_grp.iloc[-1]
-        est_raw = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
+        raw_est_val = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
+        est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
 
         actual_ship_dt = None
         for rev_i in range(total_rows - 1, -1, -1):
@@ -2218,107 +2439,165 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
                 actual_ship_dt = dt_cand
                 break
 
-        shipped_this_week = False
-        if is_shipped and actual_ship_dt is not None:
-            siy, siw, _ = actual_ship_dt.date().isocalendar()
-            shipped_this_week = (siy == curr_iy and siw == curr_iw)
-
-        if is_shipped:
-            curr_step_str = clean_step(last_row.get(step_col, "")) or str(denom)
-            curr_num = denom
-            pct = 100
-            status_txt = "Dicing done"
-            fco_state = "DONE"
-        else:
-            act_row = w_grp.iloc[wip_idx]
-            curr_step_str = clean_step(act_row.get(step_col, "")) or str(wip_idx + 1)
-            curr_num = _ppt_step_to_int(curr_step_str)
-            pct = min(int((curr_num / float(denom)) * 100), 99)
-            fco_state = str(act_row.get(fco_col, "")).strip().upper()
-            desc_s = str(act_row.get(desc_col, "")).strip()
-            status_txt = f"HOLD: {desc_s}" if fco_state == "HOLD" else desc_s
+        # 判斷本週出貨 (比較基準日之後完成出貨)
+        shipped_this_week = bool(is_shipped and actual_ship_dt is not None and actual_ship_dt > cutoff_dt)
 
         prev_step_str, is_new_ko = _ppt_reconstruct_prev_step(w_grp, df_logs, wid_s, step_col, fco_col, cutoff_dt)
         prev_num = _ppt_step_to_int(prev_step_str)
-        delta_steps = max(0, curr_num - prev_num)
 
-        is_due_soon = False
-        if not is_shipped and est_raw:
-            est_dt = _ppt_parse_dt(est_raw)
-            if est_dt and (est_dt.date() - today_date).days < 7:
-                is_due_soon = True
+        # 判斷本週新下線 Kick-off
+        ko_dt = _ppt_parse_dt(step1_fco_raw)
+        if is_new_ko or (ko_dt is not None and ko_dt > cutoff_dt):
+            this_week_kickoff_list.append({"wid": wid_s, "shuttle": shuttle, "tech": tech_disp_label})
 
-        lot_lbl = _ppt_extract_lot_label(wid_s)
-        g_key = (shuttle, team)
-        if g_key not in shuttle_groups:
-            shuttle_groups[g_key] = {
-                "shuttle": shuttle,
-                "lot_lbl": lot_lbl,
-                "owner": owner,
-                "team": team,
-                "shipped_cnt": 0,
-                "wip_wafers": [],
-                "shipped_wafers": [],
-            }
         if is_shipped:
-            shuttle_groups[g_key]["shipped_cnt"] += 1
-            ship_mmdd_s = f"{actual_ship_dt.month}/{actual_ship_dt.day}已完成" if actual_ship_dt else f"{_ppt_format_mmdd(est_raw)}已完成"
-            shuttle_groups[g_key]["shipped_wafers"].append({
-                "wid": wid_s,
-                "short_id": _ppt_short_wafer_id(wid_s),
-                "step_disp": f"{curr_num}/{denom}",
-                "curr_step": curr_step_str,
-                "curr_num": curr_num,
-                "prev_step": prev_step_str,
-                "prev_num": prev_num,
-                "delta": delta_steps,
-                "is_new_ko": is_new_ko,
-                "status": status_txt,
-                "pct": 100,
-                "next_wk": "Done",
-                "ship_mmdd": ship_mmdd_s,
-                "is_shipped": True,
-                "shipped_this_week": shipped_this_week,
-                "is_due_soon": False,
-                "is_hold": False,
-            })
+            if shuttle not in valid_shuttles:
+                valid_shuttles[shuttle] = {"owner": owner, "teams": []}
+                team_map_per_shuttle[shuttle] = {}
+            if team not in team_map_per_shuttle[shuttle]:
+                t_obj = {"team_name": team, "wafers": [], "shipped_cnt": 0}
+                valid_shuttles[shuttle]["teams"].append(t_obj)
+                team_map_per_shuttle[shuttle][team] = t_obj
+            team_map_per_shuttle[shuttle][team]["shipped_cnt"] += 1
+
             if shipped_this_week:
+                sub_steps_sh = [clean_step(x) for x in w_grp[step_col] if "." in clean_step(x)]
+                is_15_eff_sh = is_15 and (len(sub_steps_sh) == 0)
                 this_week_shipped_list.append({
                     "shuttle": shuttle,
                     "wid": wid_s,
+                    "tech": tech_disp_label,
                     "prev_step": prev_step_str,
-                    "curr_step": curr_step_str,
-                    "delta": delta_steps,
+                    "curr_step": str(denom),
+                    "delta": max(0, denom - prev_num),
+                    "x_prev": _ppt_step_to_x_pos("1" if is_new_ko else prev_step_str, is_15_eff_sh),
                     "ship_mmdd": f"{actual_ship_dt.month}/{actual_ship_dt.day}" if actual_ship_dt else "",
                 })
+            continue
+
+        # 在製中 (WIP) 或 Scrap 晶圓
+        act_row = w_grp.iloc[wip_idx]
+        curr_step_str = clean_step(act_row.get(step_col, "")) or str(wip_idx + 1)
+        curr_num = _ppt_step_to_int(curr_step_str)
+        fco_state = str(act_row.get(fco_col, "")).strip().upper()
+        desc_s = str(act_row.get(desc_col, "")).strip()
+
+        if fco_state == "SCRP":
+            dot_rgb = (220, 53, 69)
+            status_disp = f"SCRAPPED: {desc_s}"
+        elif fco_state == "HOLD":
+            dot_rgb = (255, 193, 7)
+            status_disp = f"HOLD: {desc_s}"
         else:
-            sub_steps_w = [clean_step(x) for x in w_grp[step_col] if "." in clean_step(x)]
-            is_15_eff = is_15 and (len(sub_steps_w) == 0)
-            w_item = {
+            dot_rgb = (25, 135, 84)
+            status_disp = f"INPR: {desc_s}"
+
+        sub_steps_w = [clean_step(x) for x in w_grp[step_col] if "." in clean_step(x)]
+        has_sub_route = len(sub_steps_w) > 0
+        if "." in curr_step_str:
+            parts = curr_step_str.split(".")
+            cm_val = _ppt_step_to_int(parts[0])
+            cs_val = _ppt_step_to_int(parts[1])
+            sub_tot = sum(1 for s in w_grp[step_col] if str(s).strip().startswith(f"{cm_val}.")) or 24
+            pct = min(int((cm_val / 92.0) * 100), 99)
+            step_disp = f"{cm_val}/92 ({cs_val}/{sub_tot})"
+        elif has_sub_route:
+            pct = min(int((curr_num / 92.0) * 100), 99)
+            step_disp = f"{curr_num}/92"
+        else:
+            pct = min(int((curr_num / float(denom)) * 100), 99)
+            step_disp = f"{curr_num}/{denom}"
+
+        is_due_soon = False
+        if est_ship_str:
+            est_dt_obj = _ppt_parse_dt(est_ship_str)
+            if est_dt_obj and (est_dt_obj.date() - today_date).days < 7:
+                is_due_soon = True
+
+        delta_steps = max(0, curr_num - prev_num)
+        hold_reason = str(act_row.get(hold_note_col, "")).strip()
+        if not hold_reason:
+            hold_reason = log_hold_map.get((wid_s.upper(), curr_step_str), "")
+
+        # 超過一週未前進 (非本週新下線且步數前進為 0，且非報廢)
+        if not has_scrap and not is_new_ko and delta_steps == 0:
+            stalled_wafers_list.append({
                 "wid": wid_s,
-                "short_id": _ppt_short_wafer_id(wid_s),
-                "step_disp": f"{curr_num}/{denom}",
-                "curr_step": curr_step_str,
-                "curr_num": curr_num,
-                "prev_step": prev_step_str,
-                "prev_num": prev_num,
-                "delta": delta_steps,
-                "is_new_ko": is_new_ko,
-                "status": status_txt,
-                "pct": pct,
-                "next_wk": _ppt_suggest_next_week_stage(curr_step_str, is_15_eff, False),
-                "ship_mmdd": _ppt_format_mmdd(est_raw),
-                "is_shipped": False,
-                "is_due_soon": is_due_soon,
-                "is_hold": (fco_state == "HOLD"),
-                "is_15": is_15_eff,
                 "shuttle": shuttle,
-                "section": _ppt_get_section_name(curr_step_str, is_15_eff),
-                "x_curr": _ppt_step_to_x_pos(curr_step_str, is_15_eff),
-                "x_prev": _ppt_step_to_x_pos("1" if is_new_ko else prev_step_str, is_15_eff),
-            }
-            shuttle_groups[g_key]["wip_wafers"].append(w_item)
-            ksr_wip_list.append(w_item)
+                "step": curr_step_str,
+                "reason": hold_reason if hold_reason else ("HOLD 待處理" if fco_state == "HOLD" else "原因自行填寫"),
+                "has_reason": bool(hold_reason),
+            })
+
+        # 擷取目前站點與下一站機台 (供 Slide 2 下週需注意機況自動帶入)
+        if not has_scrap:
+            curr_tool_canon = _match_route_tool_to_canonical(act_row.get(tool_col, ""))
+            next_tool_canon = ""
+            for nxt_i in range(wip_idx + 1, total_rows):
+                cand_fco = str(w_grp.iloc[nxt_i].get(fco_col, "")).strip().upper()
+                if cand_fco == "SKIP":
+                    continue
+                nt = _match_route_tool_to_canonical(w_grp.iloc[nxt_i].get(tool_col, ""))
+                if nt and nt != curr_tool_canon:
+                    next_tool_canon = nt
+                    break
+            for watch_t, role_lbl in [(curr_tool_canon, "當站"), (next_tool_canon, "下一站")]:
+                if not watch_t:
+                    continue
+                c_info = case_down_map.get(watch_t.upper(), {})
+                st_code = "DACT" if c_info.get("had_downtime") else "UP"
+                if watch_t not in next_tool_watch:
+                    next_tool_watch[watch_t] = {
+                        "tool": watch_t,
+                        "state": st_code,
+                        "note": c_info.get("note", ""),
+                        "wafers": [],
+                        "roles": set(),
+                    }
+                if wid_s not in next_tool_watch[watch_t]["wafers"]:
+                    next_tool_watch[watch_t]["wafers"].append(wid_s)
+                next_tool_watch[watch_t]["roles"].add(role_lbl)
+
+        is_15_eff = is_15 and (not has_sub_route)
+        w_rec = {
+            "wid": wid_s,
+            "shuttle": shuttle,
+            "tech": tech_disp_label,
+            "kickoff_date": kickoff_date_str,
+            "est_ship_date": est_ship_str,
+            "step_disp": step_disp,
+            "curr_step": curr_step_str,
+            "curr_num": curr_num,
+            "prev_step": prev_step_str,
+            "prev_num": prev_num,
+            "delta": delta_steps,
+            "is_new_ko": is_new_ko,
+            "status_disp": status_disp,
+            "dot_rgb": dot_rgb,
+            "pct": pct,
+            "is_due_soon": is_due_soon,
+            "is_hold": (fco_state == "HOLD"),
+            "is_scrap": (fco_state == "SCRP"),
+            "is_15": is_15_eff,
+            "section": _ppt_get_section_name(curr_step_str, is_15_eff),
+            "x_curr": _ppt_step_to_x_pos(curr_step_str, is_15_eff),
+            "x_prev": _ppt_step_to_x_pos("1" if is_new_ko else prev_step_str, is_15_eff),
+        }
+
+        if shuttle not in valid_shuttles:
+            valid_shuttles[shuttle] = {"owner": owner, "teams": []}
+            team_map_per_shuttle[shuttle] = {}
+        elif not valid_shuttles[shuttle]["owner"] and owner:
+            valid_shuttles[shuttle]["owner"] = owner
+
+        if team not in team_map_per_shuttle[shuttle]:
+            t_obj = {"team_name": team, "wafers": [], "shipped_cnt": 0}
+            valid_shuttles[shuttle]["teams"].append(t_obj)
+            team_map_per_shuttle[shuttle][team] = t_obj
+
+        if not has_scrap:
+            team_map_per_shuttle[shuttle][team]["wafers"].append(w_rec)
+            ksr_wip_list.append(w_rec)
 
     prs = Presentation()
     prs.slide_width = Inches(13.333)
@@ -2326,213 +2605,328 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
     blank_layout = prs.slide_layouts[6]
 
     # =====================================================================
-    # Slide 1: CMOS Active Interposer Status (對齊範本單層 10 欄表頭與欄位寬度)
+    # Slide 1: CMOS Active Interposer Status (完全對齊 Overview 11 欄表格與下方雙欄重點摘要)
     # =====================================================================
     s1 = prs.slides.add_slide(blank_layout)
+    _ppt_add_tsri_logo(s1)
 
-    leg1 = s1.shapes.add_textbox(Inches(0.15), Inches(0.08), Inches(2.4), Inches(0.82))
+    leg1 = s1.shapes.add_textbox(Inches(0.08), Inches(0.06), Inches(2.2), Inches(0.92))
     tf_l1 = leg1.text_frame
     tf_l1.margin_left = tf_l1.margin_top = 0
     for idx, (l_txt, l_col) in enumerate([
-        ("■ 綠: Normal Run", (0, 153, 68)),
-        ("■ 紫: Hold Wafer", (146, 39, 143)),
-        ("■ 紅: Super Hot Run", (192, 0, 0)),
+        ("綠: Normal Run", (0, 153, 68)),
+        ("紫: Hold Wafer", (146, 39, 143)),
+        ("紅: Super Hot Run", (220, 0, 0)),
     ]):
         p = tf_l1.paragraphs[0] if idx == 0 else tf_l1.add_paragraph()
+        p.space_after = Pt(2)
         r = p.add_run()
         r.text = l_txt
         r.font.name = "Microsoft JhengHei"
-        r.font.size = Pt(10.5)
+        r.font.size = Pt(11)
         r.font.bold = True
         r.font.color.rgb = RGBColor(*l_col)
 
-    tb_t1 = s1.shapes.add_textbox(Inches(3.23), Inches(0.22), Inches(6.88), Inches(0.60))
+    tb_t1 = s1.shapes.add_textbox(Inches(2.80), Inches(0.20), Inches(7.73), Inches(0.65))
     p_t1 = tb_t1.text_frame.paragraphs[0]
     p_t1.alignment = PP_ALIGN.CENTER
     r_t1 = p_t1.add_run()
     r_t1.text = "CMOS Active Interposer Status"
-    r_t1.font.name = "Microsoft JhengHei"
-    r_t1.font.size = Pt(26)
+    r_t1.font.name = "Arial"
+    r_t1.font.size = Pt(28)
     r_t1.font.bold = True
-    r_t1.font.color.rgb = RGBColor(179, 0, 0)
+    r_t1.font.color.rgb = RGBColor(192, 0, 0)
 
-    div1 = s1.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.15), Inches(0.92), Inches(13.18), Inches(0.92))
-    div1.line.color.rgb = RGBColor(184, 134, 11)
-    div1.line.width = Pt(2.5)
+    # 整理 Slide 1 欲顯示的 Shuttle / Team / Wafers 階層結構
+    s1_shuttle_blocks = []
+    for sh_name, s_data in valid_shuttles.items():
+        team_blocks = []
+        for t_data in s_data["teams"]:
+            w_list_t = t_data["wafers"]
+            if not w_list_t:
+                continue
+            if only_leading_wafer:
+                w_sorted = sorted(w_list_t, key=lambda x: x["curr_num"], reverse=True)
+                chosen_w = [w_sorted[0]]
+            else:
+                chosen_w = w_list_t
+            team_blocks.append({
+                "team_name": t_data["team_name"],
+                "shipped_cnt": t_data["shipped_cnt"],
+                "wafers": chosen_w,
+            })
+        if team_blocks:
+            s1_shuttle_blocks.append({
+                "shuttle": sh_name,
+                "owner": s_data["owner"],
+                "teams": team_blocks,
+                "row_count": sum(len(tb["wafers"]) for tb in team_blocks),
+            })
 
-    slide1_groups = []
-    for _, g_info in shuttle_groups.items():
-        wips = sorted(g_info["wip_wafers"], key=lambda x: x["curr_num"], reverse=True)
-        if wips:
-            chosen = [wips[0]] if only_leading_wafer else wips
-            slide1_groups.append((g_info, chosen))
-        else:
-            recent_sh = [sw for sw in g_info["shipped_wafers"] if sw.get("shipped_this_week")]
-            if recent_sh:
-                slide1_groups.append((g_info, [recent_sh[-1]]))
-
-    total_data_rows = sum(len(rows) for _, rows in slide1_groups)
+    total_data_rows = sum(b["row_count"] for b in s1_shuttle_blocks)
     n_rows = 1 + max(total_data_rows, 1)
-    n_cols = 10
+    n_cols = 11
 
-    # 依範本真實欄寬配置 [1.32, 0.87, 2.05, 0.72, 0.88, 2.02, 2.06, 1.09, 1.15, 0.87] (總寬 13.03 吋)
-    col_widths = [1.32, 0.87, 2.05, 0.72, 0.88, 2.02, 2.06, 1.09, 1.15, 0.87]
-    row_h = min(0.54, max(0.34, 4.7 / float(n_rows)))
-    tbl_shape = s1.shapes.add_table(n_rows, n_cols, Inches(0.15), Inches(1.02), Inches(sum(col_widths)), Inches(row_h * n_rows))
+    # 11 欄真實比例寬度 (總寬 13.14 吋，左右留白 0.10 吋)
+    col_widths = [1.12, 0.68, 2.55, 0.56, 1.00, 1.15, 0.96, 0.96, 0.72, 2.22, 1.22]
+    tbl_left = 0.10
+    tbl_top = 1.10
+    max_tbl_h = 3.15
+    row_h = min(0.35, max(0.24, max_tbl_h / float(n_rows)))
+
+    tbl_shape = s1.shapes.add_table(
+        n_rows,
+        n_cols,
+        Inches(tbl_left),
+        Inches(tbl_top),
+        Inches(sum(col_widths)),
+        Inches(row_h * n_rows),
+    )
     table = tbl_shape.table
 
     tbl_pr = table._tbl.tblPr
     style_id_el = tbl_pr.find(qn("a:tableStyleId"))
     if style_id_el is not None:
-        style_id_el.text = "{5940675A-B579-460E-94D1-54222C63F5DA}"
+        tbl_pr.remove(style_id_el)
 
     for c_i, w_in in enumerate(col_widths):
         table.columns[c_i].width = Inches(w_in)
+    for r_i in range(n_rows):
+        table.rows[r_i].height = Inches(row_h)
 
     headers_s1 = [
-        "Lot ID",
+        "Shuttle Name",
         "Owner",
-        "團隊 (or split test)",
-        "ID",
+        "團隊",
+        "已出貨",
+        "ID (Wafer)",
+        "Tech.",
+        "下線日期",
+        "預計出貨日",
         "Step",
         "Status",
-        "目前龍頭Wafer進度條" if only_leading_wafer else "Wafer進度條",
-        "下週進度",
-        "預估出貨日",
-        "已完成",
+        "進度條",
     ]
     for c_i, h_txt in enumerate(headers_s1):
         c_obj = table.cell(0, c_i)
         c_obj.fill.solid()
-        c_obj.fill.fore_color.rgb = RGBColor(242, 244, 247)
-        _ppt_set_cell_text(c_obj, h_txt, font_size=10.5, bold=True, color=(52, 58, 64))
+        c_obj.fill.fore_color.rgb = RGBColor(248, 249, 250)
+        _ppt_set_cell_border(c_obj, "DEE2E6")
+        h_align = PP_ALIGN.CENTER if c_i == 3 else PP_ALIGN.LEFT
+        _ppt_set_cell_text(c_obj, h_txt, font_size=8.5, bold=True, color=(73, 80, 87), align=h_align)
 
-    if not slide1_groups:
-        table.cell(1, 0).merge(table.cell(1, 9))
-        _ppt_set_cell_text(table.cell(1, 0), "目前無在製中或本週新出貨晶圓", font_size=11)
+    prog_col_left = tbl_left + sum(col_widths[:10])
+    prog_col_w = col_widths[10]
+    progress_bars_to_draw = []
+
+    if not s1_shuttle_blocks:
+        for cc in range(n_cols):
+            table.cell(1, cc).fill.solid()
+            table.cell(1, cc).fill.fore_color.rgb = RGBColor(255, 255, 255)
+            _ppt_set_cell_border(table.cell(1, cc), "DEE2E6")
+        table.cell(1, 0).merge(table.cell(1, n_cols - 1))
+        _ppt_set_cell_text(table.cell(1, 0), "目前產線上無在製中 (INPR) 的晶圓", font_size=10, align=PP_ALIGN.CENTER)
     else:
         curr_r = 1
-        for g_info, w_rows in slide1_groups:
-            span = len(w_rows)
-            if span > 1:
-                for mc in [0, 1, 2, 9]:
-                    table.cell(curr_r, mc).merge(table.cell(curr_r + span - 1, mc))
+        for sh_blk in s1_shuttle_blocks:
+            sh_span = sh_blk["row_count"]
+            sh_start_r = curr_r
 
-            lot_title = f"{g_info['shuttle']}\n({g_info['lot_lbl']})" if g_info["lot_lbl"] else g_info["shuttle"]
-            ship_cnt_disp = str(g_info["shipped_cnt"]) if g_info["shipped_cnt"] > 0 else "N"
+            for tb in sh_blk["teams"]:
+                t_span = len(tb["wafers"])
+                t_start_r = curr_r
 
-            for mc in [0, 1, 2, 9]:
-                table.cell(curr_r, mc).fill.solid()
-                table.cell(curr_r, mc).fill.fore_color.rgb = RGBColor(255, 255, 255)
+                for w_rec in tb["wafers"]:
+                    rr = curr_r
+                    is_due = w_rec.get("is_due_soon", False)
+                    is_hld = w_rec.get("is_hold", False)
+                    row_bg = (255, 243, 205) if is_due else ((248, 215, 218) if is_hld else (255, 255, 255))
 
-            _ppt_set_cell_text(table.cell(curr_r, 0), lot_title, font_size=10, bold=True, color=(13, 110, 253))
-            _ppt_set_cell_text(table.cell(curr_r, 1), g_info["owner"], font_size=10)
-            _ppt_set_cell_text(table.cell(curr_r, 2), g_info["team"], font_size=9.5)
+                    for cc in range(n_cols):
+                        c_cell = table.cell(rr, cc)
+                        c_cell.fill.solid()
+                        if cc <= 3 or cc == 10:
+                            c_cell.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                        else:
+                            c_cell.fill.fore_color.rgb = RGBColor(*row_bg)
+                        _ppt_set_cell_border(c_cell, "DEE2E6")
+
+                    _ppt_set_cell_text(table.cell(rr, 4), w_rec["wid"], font_size=8.2, bold=is_due)
+                    _ppt_set_cell_text(table.cell(rr, 5), w_rec["tech"], font_size=8.2, bold=is_due)
+                    _ppt_set_cell_text(table.cell(rr, 6), w_rec["kickoff_date"], font_size=8.2, bold=is_due)
+                    _ppt_set_cell_text(table.cell(rr, 7), w_rec["est_ship_date"], font_size=8.2, bold=is_due)
+                    _ppt_set_cell_text(table.cell(rr, 8), w_rec["step_disp"], font_size=8.2, bold=is_due)
+                    _ppt_set_status_cell(table.cell(rr, 9), w_rec["dot_rgb"], w_rec["status_disp"], bold=(is_due or is_hld))
+                    _ppt_set_cell_text(
+                        table.cell(rr, 10),
+                        f"{w_rec['pct']}%",
+                        font_size=8.0,
+                        bold=False,
+                        color=(33, 37, 41),
+                        align=PP_ALIGN.RIGHT,
+                    )
+                    progress_bars_to_draw.append((rr, w_rec["pct"]))
+                    curr_r += 1
+
+                if t_span > 1:
+                    table.cell(t_start_r, 2).merge(table.cell(t_start_r + t_span - 1, 2))
+                    table.cell(t_start_r, 3).merge(table.cell(t_start_r + t_span - 1, 3))
+
+                _ppt_set_cell_text(table.cell(t_start_r, 2), tb["team_name"], font_size=8.2, align=PP_ALIGN.CENTER)
+                _ppt_set_cell_text(
+                    table.cell(t_start_r, 3),
+                    str(tb["shipped_cnt"]),
+                    font_size=8.5,
+                    bold=True,
+                    color=(13, 110, 253),
+                    align=PP_ALIGN.CENTER,
+                )
+
+            if sh_span > 1:
+                table.cell(sh_start_r, 0).merge(table.cell(sh_start_r + sh_span - 1, 0))
+                table.cell(sh_start_r, 1).merge(table.cell(sh_start_r + sh_span - 1, 1))
+
             _ppt_set_cell_text(
-                table.cell(curr_r, 9),
-                ship_cnt_disp,
-                font_size=10,
+                table.cell(sh_start_r, 0),
+                sh_blk["shuttle"],
+                font_size=8.5,
                 bold=True,
-                color=(13, 110, 253) if g_info["shipped_cnt"] > 0 else (108, 117, 125),
+                color=(13, 110, 253),
+                align=PP_ALIGN.CENTER,
+            )
+            _ppt_set_cell_text(
+                table.cell(sh_start_r, 1),
+                sh_blk["owner"],
+                font_size=8.5,
+                align=PP_ALIGN.CENTER,
             )
 
-            for sub_i, wr in enumerate(w_rows):
-                rr = curr_r + sub_i
-                bg_rgb = (255, 243, 205) if wr.get("is_due_soon") else ((248, 215, 218) if wr.get("is_hold") else (255, 255, 255))
-                for cc in range(3, 9):
-                    table.cell(rr, cc).fill.solid()
-                    table.cell(rr, cc).fill.fore_color.rgb = RGBColor(*bg_rgb)
+    # 在「進度條」欄位疊加圓角向量進度條 (與網頁版 Wafer Overview 視覺一致且可自由編輯)
+    bar_track_w = max(0.55, prog_col_w - 0.46)
+    bar_track_h = min(0.12, row_h * 0.42)
+    bar_x0 = prog_col_left + 0.06
+    for rr_idx, pct_val in progress_bars_to_draw:
+        row_center_y = tbl_top + (rr_idx + 0.5) * row_h
+        bar_y0 = row_center_y - bar_track_h / 2.0
 
-                adv_tag = f"\n(+{wr['delta']})" if wr.get("delta", 0) > 0 else ("\n(New)" if wr.get("is_new_ko") else "")
-                _ppt_set_cell_text(table.cell(rr, 3), wr["short_id"], font_size=10, bold=wr.get("is_due_soon", False))
-                _ppt_set_cell_text(table.cell(rr, 4), f"{wr['step_disp']}{adv_tag}", font_size=9.5, bold=True)
-                _ppt_set_cell_text(
-                    table.cell(rr, 5),
-                    wr["status"],
-                    font_size=9.5,
-                    bold=wr.get("is_hold", False),
-                    color=(146, 39, 143) if wr.get("is_hold") else (33, 37, 41),
-                    align=PP_ALIGN.LEFT,
-                )
-                _ppt_set_progress_cell(table.cell(rr, 6), wr["pct"], is_done=wr.get("is_shipped", False))
-                _ppt_set_cell_text(table.cell(rr, 7), wr["next_wk"], font_size=9.5, bold=True, color=(11, 114, 133))
-                _ppt_set_cell_text(
-                    table.cell(rr, 8),
-                    wr["ship_mmdd"],
-                    font_size=10,
-                    bold=(wr.get("is_due_soon", False) or wr.get("is_shipped", False)),
-                    color=(13, 110, 253) if wr.get("is_shipped", False) else (33, 37, 41),
-                )
+        bg_bar = s1.shapes.add_shape(
+            MSO_SHAPE.ROUNDED_RECTANGLE,
+            Inches(bar_x0),
+            Inches(bar_y0),
+            Inches(bar_track_w),
+            Inches(bar_track_h),
+        )
+        bg_bar.adjustments[0] = 0.25
+        bg_bar.fill.solid()
+        bg_bar.fill.fore_color.rgb = RGBColor(233, 236, 239)
+        bg_bar.line.fill.background()
 
-            curr_r += span
+        if pct_val > 0:
+            fg_w = max(0.05, bar_track_w * (pct_val / 100.0))
+            fg_bar = s1.shapes.add_shape(
+                MSO_SHAPE.ROUNDED_RECTANGLE,
+                Inches(bar_x0),
+                Inches(bar_y0),
+                Inches(fg_w),
+                Inches(bar_track_h),
+            )
+            fg_bar.adjustments[0] = 0.25
+            fg_bar.fill.solid()
+            fg_bar.fill.fore_color.rgb = RGBColor(40, 167, 69)
+            fg_bar.line.fill.background()
 
-    note_y = min(6.15, 1.08 + row_h * n_rows + 0.16)
-    tb_note = s1.shapes.add_textbox(Inches(0.15), Inches(note_y), Inches(12.8), Inches(7.35 - note_y))
-    tf_n = tb_note.text_frame
-    tf_n.word_wrap = True
-    bank_summary = "、".join(bank_wafer_names[:8]) + (" ..." if len(bank_wafer_names) > 8 else "") if bank_wafer_names else "無待下線 Bank 晶圓"
-    due_lots = [f"{w['shuttle']}({w['short_id']} 預估 {w['ship_mmdd']})" for w in ksr_wip_list if w.get("is_due_soon")]
-    next_wk_summary = "、".join(due_lots) if due_lots else "依各站排程持續推進（可雙擊此文字框編輯補充）"
+    # Slide 1 下方雙欄文字摘要區 (左欄: Ship / Kick-off / Next Week；右欄: 超過一週末前進)
+    bottom_y_s1 = max(4.35, min(5.45, tbl_top + row_h * n_rows + 0.18))
 
-    for idx, (prefix, body) in enumerate([
-        ("Kick-off (Burn in T-Pad): ", bank_summary),
-        ("Next Week: ", next_wk_summary),
-    ]):
-        p = tf_n.paragraphs[0] if idx == 0 else tf_n.add_paragraph()
-        r1 = p.add_run()
-        r1.text = prefix
-        r1.font.name = "Microsoft JhengHei"
-        r1.font.size = Pt(11.5)
-        r1.font.bold = True
-        r1.font.color.rgb = RGBColor(179, 0, 0) if idx == 1 else RGBColor(33, 37, 41)
+    # 左下文字框
+    tb_s1_left = s1.shapes.add_textbox(Inches(0.12), Inches(bottom_y_s1), Inches(5.45), Inches(7.35 - bottom_y_s1))
+    tf_s1_l = tb_s1_left.text_frame
+    tf_s1_l.word_wrap = True
 
-        r2 = p.add_run()
-        r2.text = body
-        r2.font.name = "Microsoft JhengHei"
-        r2.font.size = Pt(11.5)
-        r2.font.color.rgb = RGBColor(52, 58, 64)
+    _ppt_add_bullet_header(tf_s1_l, True, "Ship:")
+    ship_by_tech = {"TSV1.5": [], "TSV1.5 + TSV2.0": []}
+    for sw in this_week_shipped_list:
+        ship_by_tech.setdefault(sw["tech"], []).append(f"{sw['shuttle']} ({sw['wid']})")
+    for t_cat in ["TSV1.5", "TSV1.5 + TSV2.0"]:
+        items_s = ship_by_tech.get(t_cat, [])
+        val_s = "、".join(items_s) if items_s else "NA"
+        _ppt_add_sub_line(tf_s1_l, f"{t_cat}  ➔  {val_s}", color=(0, 0, 0))
+    for extra_t, extra_items in ship_by_tech.items():
+        if extra_t not in ["TSV1.5", "TSV1.5 + TSV2.0"] and extra_items:
+            _ppt_add_sub_line(tf_s1_l, f"{extra_t}  ➔  {'、'.join(extra_items)}", color=(0, 0, 0))
+
+    _ppt_add_bullet_header(tf_s1_l, False, "Kick-off:")
+    ko_by_tech = {}
+    for kw in this_week_kickoff_list:
+        ko_by_tech.setdefault(kw["tech"], []).append(f"{kw['shuttle']} ({kw['wid']})")
+    if ko_by_tech:
+        for kt, k_items in ko_by_tech.items():
+            _ppt_add_sub_line(tf_s1_l, f"{kt}  ➔  {'、'.join(k_items)}", color=(0, 0, 0))
+    else:
+        _ppt_add_sub_line(tf_s1_l, "TSV1.5 + TSV2.0  ➔  NA", color=(0, 0, 0))
+
+    _ppt_add_bullet_header(tf_s1_l, False, "Next Week:")
+    _ppt_add_sub_line(tf_s1_l, "自行填寫", color=(150, 150, 150))
+
+    # 右下文字框 (超過一週末前進)
+    tb_s1_right = s1.shapes.add_textbox(Inches(5.75), Inches(bottom_y_s1), Inches(7.35), Inches(7.35 - bottom_y_s1))
+    tf_s1_r = tb_s1_right.text_frame
+    tf_s1_r.word_wrap = True
+    _ppt_add_bullet_header(tf_s1_r, True, "超過一週末前進:")
+    if stalled_wafers_list:
+        for st_w in stalled_wafers_list[:8]:
+            c_rgb = (146, 39, 143) if st_w["has_reason"] else (80, 80, 80)
+            _ppt_add_sub_line(
+                tf_s1_r,
+                f"{st_w['wid']} (Step {st_w['step']}) — {st_w['reason']}",
+                color=c_rgb,
+            )
+    else:
+        _ppt_add_sub_line(tf_s1_r, "NA", color=(150, 150, 150))
 
     # =====================================================================
-    # Slide 2: Wafer in Process by Stage (含上週 ➔ 本週進度前進軌跡與深色站點卡片)
+    # Slide 2: Wafer in Process by Stage (含前後週比較、本週出貨標示、下方雙欄摘要)
     # =====================================================================
     s2 = prs.slides.add_slide(blank_layout)
+    _ppt_add_tsri_logo(s2)
 
-    leg2 = s2.shapes.add_textbox(Inches(0.15), Inches(0.06), Inches(3.6), Inches(0.88))
+    leg2 = s2.shapes.add_textbox(Inches(0.08), Inches(0.04), Inches(3.3), Inches(1.00))
     tf_l2 = leg2.text_frame
     tf_l2.margin_left = tf_l2.margin_top = 0
     for idx, (l_txt, l_col) in enumerate([
-        ("■ 綠: Normal Run", (0, 153, 68)),
-        ("■ 紫: Hold Wafer", (146, 39, 143)),
-        (f"➔ 藍箭頭: 上週({cutoff_dt.strftime('%m/%d')}) ➔ 本週進度前進", (13, 110, 253)),
-        ("■ 紅: DACT Tool & Impact區間 or 報廢", (217, 83, 79)),
+        ("綠: Normal Run", (0, 153, 68)),
+        ("紫: Hold Wafer", (146, 39, 143)),
+        ("藍: Action Wafer", (0, 0, 238)),
+        ("紅: DACT Tool & Impact區間 or 報廢", (220, 0, 0)),
     ]):
         p = tf_l2.paragraphs[0] if idx == 0 else tf_l2.add_paragraph()
+        p.space_after = Pt(1.5)
         r = p.add_run()
         r.text = l_txt
         r.font.name = "Microsoft JhengHei"
-        r.font.size = Pt(9.5)
+        r.font.size = Pt(10)
         r.font.bold = True
         r.font.color.rgb = RGBColor(*l_col)
 
-    tb_t2 = s2.shapes.add_textbox(Inches(3.23), Inches(0.22), Inches(6.88), Inches(0.60))
+    tb_t2 = s2.shapes.add_textbox(Inches(2.80), Inches(0.20), Inches(7.73), Inches(0.65))
     p_t2 = tb_t2.text_frame.paragraphs[0]
     p_t2.alignment = PP_ALIGN.CENTER
     r_t2 = p_t2.add_run()
     r_t2.text = "Wafer in Process by Stage"
-    r_t2.font.name = "Microsoft JhengHei"
-    r_t2.font.size = Pt(26)
+    r_t2.font.name = "Arial"
+    r_t2.font.size = Pt(28)
     r_t2.font.bold = True
-    r_t2.font.color.rgb = RGBColor(179, 0, 0)
+    r_t2.font.color.rgb = RGBColor(192, 0, 0)
 
-    div2 = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.15), Inches(0.95), Inches(13.18), Inches(0.95))
+    div2 = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.06), Inches(13.333), Inches(1.06))
     div2.line.color.rgb = RGBColor(184, 134, 11)
-    div2.line.width = Pt(2.5)
+    div2.line.width = Pt(2.8)
 
-    c_left = 0.45
-    c_right = 12.30
+    c_left = 0.40
+    c_right = 12.42
     c_span = c_right - c_left
-    sec_y = 1.40
-    axis_y = 3.92
+    sec_y = 1.78
+    axis_y = 4.10
 
     def to_in_x(vx):
         return c_left + (vx / 100.0) * c_span
@@ -2560,7 +2954,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
     for w in ksr_wip_list:
         k = (w["curr_step"], w["section"])
         if k not in step_groups:
-            step_groups[k] = {"step": w["curr_step"], "section": w["section"], "x_pos": w["x_curr"], "items": [], "desc": w["status"]}
+            step_groups[k] = {"step": w["curr_step"], "section": w["section"], "x_pos": w["x_curr"], "items": []}
         step_groups[k]["items"].append(w)
 
     sorted_bars = sorted(step_groups.values(), key=lambda g: g["x_pos"])
@@ -2571,16 +2965,22 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
             sorted_bars[idx_b]["draw_x"] = sorted_bars[idx_b - 1]["draw_x"] + 0.18
 
     active_xs = [b["draw_x"] for b in sorted_bars]
+    if this_week_shipped_list:
+        active_xs.append(c_right + 0.14)
 
     for b_lbl, b_vx in b_ticks:
         bx = to_in_x(b_vx)
-        vline = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(1.06), Inches(bx), Inches(4.25))
-        vline.line.color.rgb = RGBColor(210, 214, 218)
+        vline = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(1.36), Inches(bx), Inches(4.56))
+        vline.line.color.rgb = RGBColor(216, 220, 224)
         vline.line.width = Pt(1.2)
         vline.line.dash_style = MSO_LINE_DASH_STYLE.DASH
 
-        if all(abs(bx - ax) > 0.24 for ax in active_xs):
-            tb_b = s2.shapes.add_textbox(Inches(bx - 0.25), Inches(axis_y + 0.04), Inches(0.50), Inches(0.24))
+        if all(abs(bx - ax) > 0.22 for ax in active_xs):
+            tick_b = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(axis_y - 0.06), Inches(bx), Inches(axis_y + 0.06))
+            tick_b.line.color.rgb = RGBColor(150, 150, 150)
+            tick_b.line.width = Pt(1.1)
+
+            tb_b = s2.shapes.add_textbox(Inches(bx - 0.25), Inches(axis_y + 0.06), Inches(0.50), Inches(0.24))
             pb = tb_b.text_frame.paragraphs[0]
             pb.alignment = PP_ALIGN.CENTER
             rb = pb.add_run()
@@ -2597,23 +2997,22 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
         sline.line.width = Pt(1.3)
         _ppt_add_arrow_ends(sline.line, head=True, tail=True)
 
-        tb_sec = s2.shapes.add_textbox(Inches(sx1), Inches(sec_y - 0.30), Inches(sx2 - sx1), Inches(0.26))
+        tb_sec = s2.shapes.add_textbox(Inches(sx1), Inches(sec_y - 0.28), Inches(sx2 - sx1), Inches(0.25))
         ps = tb_sec.text_frame.paragraphs[0]
         ps.alignment = PP_ALIGN.CENTER
         rs = ps.add_run()
         rs.text = sec_name
         rs.font.name = "Arial"
         rs.font.size = Pt(10.5)
-        rs.font.bold = True
         rs.font.color.rgb = RGBColor(110, 110, 110)
 
-    x_axis = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(c_left - 0.12), Inches(axis_y), Inches(c_right + 0.22), Inches(axis_y))
+    x_axis = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(c_left - 0.16), Inches(axis_y), Inches(c_right + 0.26), Inches(axis_y))
     x_axis.line.color.rgb = RGBColor(0, 0, 0)
     x_axis.line.width = Pt(1.8)
     _ppt_add_arrow_ends(x_axis.line, head=False, tail=True)
 
-    for lbl_txt, dy in [("片數", -0.28), ("Step", 0.04)]:
-        tb_ax = s2.shapes.add_textbox(Inches(c_right + 0.25), Inches(axis_y + dy), Inches(0.65), Inches(0.25))
+    for lbl_txt, dy in [("片數", -0.28), ("Step", 0.05)]:
+        tb_ax = s2.shapes.add_textbox(Inches(c_right + 0.28), Inches(axis_y + dy), Inches(0.60), Inches(0.25))
         r_ax = tb_ax.text_frame.paragraphs[0].add_run()
         r_ax.text = lbl_txt
         r_ax.font.name = "Microsoft JhengHei"
@@ -2621,9 +3020,9 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
         r_ax.font.bold = True
         r_ax.font.color.rgb = RGBColor(0, 0, 0)
 
-    max_bar_cnt = max([len(b["items"]) for b in sorted_bars] + [4])
-    unit_bar_h = 1.15 / float(max_bar_cnt)
-    bar_w_in = 0.13
+    max_bar_cnt = max([len(b["items"]) for b in sorted_bars] + [len(this_week_shipped_list), 4])
+    unit_bar_h = 1.45 / float(max_bar_cnt)
+    bar_w_in = 0.12
     last_lbl_x = -99.0
 
     for b in sorted_bars:
@@ -2660,13 +3059,20 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
         rc.font.bold = True
         rc.font.color.rgb = RGBColor(0, 0, 0)
 
-        tier_dy = 0.04 if (bx - last_lbl_x >= 0.28) else 0.22
-        if tier_dy == 0.04:
+        tier_dy = 0.06 if (bx - last_lbl_x >= 0.28) else 0.26
+        if tier_dy == 0.06:
             last_lbl_x = bx
+            tick = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(axis_y), Inches(bx), Inches(axis_y + 0.06))
+            tick.line.color.rgb = RGBColor(0, 0, 0)
+            tick.line.width = Pt(1.3)
         else:
-            tick = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(axis_y), Inches(bx), Inches(axis_y + 0.21))
+            tick = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(axis_y), Inches(bx), Inches(axis_y + 0.23))
             tick.line.color.rgb = RGBColor(85, 85, 85)
             tick.line.width = Pt(1.0)
+            dot_t = s2.shapes.add_shape(MSO_SHAPE.OVAL, Inches(bx - 0.02), Inches(axis_y + 0.22), Inches(0.04), Inches(0.04))
+            dot_t.fill.solid()
+            dot_t.fill.fore_color.rgb = RGBColor(85, 85, 85)
+            dot_t.line.fill.background()
 
         lbl_step_s = f"T{b['step'].split('.')[1]}" if "." in str(b["step"]) else str(b["step"])
         tb_st = s2.shapes.add_textbox(Inches(bx - 0.24), Inches(axis_y + tier_dy), Inches(0.48), Inches(0.24))
@@ -2679,42 +3085,98 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
         rst.font.bold = True
         rst.font.color.rgb = RGBColor(0, 0, 0)
 
-    # 繪製上週 ➔ 本週進度前進軌跡箭頭
+    # 若本週有完成出貨晶圓，於數線最右端 (Step 116 右側) 畫出藍色長條圖與前進箭頭！
+    ship_bar_x = c_right + 0.13
+    if this_week_shipped_list:
+        sh_cnt = len(this_week_shipped_list)
+        sh_bar_h = sh_cnt * unit_bar_h
+        sh_rect = s2.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE,
+            Inches(ship_bar_x - bar_w_in / 2.0),
+            Inches(axis_y - sh_bar_h),
+            Inches(bar_w_in),
+            Inches(sh_bar_h),
+        )
+        sh_rect.fill.solid()
+        sh_rect.fill.fore_color.rgb = RGBColor(0, 0, 238)
+        sh_rect.line.color.rgb = RGBColor(0, 0, 0)
+        sh_rect.line.width = Pt(1.0)
+
+        tb_sh_c = s2.shapes.add_textbox(Inches(ship_bar_x - 0.24), Inches(axis_y - sh_bar_h - 0.25), Inches(0.48), Inches(0.24))
+        psc = tb_sh_c.text_frame.paragraphs[0]
+        psc.alignment = PP_ALIGN.CENTER
+        rsc = psc.add_run()
+        rsc.text = str(sh_cnt)
+        rsc.font.name = "Arial"
+        rsc.font.size = Pt(10.5)
+        rsc.font.bold = True
+        rsc.font.color.rgb = RGBColor(0, 0, 238)
+
+        tb_sh_l = s2.shapes.add_textbox(Inches(ship_bar_x - 0.35), Inches(axis_y + 0.24), Inches(0.70), Inches(0.24))
+        psl = tb_sh_l.text_frame.paragraphs[0]
+        psl.alignment = PP_ALIGN.CENTER
+        rsl = psl.add_run()
+        rsl.text = "Ship"
+        rsl.font.name = "Arial"
+        rsl.font.size = Pt(9.5)
+        rsl.font.bold = True
+        rsl.font.color.rgb = RGBColor(0, 0, 238)
+
+    # 繪製前後週比較前進軌跡 (包含在製推進 + 本週完成出貨軌跡)
     prog_tracks = {}
     for w in ksr_wip_list:
         if w.get("delta", 0) > 0 or w.get("is_new_ko"):
-            tk = (w["prev_step"] if not w["is_new_ko"] else "New", w["curr_step"])
+            tk = ("WIP", w["prev_step"] if not w["is_new_ko"] else "New", w["curr_step"])
             if tk not in prog_tracks:
                 prog_tracks[tk] = {
                     "x1": to_in_x(w["x_prev"]),
                     "x2": to_in_x(w["x_curr"]),
-                    "p_lbl": "New" if w["is_new_ko"] else w["prev_step"],
-                    "c_lbl": w["curr_step"],
-                    "lots": [],
+                    "p_lbl": "Kick-off" if w["is_new_ko"] else f"S{w['prev_step']}",
+                    "c_lbl": f"S{w['curr_step']}",
+                    "wids": [],
+                    "is_ship": False,
                 }
-            lot_short = _ppt_extract_lot_label(w["wid"]).replace(" ", "") or w["short_id"]
-            if lot_short not in prog_tracks[tk]["lots"]:
-                prog_tracks[tk]["lots"].append(lot_short)
+            if w["wid"] not in prog_tracks[tk]["wids"]:
+                prog_tracks[tk]["wids"].append(w["wid"])
+
+    for sw in this_week_shipped_list:
+        tk = ("SHIP", sw["prev_step"], "Ship")
+        if tk not in prog_tracks:
+            prog_tracks[tk] = {
+                "x1": to_in_x(sw["x_prev"]),
+                "x2": ship_bar_x,
+                "p_lbl": f"S{sw['prev_step']}",
+                "c_lbl": "Ship",
+                "wids": [],
+                "is_ship": True,
+            }
+        if sw["wid"] not in prog_tracks[tk]["wids"]:
+            prog_tracks[tk]["wids"].append(sw["wid"])
 
     for idx_tr, tr in enumerate(list(prog_tracks.values())[:6]):
-        lane_y = 1.68 + (idx_tr % 4) * 0.22
+        lane_y = 2.02 + (idx_tr % 4) * 0.26
         x1_in = tr["x1"]
-        x2_in = max(tr["x2"], x1_in + 0.18)
+        x2_in = max(tr["x2"], x1_in + 0.20)
+        tr_rgb = (0, 0, 238) if tr["is_ship"] else (13, 110, 253)
 
+        # 上週起始位置虛線圓點
         dot = s2.shapes.add_shape(MSO_SHAPE.OVAL, Inches(x1_in - 0.045), Inches(lane_y - 0.045), Inches(0.09), Inches(0.09))
         dot.fill.solid()
         dot.fill.fore_color.rgb = RGBColor(255, 255, 255)
-        dot.line.color.rgb = RGBColor(108, 117, 125)
-        dot.line.width = Pt(1.2)
+        dot.line.color.rgb = RGBColor(*tr_rgb)
+        dot.line.width = Pt(1.3)
 
         arr = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1_in + 0.05), Inches(lane_y), Inches(x2_in - 0.02), Inches(lane_y))
-        arr.line.color.rgb = RGBColor(13, 110, 253)
+        arr.line.color.rgb = RGBColor(*tr_rgb)
         arr.line.width = Pt(1.6)
+        if tr["is_ship"]:
+            arr.line.dash_style = MSO_LINE_DASH_STYLE.DASH
         _ppt_add_arrow_ends(arr.line, head=False, tail=True)
 
-        lbl_t = f"{'/'.join(tr['lots'])}: {tr['p_lbl']}➔{tr['c_lbl']}"
+        wids_join = "/".join(tr["wids"][:2]) + (".." if len(tr["wids"]) > 2 else "")
+        lbl_t = f"{wids_join}: {tr['p_lbl']} ➔ {tr['c_lbl']}"
         mid_x = (x1_in + x2_in) / 2.0
-        tb_tr = s2.shapes.add_textbox(Inches(max(0.25, mid_x - 0.90)), Inches(lane_y - 0.20), Inches(1.80), Inches(0.20))
+        tb_tr = s2.shapes.add_textbox(Inches(max(0.20, min(11.1, mid_x - 1.05))), Inches(lane_y - 0.21), Inches(2.10), Inches(0.20))
         ptr = tb_tr.text_frame.paragraphs[0]
         ptr.alignment = PP_ALIGN.CENTER
         rtr = ptr.add_run()
@@ -2722,108 +3184,70 @@ def generate_weekly_pptx_bytes(df_route, df_logs, cutoff_date=None, only_leading
         rtr.font.name = "Microsoft JhengHei"
         rtr.font.size = Pt(8.5)
         rtr.font.bold = True
-        rtr.font.color.rgb = RGBColor(13, 110, 253)
+        rtr.font.color.rgb = RGBColor(*tr_rgb)
 
-    # 下方深色站點卡片 (含上週➔本週推進明細)
-    cards_data = []
-    for b in sorted_bars:
-        cards_data.append({
-            "title": f"Step {b['step']}  |  {b['section']} ({len(b['items'])} 片)",
-            "subtitle": b["desc"],
-            "is_shipped_card": False,
-            "wafers": b["items"],
-        })
+    # Slide 2 下方雙欄文字摘要區 (左欄: Processed Wafer；右欄: 下週需注意機況)
+    bottom_y_s2 = 4.72
 
-    if this_week_shipped_list:
-        cards_data.append({
-            "title": f"本週完成出貨  |  Shipped ({len(this_week_shipped_list)} 片)",
-            "subtitle": "Dicing Done & Shipped This Week",
-            "is_shipped_card": True,
-            "wafers": this_week_shipped_list,
-        })
+    # 左下: Processed Wafer (表列出 Wafer ID / 前進多少步數 / 目前 Section，若無則 NA)
+    tb_s2_left = s2.shapes.add_textbox(Inches(0.18), Inches(bottom_y_s2), Inches(6.25), Inches(7.35 - bottom_y_s2))
+    tf_s2_l = tb_s2_left.text_frame
+    tf_s2_l.word_wrap = True
+    _ppt_add_bullet_header(tf_s2_l, True, "Processed Wafer:")
 
-    if cards_data:
-        max_cols = min(4, len(cards_data))
-        n_card_rows = (len(cards_data) + max_cols - 1) // max_cols
-        gap_x = 0.16
-        gap_y = 0.14
-        usable_w = 12.83
-        card_w = (usable_w - gap_x * (max_cols - 1)) / float(max_cols)
-        card_top_start = 4.46
-        card_h = min(2.75, (7.32 - card_top_start - gap_y * max(0, n_card_rows - 1)) / float(max(1, n_card_rows)))
+    processed_lines = []
+    for w in ksr_wip_list:
+        if w.get("is_new_ko"):
+            processed_lines.append(f"{w['wid']}  /  +{w['curr_num']} 步 (New Kick-off)  /  {w['section']}")
+        elif w.get("delta", 0) > 0:
+            processed_lines.append(f"{w['wid']}  /  +{w['delta']} 步 (Step {w['prev_step']}➔{w['curr_step']})  /  {w['section']}")
+    for sw in this_week_shipped_list:
+        processed_lines.append(f"{sw['wid']}  /  +{sw['delta']} 步 (Step {sw['prev_step']}➔Done)  /  Shipped ({sw['ship_mmdd']})")
 
-        for c_idx, c_info in enumerate(cards_data[:8]):
-            r_pos = c_idx // max_cols
-            c_pos = c_idx % max_cols
-            cx = 0.25 + c_pos * (card_w + gap_x)
-            cy = card_top_start + r_pos * (card_h + gap_y)
+    if processed_lines:
+        for pl in processed_lines[:8]:
+            _ppt_add_sub_line(tf_s2_l, pl, color=(33, 37, 41), font_size=11.5)
+    else:
+        _ppt_add_sub_line(tf_s2_l, "NA", color=(150, 150, 150))
 
-            card_sh = s2.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(cx), Inches(cy), Inches(card_w), Inches(card_h))
-            card_sh.adjustments[0] = 0.05
-            card_sh.fill.solid()
-            card_sh.fill.fore_color.rgb = RGBColor(33, 37, 41)
-            card_sh.line.color.rgb = RGBColor(13, 110, 253) if c_info["is_shipped_card"] else RGBColor(73, 80, 87)
-            card_sh.line.width = Pt(1.2)
+    # 右下: 下週需注意機況 (目前站點下一站機台 / 機台狀態 (UP/DACT)，可自行添加，若無則 NA)
+    tb_s2_right = s2.shapes.add_textbox(Inches(6.65), Inches(bottom_y_s2), Inches(6.45), Inches(7.35 - bottom_y_s2))
+    tf_s2_r = tb_s2_right.text_frame
+    tf_s2_r.word_wrap = True
+    _ppt_add_bullet_header(tf_s2_r, True, "下週需注意機況:")
 
-            tf_c = card_sh.text_frame
-            tf_c.word_wrap = True
-            tf_c.vertical_anchor = MSO_ANCHOR.TOP
-            tf_c.margin_left = Inches(0.12)
-            tf_c.margin_right = Inches(0.10)
-            tf_c.margin_top = Inches(0.08)
-            tf_c.margin_bottom = Inches(0.06)
+    # 優先列出 Case Center 標記停機 (DACT) 的機台，其次列出在製晶圓即將進入的下一站機台
+    watch_items = sorted(
+        next_tool_watch.values(),
+        key=lambda x: (0 if x["state"] == "DACT" else 1, _tool_numeric_sort_key(x["tool"])),
+    )
+    # 亦納入 Case Center 有標記本週停機但目前無晶圓在當站/下一站的 DACT 機台
+    for tk_u, c_inf in case_down_map.items():
+        if c_inf.get("had_downtime") and all(w_it["tool"].upper() != tk_u for w_it in watch_items):
+            canon_t = next((tid for _, tid, _ in CASE_CENTER_TOOLS if tid.upper() == tk_u), tk_u)
+            watch_items.insert(0, {
+                "tool": canon_t,
+                "state": "DACT",
+                "note": c_inf.get("note", ""),
+                "wafers": [],
+                "roles": set(),
+            })
 
-            p0 = tf_c.paragraphs[0]
-            r0 = p0.add_run()
-            r0.text = c_info["title"]
-            r0.font.name = "Microsoft JhengHei"
-            r0.font.size = Pt(10.5)
-            r0.font.bold = True
-            r0.font.color.rgb = RGBColor(116, 192, 252) if c_info["is_shipped_card"] else RGBColor(255, 212, 59)
-
-            p1 = tf_c.add_paragraph()
-            r1 = p1.add_run()
-            r1.text = c_info["subtitle"]
-            r1.font.name = "Microsoft JhengHei"
-            r1.font.size = Pt(8.5)
-            r1.font.color.rgb = RGBColor(185, 192, 199)
-
-            for w_it in c_info["wafers"]:
-                pw = tf_c.add_paragraph()
-                dot_col = (116, 192, 252) if c_info["is_shipped_card"] else ((229, 153, 247) if w_it.get("is_hold") else (40, 199, 111))
-
-                rd = pw.add_run()
-                rd.text = "● "
-                rd.font.name = "Arial"
-                rd.font.size = Pt(9)
-                rd.font.color.rgb = RGBColor(*dot_col)
-
-                rn = pw.add_run()
-                rn.text = f"{w_it['shuttle']} ({w_it['wid']})"
-                rn.font.name = "Microsoft JhengHei"
-                rn.font.size = Pt(9)
-                rn.font.bold = True
-                rn.font.color.rgb = RGBColor(255, 255, 255)
-
-                pa = tf_c.add_paragraph()
-                ra = pa.add_run()
-                if c_info["is_shipped_card"]:
-                    ra.text = f"   ↳ 上週 Step {w_it['prev_step']} ➔ Done 已出貨 ({w_it['ship_mmdd']})"
-                    ra.font.color.rgb = RGBColor(116, 192, 252)
-                elif w_it.get("is_new_ko"):
-                    ra.text = f"   ↳ 本週新下線 (New) ➔ 本週 Step {w_it['curr_step']}"
-                    ra.font.color.rgb = RGBColor(255, 224, 102)
-                elif w_it.get("delta", 0) > 0:
-                    ra.text = f"   ↳ 上週 Step {w_it['prev_step']} ➔ 本週 Step {w_it['curr_step']} (+{w_it['delta']} 步)"
-                    ra.font.color.rgb = RGBColor(105, 219, 124)
-                else:
-                    hold_tag = " [HOLD]" if w_it.get("is_hold") else " (持平)"
-                    ra.text = f"   ↳ 上週 Step {w_it['prev_step']} ➔ 本週 Step {w_it['curr_step']}{hold_tag}"
-                    ra.font.color.rgb = RGBColor(229, 153, 247) if w_it.get("is_hold") else RGBColor(173, 181, 189)
-
-                ra.font.name = "Microsoft JhengHei"
-                ra.font.size = Pt(8.5)
-                ra.font.bold = True
+    if watch_items:
+        for wi in watch_items[:7]:
+            st_lbl = wi["state"]
+            note_sfx = f" — {wi['note']}" if (st_lbl == "DACT" and wi.get("note")) else ""
+            w_sfx = f" ({', '.join(wi['wafers'][:3])})" if wi.get("wafers") else ""
+            c_col = (192, 0, 0) if st_lbl == "DACT" else (33, 37, 41)
+            _ppt_add_sub_line(
+                tf_s2_r,
+                f"{wi['tool']}  /  {st_lbl}{w_sfx}{note_sfx}",
+                color=c_col,
+                bold=(st_lbl == "DACT"),
+                font_size=11.5,
+            )
+    else:
+        _ppt_add_sub_line(tf_s2_r, "NA", color=(150, 150, 150))
 
     out_buf = BytesIO()
     prs.save(out_buf)
@@ -2839,23 +3263,24 @@ def show_weekly_report_dialog():
     today_tw_dlg = datetime.datetime.now(tw_tz_dlg).date()
     default_cutoff = today_tw_dlg - datetime.timedelta(days=7)
 
-    st.markdown("自動擷取雲端最新數據，產出 **2 頁式可編輯 PowerPoint 週報**（第 1 頁為龍頭 Wafer 進度總表，第 2 頁為 KSR 站點分佈與上週➔本週進度前進軌跡）。")
+    st.markdown("自動擷取雲端最新數據（含母表、歷史紀錄與 Case Center 機況），產出 **2 頁式可編輯 PowerPoint 週報**。")
 
     cutoff_picked = st.date_input(
-        "上週比較基準日 (以此日 23:59 前的紀錄回推上週站點)",
+        "上週比較基準日 (以此日 23:59 前的紀錄回推上週站點、出貨與未前進晶圓)",
         value=default_cutoff,
         max_value=today_tw_dlg,
     )
 
     wafer_scope = st.radio(
         "第 1 頁表格顯示範圍",
-        ["僅列各組龍頭 Wafer + 本週新出貨代表 (依範本格式)", "列出所有在製中 (WIP) Wafers"],
+        ["列出所有在製中 (WIP) Wafers (與 Overview 一致)", "僅列各組龍頭 Wafer"],
         index=0,
     )
     only_lead = wafer_scope.startswith("僅列")
 
     df_r_ppt, _ = fetch_route_data_via_csv("route_template")
     df_l_ppt, _ = fetch_route_data_via_csv("wafer_status")
+    df_c_ppt, _ = fetch_route_data_via_csv("case_center")
 
     if df_r_ppt.empty:
         st.error("目前無法讀取雲端母表資料，請稍後再試。")
@@ -2864,6 +3289,7 @@ def show_weekly_report_dialog():
     pptx_bytes = generate_weekly_pptx_bytes(
         df_r_ppt,
         df_l_ppt,
+        df_case=df_c_ppt,
         cutoff_date=cutoff_picked,
         only_leading_wafer=only_lead,
     )
@@ -3757,8 +4183,32 @@ def build_tool_history_records(df_route, df_logs):
             })
             prev_co_time = co_raw
 
-    records.sort(key=lambda r: r["過貨時間"], reverse=True)
+    def _ts_sort_key(rec):
+        s = str(rec.get("過貨時間", "")).strip()
+        m = re.match(r"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", s)
+        if m:
+            return (
+                int(m.group(1)),
+                int(m.group(2)),
+                int(m.group(3)),
+                int(m.group(4) or 0),
+                int(m.group(5) or 0),
+                int(m.group(6) or 0),
+            )
+        return (0, 0, 0, 0, 0, 0)
+
+    records.sort(key=_ts_sort_key, reverse=True)
     return records
+
+def _tool_numeric_sort_key(t_name):
+    s = str(t_name).strip()
+    m = re.match(r"^([A-Za-z]+)[-\s]*(\d+)(?:[-\s]*(\d+))?", s)
+    if m:
+        return (0, m.group(1).upper(), int(m.group(2)), int(m.group(3)) if m.group(3) else 0, s.upper())
+    nums = [int(x) for x in re.findall(r"\d+", s)]
+    if nums:
+        return (1, "", nums[0], nums[1] if len(nums) > 1 else 0, s.upper())
+    return (2, s.upper(), 0, 0, s.upper())
 
 @optional_fragment
 def render_tool_history_fragment(history_records):
@@ -3771,6 +4221,7 @@ def render_tool_history_fragment(history_records):
         if t_val and t_val not in std_tools:
             std_tools.append(t_val)
 
+    std_tools = sorted(std_tools, key=_tool_numeric_sort_key)
     tool_options = ["All Tools"] + std_tools
 
     _, th_col_filter = st.columns([6.4, 1.6], vertical_alignment="bottom")
