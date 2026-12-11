@@ -177,6 +177,40 @@ def load_builtin_template_df(tpl_key):
     return pd.DataFrame(rows)
 
 # =========================================================================
+# 0.5 Case Center 9 大 Module 與 26 台標準機台清單 (精準對齊製程設備配置)
+# =========================================================================
+CASE_CENTER_MODULES = ["LIT", "ETC", "WET", "CVD", "PVD", "ECP", "CMP", "Package", "ME"]
+
+CASE_CENTER_TOOLS = [
+    ("LIT", "SE-009-01", "Track"),
+    ("LIT", "SE-009-02", "Developer"),
+    ("LIT", "SE-014", "Hood"),
+    ("LIT", "SE-035", "Exposure"),
+    ("ETC", "SE-036", "Bosch DRIE"),
+    ("ETC", "SE-037", "Dielectric"),
+    ("WET", "SE-034", "Wet Bench"),
+    ("WET", "SE-040", "Ti/Cu Etcher"),
+    ("CVD", "SE-001", "PE-CVD"),
+    ("CVD", "SE-042", "ICP-CVD"),
+    ("PVD", "SE-003", "Sputter"),
+    ("ECP", "SE-047", "Old ECP"),
+    ("ECP", "SE-048", "New ECP"),
+    ("CMP", "SE-039", "Mirra"),
+    ("Package", "SE-025", "W2W Bonder"),
+    ("Package", "SE-026-01", "Laser Debond"),
+    ("Package", "SE-026-02", "Debond Cleaner"),
+    ("Package", "SE-038", "Die Saw"),
+    ("Package", "SE-041", "Grinder"),
+    ("Package", "Film Laminator", "Film Laminator"),
+    ("ME", "SE-005", "Four Point Probe"),
+    ("ME", "SE-023", "3D OM"),
+    ("ME", "OM", "OM"),
+    ("ME", "TSV OM", "TSV OM"),
+    ("ME", "FSM", "Stress Measurement"),
+    ("ME", "Multi-meter", "Multi-meter"),
+]
+
+# =========================================================================
 # 1. 系統全域基礎配置、RWD 響應式樣式與捲軸位置鎖定器
 # =========================================================================
 st.set_page_config(
@@ -378,6 +412,15 @@ if "upload_editor_ver" not in st.session_state:
 
 if "last_uploaded_file_sig" not in st.session_state:
     st.session_state.last_uploaded_file_sig = None
+
+if "case_selected_module" not in st.session_state:
+    st.session_state.case_selected_module = "LIT"
+
+if "case_tool_table_ver" not in st.session_state:
+    st.session_state.case_tool_table_ver = 0
+
+if "case_notepad_open" not in st.session_state:
+    st.session_state.case_notepad_open = False
 
 st.markdown("<div class='app-main-title' style='font-size: 20px; font-weight: bold; padding-top: 0.2rem; padding-bottom: 0.8rem;'>TSRI Lot Tracing System</div>", unsafe_allow_html=True)
 
@@ -615,6 +658,11 @@ def _download_sheet_from_google(sheet_name="route_template"):
                         cols_lower = [c.lower() for c in cols_clean]
                         if not any("action" == c or "action record" == c or "hold note" == c for c in cols_lower):
                             last_err = f"分頁 `{sheet_name}` 欄位結構不符: {cols_clean[:5]}"
+                            break
+                    elif clean_target == "case_center":
+                        cols_lower = [c.lower() for c in cols_clean]
+                        if not any("tool id" == c or "tool record" == c or "機台紀錄" == c for c in cols_lower):
+                            last_err = f"分頁 `{sheet_name}` 尚未初始化或欄位不符"
                             break
 
                     df_data.columns = cols_clean
@@ -3342,7 +3390,252 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
     st.markdown(ksr_interactive_html, unsafe_allow_html=True)
 
 # =========================================================================
-# 3. 六大分頁籤主畫面
+# 2.8 Case Center 機台匹配、雲端機況讀取與 NotePad 彈出編輯視窗
+# =========================================================================
+def _match_route_tool_to_canonical(raw_tool_str):
+    t_raw = str(raw_tool_str).strip()
+    if not t_raw:
+        return ""
+    t_up = re.sub(r"\s+", " ", t_raw.upper())
+    if "MUTI-METER" in t_up or "MULTI-METER" in t_up or "MULTIMETER" in t_up:
+        return "Multi-meter"
+    if "FILM LAMINATOR" in t_up:
+        return "Film Laminator"
+    if "TSV OM" in t_up:
+        return "TSV OM"
+    sorted_tools = sorted(CASE_CENTER_TOOLS, key=lambda x: len(x[1]), reverse=True)
+    for _, tid, _ in sorted_tools:
+        tid_up = tid.upper()
+        if tid_up == "OM":
+            if t_up == "OM" or re.search(r"(?<![A-Z0-9\s])OM(?![A-Z0-9])", t_up):
+                if "TSV" not in t_up and "3D" not in t_up:
+                    return "OM"
+        elif tid_up in t_up:
+            return tid
+    return t_raw
+
+def _format_hours_str(val):
+    s = str(val).strip()
+    if not s:
+        return "0"
+    try:
+        f = float(s)
+        if f <= 0:
+            return "0"
+        if abs(f - round(f)) < 1e-6:
+            return str(int(round(f)))
+        return f"{f:.1f}".rstrip("0").rstrip(".")
+    except Exception:
+        return s
+
+@make_auto_dismiss_dialog("📝 機台紀錄 NotePad (Tool Status & Log)", width="large")
+def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr_case_info):
+    st.markdown(
+        f"<div style='font-size: 18px; font-weight: bold; color: #0d6efd; margin-bottom: 4px;'>"
+        f"🔧 [{html_lib.escape(mod_name)}] {html_lib.escape(tool_id)} — {html_lib.escape(tool_name)}"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+    upd_time = str(curr_case_info.get("updated_at", "")).strip()
+    if upd_time:
+        st.caption(f"🕒 最後更新時間：{upd_time}")
+
+    if wip_wafers_info:
+        wip_tags = "、".join([f"`{w['wid']}` (Step {w['step']}: {w['desc']})" for w in wip_wafers_info])
+        st.info(f"📍 **當站 WIP 晶圓 ({len(wip_wafers_info)} 片)：** {wip_tags}")
+    else:
+        st.caption("📍 目前無晶圓停留於此機台 (WIP: 0)")
+
+    st.markdown("---")
+    c_dt1, c_dt2 = st.columns([1.3, 1.7], vertical_alignment="center")
+    default_down = bool(curr_case_info.get("had_downtime", False))
+    try:
+        default_hrs = float(curr_case_info.get("downtime_hours", 0.0) or 0.0)
+    except Exception:
+        default_hrs = 0.0
+
+    with c_dt1:
+        had_down = st.checkbox(
+            "⚠️ 本週曾停機 (This Week Downtime)",
+            value=default_down,
+            key=f"cc_down_chk_{tool_id}",
+        )
+    with c_dt2:
+        down_hrs = st.number_input(
+            "本週累計停機時數 (Hours)",
+            min_value=0.0,
+            max_value=168.0,
+            value=default_hrs if had_down else 0.0,
+            step=0.5,
+            format="%.1f",
+            disabled=(not had_down),
+            key=f"cc_down_hrs_{tool_id}",
+        )
+
+    st.markdown("**📋 機台紀錄 NotePad (可隨時新增、修改機況與維修進度，資料永久儲存於雲端後台)**")
+    tw_tz_np = datetime.timezone(datetime.timedelta(hours=8))
+    now_stamp = datetime.datetime.now(tw_tz_np).strftime("%m/%d %H:%M")
+
+    curr_rec_text = str(curr_case_info.get("tool_record", "")).strip()
+    placeholder_txt = (
+        f"請在此輸入機況紀錄...\n"
+        f"範例：\n"
+        f"[{now_stamp}] Chamber clean 完成，恢復正常 Run 貨。\n"
+        f"[{now_stamp}] RF generator 異常報修廠商，預計停機 8hr。"
+    )
+    rec_input = st.text_area(
+        "機台紀錄內容",
+        value=curr_rec_text,
+        height=230,
+        placeholder=placeholder_txt,
+        label_visibility="collapsed",
+        key=f"cc_notepad_txt_{tool_id}",
+    )
+
+    b_col1, b_col2 = st.columns([3, 1])
+    with b_col1:
+        if st.button("💾 儲存機況至雲端後台 (Save to Cloud)", type="primary", use_container_width=True):
+            st.session_state.case_notepad_open = False
+            st.session_state.case_center_save_action = {
+                "module": mod_name,
+                "tool_id": tool_id,
+                "tool_name": tool_name,
+                "had_downtime": bool(had_down),
+                "downtime_hours": _format_hours_str(down_hrs if had_down else 0),
+                "tool_record": rec_input.strip(),
+            }
+            st.rerun()
+    with b_col2:
+        if st.button("🧹 清空本週停機標記", use_container_width=True):
+            st.session_state.case_notepad_open = False
+            st.session_state.case_center_save_action = {
+                "module": mod_name,
+                "tool_id": tool_id,
+                "tool_name": tool_name,
+                "had_downtime": False,
+                "downtime_hours": "0",
+                "tool_record": rec_input.strip(),
+            }
+            st.rerun()
+
+@optional_fragment
+def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_wafers_map, case_db_map):
+    if st.session_state.case_notepad_open and "case_center_save_action" not in st.session_state:
+        st.session_state.case_notepad_open = False
+        old_tkey = f"case_tool_df_{st.session_state.case_selected_module}_{st.session_state.case_tool_table_ver}"
+        st.session_state.case_tool_table_ver += 1
+        st.session_state.pop(old_tkey, None)
+
+    st.markdown(
+        "<div style='font-size: 16px; font-weight: bold; margin-bottom: 4px;'>"
+        "📌 Module 總表 <span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
+        "（點擊任一列左側核取方塊，下方即自動切換為該 Module 所屬機台清單）</span></div>",
+        unsafe_allow_html=True,
+    )
+
+    df_mod_sum = pd.DataFrame(module_summary_rows)
+    sel_mod_curr = st.session_state.case_selected_module
+
+    def _style_mod_table(row):
+        is_sel = (str(row["Module"]) == sel_mod_curr)
+        has_down = (str(row["本週停機"]).strip() != "")
+        styles = []
+        for col_n in row.index:
+            s = "text-align: center; "
+            if is_sel:
+                s += "background-color: #e7f1ff; font-weight: bold; "
+            if col_n == "本週停機" and has_down:
+                s += "color: #c92a2a; font-weight: bold; "
+                if not is_sel:
+                    s += "background-color: #fff5f5; "
+            elif is_sel:
+                s += "color: #0d6efd; "
+            styles.append(s)
+        return styles
+
+    styled_mod_df = df_mod_sum.style.apply(_style_mod_table, axis=1)
+    mod_h = len(df_mod_sum) * 35 + 40
+
+    mod_sel = st.dataframe(
+        styled_mod_df,
+        use_container_width=True,
+        hide_index=True,
+        height=mod_h,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="case_module_summary_table",
+        column_config={
+            "Module": st.column_config.TextColumn("Module", width="small"),
+            "當站Wafer數": st.column_config.NumberColumn("當站Wafer數", format="%d"),
+            "本週停機": st.column_config.TextColumn("本週停機", width="large"),
+        },
+    )
+
+    picked_mod_rows = mod_sel.get("selection", {}).get("rows", [])
+    if picked_mod_rows:
+        new_mod = module_summary_rows[picked_mod_rows[0]]["Module"]
+        if new_mod != st.session_state.case_selected_module:
+            st.session_state.case_selected_module = new_mod
+            st.session_state.case_tool_table_ver += 1
+            st.rerun()
+
+    active_mod = st.session_state.case_selected_module
+    st.markdown("---")
+    st.markdown(
+        f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 6px;'>"
+        f"🛠️ <span style='color: #0d6efd;'>{html_lib.escape(active_mod)}</span> 機台明細與機況紀錄 "
+        f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
+        f"（點擊任一機台列即可彈出 NotePad 視窗更新停機時數與機台紀錄）</span></div>",
+        unsafe_allow_html=True,
+    )
+
+    sub_tools = tool_detail_map.get(active_mod, [])
+    df_sub_tools = pd.DataFrame(sub_tools)
+    down_flags = [bool(x.get("_had_down", False)) for x in sub_tools]
+
+    display_tools_df = df_sub_tools[["Module", "Tool ID", "Tool Name", "WIP", "機台紀錄"]]
+
+    def _style_tool_rows(row):
+        if down_flags[row.name]:
+            return ["background-color: #fff5f5; color: #c92a2a; font-weight: bold;"] * len(row)
+        return [""] * len(row)
+
+    styled_tools_df = display_tools_df.style.apply(_style_tool_rows, axis=1)
+    tool_table_key = f"case_tool_df_{active_mod}_{st.session_state.case_tool_table_ver}"
+    tool_h = max(len(display_tools_df) * 38 + 42, 150)
+
+    tool_sel = st.dataframe(
+        styled_tools_df,
+        use_container_width=True,
+        hide_index=True,
+        height=tool_h,
+        on_select="rerun",
+        selection_mode="single-row",
+        key=tool_table_key,
+        column_config={
+            "Module": st.column_config.TextColumn("Module", width="small"),
+            "Tool ID": st.column_config.TextColumn("Tool ID", width="medium"),
+            "Tool Name": st.column_config.TextColumn("Tool Name", width="medium"),
+            "WIP": st.column_config.NumberColumn("WIP", format="%d", width="small"),
+            "機台紀錄": st.column_config.TextColumn("機台紀錄", width="large"),
+        },
+    )
+
+    picked_tool_rows = tool_sel.get("selection", {}).get("rows", [])
+    if picked_tool_rows:
+        t_item = sub_tools[picked_tool_rows[0]]
+        tid_sel = t_item["Tool ID"]
+        st.session_state.case_notepad_open = True
+        show_case_notepad_dialog(
+            active_mod,
+            tid_sel,
+            t_item["Tool Name"],
+            tool_wip_wafers_map.get((active_mod, tid_sel), []),
+            case_db_map.get(tid_sel.upper(), {}),
+        )
+
+# =========================================================================
+# 3. 七大分頁籤主畫面
 # =========================================================================
 all_tabs = st.tabs([
     "🔍 Ongoing Wafer", 
@@ -3350,7 +3643,8 @@ all_tabs = st.tabs([
     "📤 Upload New Wafer", 
     "📦 Bank Wafers", 
     "📊 Wafer Overview", 
-    "📈 Key Stage Report (KSR)"
+    "📈 Key Stage Report (KSR)",
+    "🛠️ Case Center"
 ])
 
 # =========================================================================
@@ -4704,4 +4998,191 @@ with all_tabs[5]:
         if st.button("🔄 清除快取並重新連線", key="retry_ksr_btn"):
             st.cache_data.clear()
             st.rerun()
+
+# =========================================================================
+# 🛠️ 頁籤 7: Case Center (上下顯示：上方 Module 總表 + 下方篩選機台與 NotePad 雲端機況管理)
+# =========================================================================
+with all_tabs[6]:
+    cc_h1, cc_h2 = st.columns([3.2, 1.0], vertical_alignment="center")
+    with cc_h1:
+        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Case Center</div>", unsafe_allow_html=True)
+    with cc_h2:
+        if st.button("Refresh Data", use_container_width=True, key="case_center_refresh"):
+            st.cache_data.clear()
+            st.session_state.case_tool_table_ver += 1
+            st.rerun()
+
+    if "case_center_save_action" in st.session_state:
+        ca = st.session_state.case_center_save_action
+        del st.session_state["case_center_save_action"]
+        st.session_state.case_notepad_open = False
+
+        tw_tz_cc = datetime.timezone(datetime.timedelta(hours=8))
+        now_cc_str = datetime.datetime.now(tw_tz_cc).strftime("%Y-%m-%d %H:%M:%S")
+
+        payload_cc = {
+            "action": "update_tool_case",
+            "module": ca["module"],
+            "tool_id": ca["tool_id"],
+            "tool_name": ca["tool_name"],
+            "had_downtime": ca["had_downtime"],
+            "downtime_hours": ca["downtime_hours"],
+            "tool_record": ca["tool_record"],
+            "updated_at": now_cc_str,
+        }
+        with st.spinner(f"正在儲存 `{ca['tool_id']}` 機況至雲端試算表..."):
+            try:
+                res_cc = requests.post(MY_ORGANIZATION_GAS_URL, json=payload_cc, timeout=30)
+                if res_cc.status_code == 200 and "Success" in res_cc.text:
+                    st.success(f"✅ `{ca['tool_id']}` 機況與停機紀錄已成功儲存至雲端後台！")
+                    time.sleep(1.0)
+                    st.cache_data.clear()
+                    st.session_state.case_tool_table_ver += 1
+                    st.rerun()
+                else:
+                    st.error(
+                        f"⚠️ 雲端回應失敗：{res_cc.text}\n\n"
+                        "💡 請確認您已將最新提供的 GAS 程式碼覆蓋至 Google Apps Script 並執行「管理部署作業 ➔ 編輯 ➔ 建立新版本 ➔ 部署」！"
+                    )
+            except Exception as e:
+                st.error(f"網路連線錯誤: {e}")
+
+    df_route_cc, cc_route_status = fetch_route_data_via_csv("route_template")
+    df_case_db, _ = fetch_route_data_via_csv("case_center")
+
+    case_db_map = {}
+    if not df_case_db.empty:
+        tid_col_cc = next((c for c in df_case_db.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        down_col_cc = next((c for c in df_case_db.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+        hrs_col_cc = next((c for c in df_case_db.columns if "hours" in str(c).lower() or "時數" in str(c)), "Downtime Hours")
+        rec_col_cc = next((c for c in df_case_db.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        upd_col_cc = next((c for c in df_case_db.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
+
+        for _, crow in df_case_db.iterrows():
+            t_key = str(crow.get(tid_col_cc, "")).strip().upper()
+            if not t_key:
+                continue
+            raw_down = str(crow.get(down_col_cc, "")).strip().upper()
+            had_d = raw_down in ["TRUE", "1", "YES", "Y", "DOWN"]
+            hrs_s = _format_hours_str(crow.get(hrs_col_cc, "0"))
+            case_db_map[t_key] = {
+                "had_downtime": had_d,
+                "downtime_hours": hrs_s,
+                "tool_record": str(crow.get(rec_col_cc, "")).strip(),
+                "updated_at": str(crow.get(upd_col_cc, "")).strip(),
+            }
+
+    module_wip_counts = {m: 0 for m in CASE_CENTER_MODULES}
+    tool_wip_counts = {(m, tid): 0 for m, tid, _ in CASE_CENTER_TOOLS}
+    tool_wip_wafers_map = {(m, tid): [] for m, tid, _ in CASE_CENTER_TOOLS}
+    mod_norm_lookup = {m.upper(): m for m in CASE_CENTER_MODULES}
+
+    if not df_route_cc.empty:
+        w_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+        s_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+        m_col = next((c for c in df_route_cc.columns if "module" in str(c).lower()), "Module")
+        t_col = next((c for c in df_route_cc.columns if "tool" in str(c).lower()), "Process Tool")
+        f_col = next((c for c in df_route_cc.columns if "check out" in str(c).lower()), "Check out Time")
+        d_col = next((c for c in df_route_cc.columns if "description" in str(c).lower()), "Step description")
+
+        if w_col in df_route_cc.columns:
+            for wid, w_grp in df_route_cc.groupby(w_col, sort=False):
+                if not str(wid).strip():
+                    continue
+                w_grp = w_grp.reset_index(drop=True)
+                has_scrap, is_banked = False, False
+                active_row = None
+
+                for _, r in w_grp.iterrows():
+                    if str(r.get(f_col, "")).strip().upper() == "SCRP":
+                        has_scrap = True
+                        break
+                if has_scrap:
+                    continue
+
+                for _, r in w_grp.iterrows():
+                    fv = str(r.get(f_col, "")).strip().upper()
+                    if fv in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                        if fv == "BANK":
+                            is_banked = True
+                        else:
+                            active_row = r
+                        break
+
+                if is_banked or active_row is None:
+                    continue
+
+                raw_mod = str(active_row.get(m_col, "")).strip()
+                raw_tool = str(active_row.get(t_col, "")).strip()
+                canon_mod = mod_norm_lookup.get(raw_mod.upper(), "")
+                canon_tool = _match_route_tool_to_canonical(raw_tool)
+
+                if canon_mod in module_wip_counts:
+                    module_wip_counts[canon_mod] += 1
+
+                matched_pair = None
+                if (canon_mod, canon_tool) in tool_wip_counts:
+                    matched_pair = (canon_mod, canon_tool)
+                else:
+                    for cand_m, cand_tid, _ in CASE_CENTER_TOOLS:
+                        if cand_tid.upper() == canon_tool.upper():
+                            matched_pair = (cand_m, cand_tid)
+                            break
+
+                if matched_pair is not None:
+                    tool_wip_counts[matched_pair] += 1
+                    tool_wip_wafers_map[matched_pair].append({
+                        "wid": str(wid).strip(),
+                        "step": clean_step(active_row.get(s_col, "")),
+                        "desc": str(active_row.get(d_col, "")).strip(),
+                    })
+
+    module_summary_rows = []
+    tool_detail_map = {m: [] for m in CASE_CENTER_MODULES}
+
+    for m_name in CASE_CENTER_MODULES:
+        down_badges = []
+        for mod_k, tid, tname in CASE_CENTER_TOOLS:
+            if mod_k != m_name:
+                continue
+            db_rec = case_db_map.get(tid.upper(), {})
+            had_d = bool(db_rec.get("had_downtime", False))
+            hrs_s = _format_hours_str(db_rec.get("downtime_hours", "0"))
+            raw_note = str(db_rec.get("tool_record", "")).strip()
+
+            if had_d:
+                down_badges.append(f"{tid} ({hrs_s}h)")
+
+            note_preview = " / ".join([ln.strip() for ln in raw_note.splitlines() if ln.strip()])
+            if had_d:
+                prefix_badge = f"🔴 [本週停機 {hrs_s}h] "
+                disp_note = prefix_badge + (note_preview if note_preview else "(點擊補充停機原因)")
+            else:
+                disp_note = note_preview
+
+            tool_detail_map[m_name].append({
+                "Module": m_name,
+                "Tool ID": tid,
+                "Tool Name": tname,
+                "WIP": tool_wip_counts.get((m_name, tid), 0),
+                "機台紀錄": disp_note,
+                "_had_down": had_d,
+            })
+
+        module_summary_rows.append({
+            "Module": m_name,
+            "當站Wafer數": module_wip_counts.get(m_name, 0),
+            "本週停機": "、".join(down_badges) if down_badges else "",
+        })
+
+    if df_route_cc.empty:
+        st.warning(f"⚠️ 目前無法連線讀取雲端母表計算即時 WIP：{cc_route_status}")
+
+    render_case_center_fragment(
+        module_summary_rows,
+        tool_detail_map,
+        tool_wip_wafers_map,
+        case_db_map,
+    )
+
 # === END OF APP.PY ===
