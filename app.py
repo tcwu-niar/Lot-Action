@@ -2094,6 +2094,45 @@ def _ppt_set_cell_border(cell, border_color="DEE2E6", border_width="12700"):
         ln.append(sf)
         tcPr.append(ln)
 
+PPT_DEFAULT_FONT = "Microsoft JhengHei"
+
+def _ppt_set_run_font(run, font_size=10, bold=False, color=(33, 37, 41), typeface=PPT_DEFAULT_FONT):
+    run.font.name = typeface
+    run.font.size = Pt(font_size)
+    run.font.bold = bold
+    run.font.color.rgb = RGBColor(*color)
+    rPr = run._r.get_or_add_rPr()
+    for tag in ("a:ea", "a:cs"):
+        el = rPr.find(qn(tag))
+        if el is None:
+            el = OxmlElement(tag)
+            rPr.append(el)
+        el.set("typeface", typeface)
+
+def _ppt_apply_default_jhenghei_theme(prs):
+    """將整份 PPTX 佈景主題預設字型 (Major / Minor / Latin / 東亞正體與簡體中文) 全面設為微軟正黑體"""
+    try:
+        from lxml import etree
+        ns_a = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+        for master in prs.slide_masters:
+            theme_part = master.part.part_related_by(
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"
+            )
+            theme_xml = etree.fromstring(theme_part.blob)
+            for tag_group in ("a:majorFont", "a:minorFont"):
+                fg = theme_xml.find(f".//{tag_group}", namespaces=ns_a)
+                if fg is not None:
+                    for child_tag in ("a:latin", "a:ea", "a:cs"):
+                        el = fg.find(child_tag, namespaces=ns_a)
+                        if el is not None:
+                            el.set("typeface", PPT_DEFAULT_FONT)
+                    for f_el in fg.findall("a:font", namespaces=ns_a):
+                        if f_el.get("script") in ("Hant", "Hans"):
+                            f_el.set("typeface", PPT_DEFAULT_FONT)
+            theme_part._blob = etree.tostring(theme_xml, xml_declaration=True, encoding="UTF-8", standalone=True)
+    except Exception:
+        pass
+
 def _ppt_set_cell_text(cell, text, font_size=8.5, bold=False, color=(33, 37, 41), align=None):
     if align is None:
         align = PP_ALIGN.LEFT
@@ -2111,10 +2150,7 @@ def _ppt_set_cell_text(cell, text, font_size=8.5, bold=False, color=(33, 37, 41)
         p.alignment = align
         run = p.add_run()
         run.text = ln_txt
-        run.font.name = "Microsoft JhengHei"
-        run.font.size = Pt(font_size)
-        run.font.bold = bold
-        run.font.color.rgb = RGBColor(*color)
+        _ppt_set_run_font(run, font_size=font_size, bold=bold, color=color)
 
 def _ppt_set_status_cell(cell, dot_rgb, status_text, bold=False):
     cell.vertical_anchor = MSO_ANCHOR.MIDDLE
@@ -2130,16 +2166,11 @@ def _ppt_set_status_cell(cell, dot_rgb, status_text, bold=False):
 
     r_dot = p.add_run()
     r_dot.text = "● "
-    r_dot.font.name = "Arial"
-    r_dot.font.size = Pt(8.5)
-    r_dot.font.color.rgb = RGBColor(*dot_rgb)
+    _ppt_set_run_font(r_dot, font_size=8.5, bold=False, color=dot_rgb)
 
     r_txt = p.add_run()
     r_txt.text = str(status_text)
-    r_txt.font.name = "Microsoft JhengHei"
-    r_txt.font.size = Pt(8.5)
-    r_txt.font.bold = bold
-    r_txt.font.color.rgb = RGBColor(33, 37, 41)
+    _ppt_set_run_font(r_txt, font_size=8.5, bold=bold, color=(33, 37, 41))
 
 def _ppt_add_tsri_logo(slide):
     try:
@@ -2159,17 +2190,11 @@ def _ppt_add_bullet_header(tf, is_first, title_text, font_size=13.5):
     p.space_after = Pt(2)
     r_b = p.add_run()
     r_b.text = "•   "
-    r_b.font.name = "Arial"
-    r_b.font.size = Pt(font_size)
-    r_b.font.bold = True
-    r_b.font.color.rgb = RGBColor(0, 0, 0)
+    _ppt_set_run_font(r_b, font_size=font_size, bold=True, color=(0, 0, 0))
 
     r_t = p.add_run()
     r_t.text = title_text
-    r_t.font.name = "Microsoft JhengHei"
-    r_t.font.size = Pt(font_size)
-    r_t.font.bold = True
-    r_t.font.color.rgb = RGBColor(0, 0, 0)
+    _ppt_set_run_font(r_t, font_size=font_size, bold=True, color=(0, 0, 0))
     return p
 
 def _ppt_add_sub_line(tf, text, color=(0, 0, 0), bold=False, font_size=12.5):
@@ -2178,10 +2203,7 @@ def _ppt_add_sub_line(tf, text, color=(0, 0, 0), bold=False, font_size=12.5):
     p.space_after = Pt(2)
     r = p.add_run()
     r.text = f"      {text}"
-    r.font.name = "Microsoft JhengHei"
-    r.font.size = Pt(font_size)
-    r.font.bold = bold
-    r.font.color.rgb = RGBColor(*color)
+    _ppt_set_run_font(r, font_size=font_size, bold=bold, color=color)
     return p
 
 _PPT_S_POS = {
@@ -2360,7 +2382,17 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
     desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
     tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
+    mod_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
     hold_note_col = find_mother_record_col(df_route.columns) or "Hold Note"
+
+    me_tools_upper = {tid.upper() for mod_k, tid, _ in CASE_CENTER_TOOLS if mod_k.upper() == "ME"} | {
+        "SE-044", "MUTI-METER", "MULTIMETER"
+    }
+
+    def _is_me_station(row_obj, canon_tool_name):
+        if str(row_obj.get(mod_col, "")).strip().upper() == "ME":
+            return True
+        return str(canon_tool_name).strip().upper() in me_tools_upper
     est_ship_col = find_est_ship_col(df_route.columns)
     tech_col = find_tech_col(df_route.columns)
 
@@ -2529,16 +2561,22 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                 "has_reason": bool(hold_reason),
             })
 
-        # 擷取目前站點與下一站機台 (供 Slide 2 下週需注意機況自動帶入)
+        # 擷取目前站點與下一站機台 (若為量測機台 ME Module 則略過並自動算給下一家製程機台)
         if not has_scrap:
-            curr_tool_canon = _match_route_tool_to_canonical(act_row.get(tool_col, ""))
+            raw_curr_tool = _match_route_tool_to_canonical(act_row.get(tool_col, ""))
+            curr_is_me = _is_me_station(act_row, raw_curr_tool)
+            curr_tool_canon = "" if curr_is_me else raw_curr_tool
+
             next_tool_canon = ""
             for nxt_i in range(wip_idx + 1, total_rows):
-                cand_fco = str(w_grp.iloc[nxt_i].get(fco_col, "")).strip().upper()
+                nxt_row = w_grp.iloc[nxt_i]
+                cand_fco = str(nxt_row.get(fco_col, "")).strip().upper()
                 if cand_fco == "SKIP":
                     continue
-                nt = _match_route_tool_to_canonical(w_grp.iloc[nxt_i].get(tool_col, ""))
-                if nt and nt != curr_tool_canon:
+                nt = _match_route_tool_to_canonical(nxt_row.get(tool_col, ""))
+                if not nt or _is_me_station(nxt_row, nt):
+                    continue
+                if nt != curr_tool_canon:
                     next_tool_canon = nt
                     break
             for watch_t, role_lbl in [(curr_tool_canon, "當站"), (next_tool_canon, "下一站")]:
@@ -2600,6 +2638,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             ksr_wip_list.append(w_rec)
 
     prs = Presentation()
+    _ppt_apply_default_jhenghei_theme(prs)
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
     blank_layout = prs.slide_layouts[6]
@@ -2622,20 +2661,14 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         p.space_after = Pt(2)
         r = p.add_run()
         r.text = l_txt
-        r.font.name = "Microsoft JhengHei"
-        r.font.size = Pt(11)
-        r.font.bold = True
-        r.font.color.rgb = RGBColor(*l_col)
+        _ppt_set_run_font(r, font_size=11, bold=True, color=l_col)
 
     tb_t1 = s1.shapes.add_textbox(Inches(2.80), Inches(0.20), Inches(7.73), Inches(0.65))
     p_t1 = tb_t1.text_frame.paragraphs[0]
     p_t1.alignment = PP_ALIGN.CENTER
     r_t1 = p_t1.add_run()
     r_t1.text = "CMOS Active Interposer Status"
-    r_t1.font.name = "Arial"
-    r_t1.font.size = Pt(28)
-    r_t1.font.bold = True
-    r_t1.font.color.rgb = RGBColor(192, 0, 0)
+    _ppt_set_run_font(r_t1, font_size=28, bold=True, color=(192, 0, 0))
 
     # 整理 Slide 1 欲顯示的 Shuttle / Team / Wafers 階層結構
     s1_shuttle_blocks = []
@@ -2907,20 +2940,14 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         p.space_after = Pt(1.5)
         r = p.add_run()
         r.text = l_txt
-        r.font.name = "Microsoft JhengHei"
-        r.font.size = Pt(10)
-        r.font.bold = True
-        r.font.color.rgb = RGBColor(*l_col)
+        _ppt_set_run_font(r, font_size=10, bold=True, color=l_col)
 
     tb_t2 = s2.shapes.add_textbox(Inches(2.80), Inches(0.20), Inches(7.73), Inches(0.65))
     p_t2 = tb_t2.text_frame.paragraphs[0]
     p_t2.alignment = PP_ALIGN.CENTER
     r_t2 = p_t2.add_run()
     r_t2.text = "Wafer in Process by Stage"
-    r_t2.font.name = "Arial"
-    r_t2.font.size = Pt(28)
-    r_t2.font.bold = True
-    r_t2.font.color.rgb = RGBColor(192, 0, 0)
+    _ppt_set_run_font(r_t2, font_size=28, bold=True, color=(192, 0, 0))
 
     div2 = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.04), Inches(13.333), Inches(1.04))
     div2.line.color.rgb = RGBColor(184, 134, 11)
@@ -3065,9 +3092,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             pb.alignment = PP_ALIGN.CENTER
             rb = pb.add_run()
             rb.text = b_lbl
-            rb.font.name = "Arial"
-            rb.font.size = Pt(9.5)
-            rb.font.color.rgb = RGBColor(150, 150, 150)
+            _ppt_set_run_font(rb, font_size=9.5, bold=False, color=(150, 150, 150))
 
     for sec_name, sv1, sv2 in sections_meta:
         sx1 = to_in_x(sv1) + 0.05
@@ -3082,9 +3107,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         ps.alignment = PP_ALIGN.CENTER
         rs = ps.add_run()
         rs.text = sec_name
-        rs.font.name = "Arial"
-        rs.font.size = Pt(10.5)
-        rs.font.color.rgb = RGBColor(110, 110, 110)
+        _ppt_set_run_font(rs, font_size=10.5, bold=False, color=(110, 110, 110))
 
     x_axis = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(c_left - 0.16), Inches(axis_y), Inches(c_right + 0.26), Inches(axis_y))
     x_axis.line.color.rgb = RGBColor(0, 0, 0)
@@ -3095,10 +3118,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         tb_ax = s2.shapes.add_textbox(Inches(c_right + 0.28), Inches(axis_y + dy), Inches(0.60), Inches(0.25))
         r_ax = tb_ax.text_frame.paragraphs[0].add_run()
         r_ax.text = lbl_txt
-        r_ax.font.name = "Microsoft JhengHei"
-        r_ax.font.size = Pt(10.5)
-        r_ax.font.bold = True
-        r_ax.font.color.rgb = RGBColor(0, 0, 0)
+        _ppt_set_run_font(r_ax, font_size=10.5, bold=True, color=(0, 0, 0))
 
     max_bar_cnt = max([len(b["items"]) for b in sorted_bars] + [len(this_week_shipped_list), 4])
     avail_bar_h = max(0.75, min(1.38, (axis_y - 0.24) - (lowest_lane_y + 0.12)))
@@ -3135,10 +3155,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         pc.alignment = PP_ALIGN.CENTER
         rc = pc.add_run()
         rc.text = str(len(items))
-        rc.font.name = "Arial"
-        rc.font.size = Pt(10.5)
-        rc.font.bold = True
-        rc.font.color.rgb = RGBColor(0, 0, 0)
+        _ppt_set_run_font(rc, font_size=10.5, bold=True, color=(0, 0, 0))
 
         tier_dy = 0.06 if (bx - last_lbl_x >= 0.28) else 0.25
         if tier_dy == 0.06:
@@ -3161,10 +3178,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         pst.alignment = PP_ALIGN.CENTER
         rst = pst.add_run()
         rst.text = lbl_step_s
-        rst.font.name = "Arial"
-        rst.font.size = Pt(9.5)
-        rst.font.bold = True
-        rst.font.color.rgb = RGBColor(0, 0, 0)
+        _ppt_set_run_font(rst, font_size=9.5, bold=True, color=(0, 0, 0))
 
     # 若本週有完成出貨晶圓，於數線最右端 (Step 116 右側) 畫出藍色長條圖
     if this_week_shipped_list:
@@ -3187,20 +3201,14 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         psc.alignment = PP_ALIGN.CENTER
         rsc = psc.add_run()
         rsc.text = str(sh_cnt)
-        rsc.font.name = "Arial"
-        rsc.font.size = Pt(10.5)
-        rsc.font.bold = True
-        rsc.font.color.rgb = RGBColor(0, 0, 238)
+        _ppt_set_run_font(rsc, font_size=10.5, bold=True, color=(0, 0, 238))
 
         tb_sh_l = s2.shapes.add_textbox(Inches(ship_bar_x - 0.35), Inches(axis_y + 0.23), Inches(0.70), Inches(0.23))
         psl = tb_sh_l.text_frame.paragraphs[0]
         psl.alignment = PP_ALIGN.CENTER
         rsl = psl.add_run()
         rsl.text = "Ship"
-        rsl.font.name = "Arial"
-        rsl.font.size = Pt(9.5)
-        rsl.font.bold = True
-        rsl.font.color.rgb = RGBColor(0, 0, 238)
+        _ppt_set_run_font(rsl, font_size=9.5, bold=True, color=(0, 0, 238))
 
     # 依防碰撞分層結果繪製所有前後週推進軌跡箭頭 (絕不重疊)
     lbl_font_pt = 8.0 if num_lanes <= 4 else 7.2
@@ -3231,12 +3239,9 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         ptr.alignment = PP_ALIGN.CENTER
         rtr = ptr.add_run()
         rtr.text = tr["lbl_t"]
-        rtr.font.name = "Microsoft JhengHei"
-        rtr.font.size = Pt(lbl_font_pt)
-        rtr.font.bold = True
-        rtr.font.color.rgb = RGBColor(*tr_rgb)
+        _ppt_set_run_font(rtr, font_size=lbl_font_pt, bold=True, color=tr_rgb)
 
-    # Slide 2 下方雙欄原生表格區 (左表: Processed Wafer；右表: 下週需注意機況)
+    # Slide 2 下方雙欄原生表格區 (左表: Processed Wafer；右表: 下週需注意機況，標題全置中)
     hdr_y_s2 = 4.44
     tbl_y_s2 = 4.76
     avail_tbl_h_s2 = 2.56
@@ -3269,16 +3274,16 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         for ci, h_str in enumerate(headers_list):
             hc = tbl_obj.cell(0, ci)
             hc.fill.solid()
-            hc.fill.fore_color.rgb = RGBColor(248, 249, 250)
-            _ppt_set_cell_border(hc, "DEE2E6")
-            _ppt_set_cell_text(hc, h_str, font_size=8.5, bold=True, color=(73, 80, 87), align=PP_ALIGN.CENTER if ci == 1 else PP_ALIGN.LEFT)
+            hc.fill.fore_color.rgb = RGBColor(242, 244, 246)
+            _ppt_set_cell_border(hc, "495057", border_width="9525")
+            _ppt_set_cell_text(hc, h_str, font_size=8.5, bold=True, color=(52, 58, 64), align=PP_ALIGN.CENTER)
 
         if not data_rows:
             for ci in range(n_c):
                 ec = tbl_obj.cell(1, ci)
                 ec.fill.solid()
                 ec.fill.fore_color.rgb = RGBColor(255, 255, 255)
-                _ppt_set_cell_border(ec, "DEE2E6")
+                _ppt_set_cell_border(ec, "495057", border_width="9525")
             tbl_obj.cell(1, 0).merge(tbl_obj.cell(1, n_c - 1))
             _ppt_set_cell_text(tbl_obj.cell(1, 0), "NA", font_size=9.0, color=(150, 150, 150), align=PP_ALIGN.CENTER)
         else:
@@ -3289,7 +3294,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                     dc = tbl_obj.cell(ri_d, ci)
                     dc.fill.solid()
                     dc.fill.fore_color.rgb = RGBColor(*row_bg)
-                    _ppt_set_cell_border(dc, "DEE2E6")
+                    _ppt_set_cell_border(dc, "495057", border_width="9525")
                     _ppt_set_cell_text(
                         dc,
                         c_inf["text"],
@@ -3299,7 +3304,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                         align=c_inf.get("align", PP_ALIGN.LEFT),
                     )
 
-    # 左下: Processed Wafer 標題 + 3 欄原生表格
+    # 左下: Processed Wafer 標題 + 3 欄原生表格 (標題皆置中，Wafer ID 與前進步數置中)
     tb_s2_lh = s2.shapes.add_textbox(Inches(0.16), Inches(hdr_y_s2), Inches(6.25), Inches(0.30))
     _ppt_add_bullet_header(tb_s2_lh.text_frame, True, "Processed Wafer:", font_size=13.0)
 
@@ -3309,27 +3314,27 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             proc_table_rows.append({
                 "bg": (255, 255, 255),
                 "cells": [
-                    {"text": w["wid"], "bold": True},
+                    {"text": w["wid"], "bold": True, "align": PP_ALIGN.CENTER},
                     {"text": f"+{w['curr_num']} 步 (New Kick-off)", "align": PP_ALIGN.CENTER},
-                    {"text": w["section"]},
+                    {"text": w["section"], "align": PP_ALIGN.LEFT},
                 ],
             })
         elif w.get("delta", 0) > 0:
             proc_table_rows.append({
                 "bg": (255, 255, 255),
                 "cells": [
-                    {"text": w["wid"], "bold": True},
+                    {"text": w["wid"], "bold": True, "align": PP_ALIGN.CENTER},
                     {"text": f"+{w['delta']} 步 (Step {w['prev_step']} ➔ {w['curr_step']})", "align": PP_ALIGN.CENTER},
-                    {"text": w["section"]},
+                    {"text": w["section"], "align": PP_ALIGN.LEFT},
                 ],
             })
     for sw in this_week_shipped_list:
         proc_table_rows.append({
             "bg": (240, 247, 255),
             "cells": [
-                {"text": sw["wid"], "bold": True, "color": (13, 110, 253)},
+                {"text": sw["wid"], "bold": True, "color": (13, 110, 253), "align": PP_ALIGN.CENTER},
                 {"text": f"+{sw['delta']} 步 (Step {sw['prev_step']} ➔ Done)", "align": PP_ALIGN.CENTER, "color": (13, 110, 253)},
-                {"text": f"Shipped ({sw['ship_mmdd']})", "bold": True, "color": (13, 110, 253)},
+                {"text": f"Shipped ({sw['ship_mmdd']})", "bold": True, "color": (13, 110, 253), "align": PP_ALIGN.LEFT},
             ],
         })
 
@@ -3340,7 +3345,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         proc_table_rows[:12],
     )
 
-    # 右下: 下週需注意機況 標題 + 3 欄原生表格
+    # 右下: 下週需注意機況 標題 + 3 欄原生表格 (標題皆置中，機台與機台狀態置中)
     tb_s2_rh = s2.shapes.add_textbox(Inches(6.66), Inches(hdr_y_s2), Inches(6.48), Inches(0.30))
     _ppt_add_bullet_header(tb_s2_rh.text_frame, True, "下週需注意機況:", font_size=13.0)
 
@@ -3351,18 +3356,19 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     for tk_u, c_inf in case_down_map.items():
         if c_inf.get("had_downtime") and all(w_it["tool"].upper() != tk_u for w_it in watch_items):
             canon_t = next((tid for _, tid, _ in CASE_CENTER_TOOLS if tid.upper() == tk_u), tk_u)
-            watch_items.insert(0, {
-                "tool": canon_t,
-                "state": "DACT",
-                "note": c_inf.get("note", ""),
-                "wafers": [],
-                "roles": set(),
-            })
+            if canon_t.upper() not in me_tools_upper:
+                watch_items.insert(0, {
+                    "tool": canon_t,
+                    "state": "DACT",
+                    "note": c_inf.get("note", ""),
+                    "wafers": [],
+                    "roles": set(),
+                })
 
     watch_table_rows = []
     for wi in watch_items[:12]:
         is_dact = (wi["state"] == "DACT")
-        w_str = ", ".join(wi["wafers"][:4]) + (".." if len(wi["wafers"]) > 4 else "")
+        w_str = ", ".join(wi["wafers"])
         note_str = wi.get("note", "") if is_dact else ""
         if w_str and note_str:
             detail_txt = f"{w_str} ｜ {note_str}"
@@ -3374,9 +3380,9 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         watch_table_rows.append({
             "bg": (255, 245, 245) if is_dact else (255, 255, 255),
             "cells": [
-                {"text": wi["tool"], "bold": True, "color": (192, 0, 0) if is_dact else (33, 37, 41)},
+                {"text": wi["tool"], "bold": True, "color": (192, 0, 0) if is_dact else (33, 37, 41), "align": PP_ALIGN.CENTER},
                 {"text": wi["state"], "bold": True, "color": (192, 0, 0) if is_dact else (25, 135, 84), "align": PP_ALIGN.CENTER},
-                {"text": detail_txt, "color": (192, 0, 0) if is_dact else (33, 37, 41)},
+                {"text": detail_txt, "color": (192, 0, 0) if is_dact else (33, 37, 41), "align": PP_ALIGN.LEFT},
             ],
         })
 
