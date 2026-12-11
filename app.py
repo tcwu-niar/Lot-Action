@@ -2835,10 +2835,10 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             fg_bar.fill.fore_color.rgb = RGBColor(40, 167, 69)
             fg_bar.line.fill.background()
 
-    # Slide 1 下方雙欄文字摘要區 (左欄: Ship / Kick-off / Next Week；右欄: 超過一週末前進)
+    # Slide 1 下方雙欄文字摘要區 (左欄: Ship / Kick-off / Next Week；右欄: 超過一週未前進)
     bottom_y_s1 = max(4.35, min(5.45, tbl_top + row_h * n_rows + 0.18))
 
-    # 左下文字框
+    # 左下文字框 (Ship & Kick-off 僅列 Wafer ID，不列 Shuttle Name)
     tb_s1_left = s1.shapes.add_textbox(Inches(0.12), Inches(bottom_y_s1), Inches(5.45), Inches(7.35 - bottom_y_s1))
     tf_s1_l = tb_s1_left.text_frame
     tf_s1_l.word_wrap = True
@@ -2846,7 +2846,9 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     _ppt_add_bullet_header(tf_s1_l, True, "Ship:")
     ship_by_tech = {"TSV1.5": [], "TSV1.5 + TSV2.0": []}
     for sw in this_week_shipped_list:
-        ship_by_tech.setdefault(sw["tech"], []).append(f"{sw['shuttle']} ({sw['wid']})")
+        t_list_s = ship_by_tech.setdefault(sw["tech"], [])
+        if sw["wid"] not in t_list_s:
+            t_list_s.append(sw["wid"])
     for t_cat in ["TSV1.5", "TSV1.5 + TSV2.0"]:
         items_s = ship_by_tech.get(t_cat, [])
         val_s = "、".join(items_s) if items_s else "NA"
@@ -2858,7 +2860,9 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     _ppt_add_bullet_header(tf_s1_l, False, "Kick-off:")
     ko_by_tech = {}
     for kw in this_week_kickoff_list:
-        ko_by_tech.setdefault(kw["tech"], []).append(f"{kw['shuttle']} ({kw['wid']})")
+        t_list_k = ko_by_tech.setdefault(kw["tech"], [])
+        if kw["wid"] not in t_list_k:
+            t_list_k.append(kw["wid"])
     if ko_by_tech:
         for kt, k_items in ko_by_tech.items():
             _ppt_add_sub_line(tf_s1_l, f"{kt}  ➔  {'、'.join(k_items)}", color=(0, 0, 0))
@@ -2868,11 +2872,11 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     _ppt_add_bullet_header(tf_s1_l, False, "Next Week:")
     _ppt_add_sub_line(tf_s1_l, "自行填寫", color=(150, 150, 150))
 
-    # 右下文字框 (超過一週末前進)
+    # 右下文字框 (超過一週未前進)
     tb_s1_right = s1.shapes.add_textbox(Inches(5.75), Inches(bottom_y_s1), Inches(7.35), Inches(7.35 - bottom_y_s1))
     tf_s1_r = tb_s1_right.text_frame
     tf_s1_r.word_wrap = True
-    _ppt_add_bullet_header(tf_s1_r, True, "超過一週末前進:")
+    _ppt_add_bullet_header(tf_s1_r, True, "超過一週未前進:")
     if stalled_wafers_list:
         for st_w in stalled_wafers_list[:8]:
             c_rgb = (146, 39, 143) if st_w["has_reason"] else (80, 80, 80)
@@ -2885,7 +2889,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         _ppt_add_sub_line(tf_s1_r, "NA", color=(150, 150, 150))
 
     # =====================================================================
-    # Slide 2: Wafer in Process by Stage (含前後週比較、本週出貨標示、下方雙欄摘要)
+    # Slide 2: Wafer in Process by Stage (智慧防重疊推進軌跡 + 下方雙欄原生表格)
     # =====================================================================
     s2 = prs.slides.add_slide(blank_layout)
     _ppt_add_tsri_logo(s2)
@@ -2918,15 +2922,16 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     r_t2.font.bold = True
     r_t2.font.color.rgb = RGBColor(192, 0, 0)
 
-    div2 = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.06), Inches(13.333), Inches(1.06))
+    div2 = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.04), Inches(13.333), Inches(1.04))
     div2.line.color.rgb = RGBColor(184, 134, 11)
     div2.line.width = Pt(2.8)
 
     c_left = 0.40
     c_right = 12.42
     c_span = c_right - c_left
-    sec_y = 1.78
-    axis_y = 4.10
+    sec_y = 1.44
+    axis_y = 3.96
+    ship_bar_x = c_right + 0.13
 
     def to_in_x(vx):
         return c_left + (vx / 100.0) * c_span
@@ -2964,18 +2969,93 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         if sorted_bars[idx_b]["draw_x"] - sorted_bars[idx_b - 1]["draw_x"] < 0.18:
             sorted_bars[idx_b]["draw_x"] = sorted_bars[idx_b - 1]["draw_x"] + 0.18
 
+    step_draw_x_map = {b["step"]: b["draw_x"] for b in sorted_bars}
+
+    # 先進行前後週比較軌跡之「水平區間防碰撞分層 (Interval Lane Packing)」，以動態計算長條圖安全高度
+    prog_tracks = {}
+    for w in ksr_wip_list:
+        if w.get("delta", 0) > 0 or w.get("is_new_ko"):
+            tk = ("WIP", w["prev_step"] if not w["is_new_ko"] else "New", w["curr_step"])
+            if tk not in prog_tracks:
+                prog_tracks[tk] = {
+                    "x1": to_in_x(w["x_prev"]),
+                    "x2": step_draw_x_map.get(w["curr_step"], to_in_x(w["x_curr"])),
+                    "p_lbl": "Kick-off" if w["is_new_ko"] else f"S{w['prev_step']}",
+                    "c_lbl": f"S{w['curr_step']}",
+                    "wids": [],
+                    "is_ship": False,
+                }
+            if w["wid"] not in prog_tracks[tk]["wids"]:
+                prog_tracks[tk]["wids"].append(w["wid"])
+
+    for sw in this_week_shipped_list:
+        tk = ("SHIP", sw["prev_step"], "Ship")
+        if tk not in prog_tracks:
+            prog_tracks[tk] = {
+                "x1": to_in_x(sw["x_prev"]),
+                "x2": ship_bar_x,
+                "p_lbl": f"S{sw['prev_step']}",
+                "c_lbl": "Ship",
+                "wids": [],
+                "is_ship": True,
+            }
+        if sw["wid"] not in prog_tracks[tk]["wids"]:
+            prog_tracks[tk]["wids"].append(sw["wid"])
+
+    track_list = list(prog_tracks.values())
+    for tr in track_list:
+        wids_join = "/".join(tr["wids"][:2]) + (".." if len(tr["wids"]) > 2 else "")
+        lbl_t = f"{wids_join}: {tr['p_lbl']} ➔ {tr['c_lbl']}"
+        tr["lbl_t"] = lbl_t
+
+        x1_d = tr["x1"]
+        x2_d = tr["x2"]
+        if x2_d - x1_d < 0.24:
+            x1_d = max(c_left, x2_d - 0.24)
+            if x2_d - x1_d < 0.24:
+                x2_d = x1_d + 0.24
+        tr["x1_draw"] = x1_d
+        tr["x2_draw"] = x2_d
+
+        est_w = max(1.10, len(lbl_t) * 0.072 + 0.18)
+        mid_x = (x1_d + x2_d) / 2.0
+        lbl_l = max(0.12, min(13.20 - est_w, mid_x - est_w / 2.0))
+        tr["lbl_l"] = lbl_l
+        tr["lbl_w"] = est_w
+        tr["occ_l"] = min(x1_d - 0.06, lbl_l)
+        tr["occ_r"] = max(x2_d + 0.06, lbl_l + est_w)
+
+    track_list.sort(key=lambda t: (round(t["x1_draw"], 1), -(t["x2_draw"] - t["x1_draw"])))
+    packed_lanes = []
+    for tr in track_list:
+        placed_lane = None
+        for l_idx, ivs in enumerate(packed_lanes):
+            if all(tr["occ_r"] + 0.14 < iv_l or tr["occ_l"] - 0.14 > iv_r for iv_l, iv_r in ivs):
+                placed_lane = l_idx
+                ivs.append((tr["occ_l"], tr["occ_r"]))
+                break
+        if placed_lane is None:
+            placed_lane = len(packed_lanes)
+            packed_lanes.append([(tr["occ_l"], tr["occ_r"])])
+        tr["lane"] = placed_lane
+
+    num_lanes = len(packed_lanes)
+    first_lane_y = 1.74
+    lane_step = 0.26 if num_lanes <= 4 else max(0.19, 0.85 / float(num_lanes - 1))
+    lowest_lane_y = (first_lane_y + (num_lanes - 1) * lane_step) if num_lanes > 0 else 1.55
+
     active_xs = [b["draw_x"] for b in sorted_bars]
     if this_week_shipped_list:
-        active_xs.append(c_right + 0.14)
+        active_xs.append(ship_bar_x)
 
     for b_lbl, b_vx in b_ticks:
         bx = to_in_x(b_vx)
-        vline = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(1.36), Inches(bx), Inches(4.56))
+        vline = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(1.18), Inches(bx), Inches(4.36))
         vline.line.color.rgb = RGBColor(216, 220, 224)
         vline.line.width = Pt(1.2)
         vline.line.dash_style = MSO_LINE_DASH_STYLE.DASH
 
-        if all(abs(bx - ax) > 0.22 for ax in active_xs):
+        if all(abs(bx - ax) > 0.25 for ax in active_xs):
             tick_b = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(axis_y - 0.06), Inches(bx), Inches(axis_y + 0.06))
             tick_b.line.color.rgb = RGBColor(150, 150, 150)
             tick_b.line.width = Pt(1.1)
@@ -2997,7 +3077,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         sline.line.width = Pt(1.3)
         _ppt_add_arrow_ends(sline.line, head=True, tail=True)
 
-        tb_sec = s2.shapes.add_textbox(Inches(sx1), Inches(sec_y - 0.28), Inches(sx2 - sx1), Inches(0.25))
+        tb_sec = s2.shapes.add_textbox(Inches(sx1), Inches(sec_y - 0.27), Inches(sx2 - sx1), Inches(0.24))
         ps = tb_sec.text_frame.paragraphs[0]
         ps.alignment = PP_ALIGN.CENTER
         rs = ps.add_run()
@@ -3021,7 +3101,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         r_ax.font.color.rgb = RGBColor(0, 0, 0)
 
     max_bar_cnt = max([len(b["items"]) for b in sorted_bars] + [len(this_week_shipped_list), 4])
-    unit_bar_h = 1.45 / float(max_bar_cnt)
+    avail_bar_h = max(0.75, min(1.38, (axis_y - 0.24) - (lowest_lane_y + 0.12)))
+    unit_bar_h = avail_bar_h / float(max_bar_cnt)
     bar_w_in = 0.12
     last_lbl_x = -99.0
 
@@ -3049,7 +3130,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             rect.line.width = Pt(1.0)
             curr_by -= sh_h
 
-        tb_cnt = s2.shapes.add_textbox(Inches(bx - 0.20), Inches(curr_by - 0.25), Inches(0.40), Inches(0.24))
+        tb_cnt = s2.shapes.add_textbox(Inches(bx - 0.20), Inches(curr_by - 0.24), Inches(0.40), Inches(0.23))
         pc = tb_cnt.text_frame.paragraphs[0]
         pc.alignment = PP_ALIGN.CENTER
         rc = pc.add_run()
@@ -3059,23 +3140,23 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         rc.font.bold = True
         rc.font.color.rgb = RGBColor(0, 0, 0)
 
-        tier_dy = 0.06 if (bx - last_lbl_x >= 0.28) else 0.26
+        tier_dy = 0.06 if (bx - last_lbl_x >= 0.28) else 0.25
         if tier_dy == 0.06:
             last_lbl_x = bx
             tick = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(axis_y), Inches(bx), Inches(axis_y + 0.06))
             tick.line.color.rgb = RGBColor(0, 0, 0)
             tick.line.width = Pt(1.3)
         else:
-            tick = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(axis_y), Inches(bx), Inches(axis_y + 0.23))
+            tick = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(axis_y), Inches(bx), Inches(axis_y + 0.22))
             tick.line.color.rgb = RGBColor(85, 85, 85)
             tick.line.width = Pt(1.0)
-            dot_t = s2.shapes.add_shape(MSO_SHAPE.OVAL, Inches(bx - 0.02), Inches(axis_y + 0.22), Inches(0.04), Inches(0.04))
+            dot_t = s2.shapes.add_shape(MSO_SHAPE.OVAL, Inches(bx - 0.02), Inches(axis_y + 0.21), Inches(0.04), Inches(0.04))
             dot_t.fill.solid()
             dot_t.fill.fore_color.rgb = RGBColor(85, 85, 85)
             dot_t.line.fill.background()
 
         lbl_step_s = f"T{b['step'].split('.')[1]}" if "." in str(b["step"]) else str(b["step"])
-        tb_st = s2.shapes.add_textbox(Inches(bx - 0.24), Inches(axis_y + tier_dy), Inches(0.48), Inches(0.24))
+        tb_st = s2.shapes.add_textbox(Inches(bx - 0.24), Inches(axis_y + tier_dy), Inches(0.48), Inches(0.23))
         pst = tb_st.text_frame.paragraphs[0]
         pst.alignment = PP_ALIGN.CENTER
         rst = pst.add_run()
@@ -3085,8 +3166,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         rst.font.bold = True
         rst.font.color.rgb = RGBColor(0, 0, 0)
 
-    # 若本週有完成出貨晶圓，於數線最右端 (Step 116 右側) 畫出藍色長條圖與前進箭頭！
-    ship_bar_x = c_right + 0.13
+    # 若本週有完成出貨晶圓，於數線最右端 (Step 116 右側) 畫出藍色長條圖
     if this_week_shipped_list:
         sh_cnt = len(this_week_shipped_list)
         sh_bar_h = sh_cnt * unit_bar_h
@@ -3102,7 +3182,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         sh_rect.line.color.rgb = RGBColor(0, 0, 0)
         sh_rect.line.width = Pt(1.0)
 
-        tb_sh_c = s2.shapes.add_textbox(Inches(ship_bar_x - 0.24), Inches(axis_y - sh_bar_h - 0.25), Inches(0.48), Inches(0.24))
+        tb_sh_c = s2.shapes.add_textbox(Inches(ship_bar_x - 0.24), Inches(axis_y - sh_bar_h - 0.24), Inches(0.48), Inches(0.23))
         psc = tb_sh_c.text_frame.paragraphs[0]
         psc.alignment = PP_ALIGN.CENTER
         rsc = psc.add_run()
@@ -3112,7 +3192,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         rsc.font.bold = True
         rsc.font.color.rgb = RGBColor(0, 0, 238)
 
-        tb_sh_l = s2.shapes.add_textbox(Inches(ship_bar_x - 0.35), Inches(axis_y + 0.24), Inches(0.70), Inches(0.24))
+        tb_sh_l = s2.shapes.add_textbox(Inches(ship_bar_x - 0.35), Inches(axis_y + 0.23), Inches(0.70), Inches(0.23))
         psl = tb_sh_l.text_frame.paragraphs[0]
         psl.alignment = PP_ALIGN.CENTER
         rsl = psl.add_run()
@@ -3122,106 +3202,152 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         rsl.font.bold = True
         rsl.font.color.rgb = RGBColor(0, 0, 238)
 
-    # 繪製前後週比較前進軌跡 (包含在製推進 + 本週完成出貨軌跡)
-    prog_tracks = {}
-    for w in ksr_wip_list:
-        if w.get("delta", 0) > 0 or w.get("is_new_ko"):
-            tk = ("WIP", w["prev_step"] if not w["is_new_ko"] else "New", w["curr_step"])
-            if tk not in prog_tracks:
-                prog_tracks[tk] = {
-                    "x1": to_in_x(w["x_prev"]),
-                    "x2": to_in_x(w["x_curr"]),
-                    "p_lbl": "Kick-off" if w["is_new_ko"] else f"S{w['prev_step']}",
-                    "c_lbl": f"S{w['curr_step']}",
-                    "wids": [],
-                    "is_ship": False,
-                }
-            if w["wid"] not in prog_tracks[tk]["wids"]:
-                prog_tracks[tk]["wids"].append(w["wid"])
-
-    for sw in this_week_shipped_list:
-        tk = ("SHIP", sw["prev_step"], "Ship")
-        if tk not in prog_tracks:
-            prog_tracks[tk] = {
-                "x1": to_in_x(sw["x_prev"]),
-                "x2": ship_bar_x,
-                "p_lbl": f"S{sw['prev_step']}",
-                "c_lbl": "Ship",
-                "wids": [],
-                "is_ship": True,
-            }
-        if sw["wid"] not in prog_tracks[tk]["wids"]:
-            prog_tracks[tk]["wids"].append(sw["wid"])
-
-    for idx_tr, tr in enumerate(list(prog_tracks.values())[:6]):
-        lane_y = 2.02 + (idx_tr % 4) * 0.26
-        x1_in = tr["x1"]
-        x2_in = max(tr["x2"], x1_in + 0.20)
+    # 依防碰撞分層結果繪製所有前後週推進軌跡箭頭 (絕不重疊)
+    lbl_font_pt = 8.0 if num_lanes <= 4 else 7.2
+    for tr in track_list:
+        lane_y = first_lane_y + tr["lane"] * lane_step
+        x1_in = tr["x1_draw"]
+        x2_in = tr["x2_draw"]
         tr_rgb = (0, 0, 238) if tr["is_ship"] else (13, 110, 253)
 
-        # 上週起始位置虛線圓點
-        dot = s2.shapes.add_shape(MSO_SHAPE.OVAL, Inches(x1_in - 0.045), Inches(lane_y - 0.045), Inches(0.09), Inches(0.09))
+        dot = s2.shapes.add_shape(MSO_SHAPE.OVAL, Inches(x1_in - 0.038), Inches(lane_y - 0.038), Inches(0.076), Inches(0.076))
         dot.fill.solid()
         dot.fill.fore_color.rgb = RGBColor(255, 255, 255)
         dot.line.color.rgb = RGBColor(*tr_rgb)
-        dot.line.width = Pt(1.3)
+        dot.line.width = Pt(1.2)
 
-        arr = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1_in + 0.05), Inches(lane_y), Inches(x2_in - 0.02), Inches(lane_y))
+        arr = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(x1_in + 0.042), Inches(lane_y), Inches(x2_in), Inches(lane_y))
         arr.line.color.rgb = RGBColor(*tr_rgb)
-        arr.line.width = Pt(1.6)
+        arr.line.width = Pt(1.5)
         if tr["is_ship"]:
             arr.line.dash_style = MSO_LINE_DASH_STYLE.DASH
         _ppt_add_arrow_ends(arr.line, head=False, tail=True)
 
-        wids_join = "/".join(tr["wids"][:2]) + (".." if len(tr["wids"]) > 2 else "")
-        lbl_t = f"{wids_join}: {tr['p_lbl']} ➔ {tr['c_lbl']}"
-        mid_x = (x1_in + x2_in) / 2.0
-        tb_tr = s2.shapes.add_textbox(Inches(max(0.20, min(11.1, mid_x - 1.05))), Inches(lane_y - 0.21), Inches(2.10), Inches(0.20))
+        tb_tr = s2.shapes.add_textbox(Inches(tr["lbl_l"]), Inches(lane_y - 0.19), Inches(tr["lbl_w"]), Inches(0.18))
+        tb_tr.text_frame.margin_left = tb_tr.text_frame.margin_right = 0
+        tb_tr.text_frame.margin_top = tb_tr.text_frame.margin_bottom = 0
+        tb_tr.text_frame.word_wrap = False
         ptr = tb_tr.text_frame.paragraphs[0]
         ptr.alignment = PP_ALIGN.CENTER
         rtr = ptr.add_run()
-        rtr.text = lbl_t
+        rtr.text = tr["lbl_t"]
         rtr.font.name = "Microsoft JhengHei"
-        rtr.font.size = Pt(8.5)
+        rtr.font.size = Pt(lbl_font_pt)
         rtr.font.bold = True
         rtr.font.color.rgb = RGBColor(*tr_rgb)
 
-    # Slide 2 下方雙欄文字摘要區 (左欄: Processed Wafer；右欄: 下週需注意機況)
-    bottom_y_s2 = 4.72
+    # Slide 2 下方雙欄原生表格區 (左表: Processed Wafer；右表: 下週需注意機況)
+    hdr_y_s2 = 4.44
+    tbl_y_s2 = 4.76
+    avail_tbl_h_s2 = 2.56
 
-    # 左下: Processed Wafer (表列出 Wafer ID / 前進多少步數 / 目前 Section，若無則 NA)
-    tb_s2_left = s2.shapes.add_textbox(Inches(0.18), Inches(bottom_y_s2), Inches(6.25), Inches(7.35 - bottom_y_s2))
-    tf_s2_l = tb_s2_left.text_frame
-    tf_s2_l.word_wrap = True
-    _ppt_add_bullet_header(tf_s2_l, True, "Processed Wafer:")
+    def _build_s2_summary_table(left_in, col_ws, headers_list, data_rows):
+        n_r = 1 + max(len(data_rows), 1)
+        n_c = len(col_ws)
+        r_h = min(0.28, max(0.19, avail_tbl_h_s2 / float(n_r)))
+        f_sz = 8.5 if n_r <= 9 else 7.8
 
-    processed_lines = []
+        t_sh = s2.shapes.add_table(
+            n_r,
+            n_c,
+            Inches(left_in),
+            Inches(tbl_y_s2),
+            Inches(sum(col_ws)),
+            Inches(r_h * n_r),
+        )
+        tbl_obj = t_sh.table
+        t_pr = tbl_obj._tbl.tblPr
+        st_el = t_pr.find(qn("a:tableStyleId"))
+        if st_el is not None:
+            t_pr.remove(st_el)
+
+        for ci, cw in enumerate(col_ws):
+            tbl_obj.columns[ci].width = Inches(cw)
+        for ri in range(n_r):
+            tbl_obj.rows[ri].height = Inches(r_h)
+
+        for ci, h_str in enumerate(headers_list):
+            hc = tbl_obj.cell(0, ci)
+            hc.fill.solid()
+            hc.fill.fore_color.rgb = RGBColor(248, 249, 250)
+            _ppt_set_cell_border(hc, "DEE2E6")
+            _ppt_set_cell_text(hc, h_str, font_size=8.5, bold=True, color=(73, 80, 87), align=PP_ALIGN.CENTER if ci == 1 else PP_ALIGN.LEFT)
+
+        if not data_rows:
+            for ci in range(n_c):
+                ec = tbl_obj.cell(1, ci)
+                ec.fill.solid()
+                ec.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                _ppt_set_cell_border(ec, "DEE2E6")
+            tbl_obj.cell(1, 0).merge(tbl_obj.cell(1, n_c - 1))
+            _ppt_set_cell_text(tbl_obj.cell(1, 0), "NA", font_size=9.0, color=(150, 150, 150), align=PP_ALIGN.CENTER)
+        else:
+            for ri_d, row_spec in enumerate(data_rows, start=1):
+                row_bg = row_spec.get("bg", (255, 255, 255))
+                cells_info = row_spec["cells"]
+                for ci, c_inf in enumerate(cells_info):
+                    dc = tbl_obj.cell(ri_d, ci)
+                    dc.fill.solid()
+                    dc.fill.fore_color.rgb = RGBColor(*row_bg)
+                    _ppt_set_cell_border(dc, "DEE2E6")
+                    _ppt_set_cell_text(
+                        dc,
+                        c_inf["text"],
+                        font_size=f_sz,
+                        bold=c_inf.get("bold", False),
+                        color=c_inf.get("color", (33, 37, 41)),
+                        align=c_inf.get("align", PP_ALIGN.LEFT),
+                    )
+
+    # 左下: Processed Wafer 標題 + 3 欄原生表格
+    tb_s2_lh = s2.shapes.add_textbox(Inches(0.16), Inches(hdr_y_s2), Inches(6.25), Inches(0.30))
+    _ppt_add_bullet_header(tb_s2_lh.text_frame, True, "Processed Wafer:", font_size=13.0)
+
+    proc_table_rows = []
     for w in ksr_wip_list:
         if w.get("is_new_ko"):
-            processed_lines.append(f"{w['wid']}  /  +{w['curr_num']} 步 (New Kick-off)  /  {w['section']}")
+            proc_table_rows.append({
+                "bg": (255, 255, 255),
+                "cells": [
+                    {"text": w["wid"], "bold": True},
+                    {"text": f"+{w['curr_num']} 步 (New Kick-off)", "align": PP_ALIGN.CENTER},
+                    {"text": w["section"]},
+                ],
+            })
         elif w.get("delta", 0) > 0:
-            processed_lines.append(f"{w['wid']}  /  +{w['delta']} 步 (Step {w['prev_step']}➔{w['curr_step']})  /  {w['section']}")
+            proc_table_rows.append({
+                "bg": (255, 255, 255),
+                "cells": [
+                    {"text": w["wid"], "bold": True},
+                    {"text": f"+{w['delta']} 步 (Step {w['prev_step']} ➔ {w['curr_step']})", "align": PP_ALIGN.CENTER},
+                    {"text": w["section"]},
+                ],
+            })
     for sw in this_week_shipped_list:
-        processed_lines.append(f"{sw['wid']}  /  +{sw['delta']} 步 (Step {sw['prev_step']}➔Done)  /  Shipped ({sw['ship_mmdd']})")
+        proc_table_rows.append({
+            "bg": (240, 247, 255),
+            "cells": [
+                {"text": sw["wid"], "bold": True, "color": (13, 110, 253)},
+                {"text": f"+{sw['delta']} 步 (Step {sw['prev_step']} ➔ Done)", "align": PP_ALIGN.CENTER, "color": (13, 110, 253)},
+                {"text": f"Shipped ({sw['ship_mmdd']})", "bold": True, "color": (13, 110, 253)},
+            ],
+        })
 
-    if processed_lines:
-        for pl in processed_lines[:8]:
-            _ppt_add_sub_line(tf_s2_l, pl, color=(33, 37, 41), font_size=11.5)
-    else:
-        _ppt_add_sub_line(tf_s2_l, "NA", color=(150, 150, 150))
+    _build_s2_summary_table(
+        0.16,
+        [1.32, 2.53, 2.40],
+        ["Wafer ID", "前進步數", "目前 Section"],
+        proc_table_rows[:12],
+    )
 
-    # 右下: 下週需注意機況 (目前站點下一站機台 / 機台狀態 (UP/DACT)，可自行添加，若無則 NA)
-    tb_s2_right = s2.shapes.add_textbox(Inches(6.65), Inches(bottom_y_s2), Inches(6.45), Inches(7.35 - bottom_y_s2))
-    tf_s2_r = tb_s2_right.text_frame
-    tf_s2_r.word_wrap = True
-    _ppt_add_bullet_header(tf_s2_r, True, "下週需注意機況:")
+    # 右下: 下週需注意機況 標題 + 3 欄原生表格
+    tb_s2_rh = s2.shapes.add_textbox(Inches(6.66), Inches(hdr_y_s2), Inches(6.48), Inches(0.30))
+    _ppt_add_bullet_header(tb_s2_rh.text_frame, True, "下週需注意機況:", font_size=13.0)
 
-    # 優先列出 Case Center 標記停機 (DACT) 的機台，其次列出在製晶圓即將進入的下一站機台
     watch_items = sorted(
         next_tool_watch.values(),
         key=lambda x: (0 if x["state"] == "DACT" else 1, _tool_numeric_sort_key(x["tool"])),
     )
-    # 亦納入 Case Center 有標記本週停機但目前無晶圓在當站/下一站的 DACT 機台
     for tk_u, c_inf in case_down_map.items():
         if c_inf.get("had_downtime") and all(w_it["tool"].upper() != tk_u for w_it in watch_items):
             canon_t = next((tid for _, tid, _ in CASE_CENTER_TOOLS if tid.upper() == tk_u), tk_u)
@@ -3233,21 +3359,33 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                 "roles": set(),
             })
 
-    if watch_items:
-        for wi in watch_items[:7]:
-            st_lbl = wi["state"]
-            note_sfx = f" — {wi['note']}" if (st_lbl == "DACT" and wi.get("note")) else ""
-            w_sfx = f" ({', '.join(wi['wafers'][:3])})" if wi.get("wafers") else ""
-            c_col = (192, 0, 0) if st_lbl == "DACT" else (33, 37, 41)
-            _ppt_add_sub_line(
-                tf_s2_r,
-                f"{wi['tool']}  /  {st_lbl}{w_sfx}{note_sfx}",
-                color=c_col,
-                bold=(st_lbl == "DACT"),
-                font_size=11.5,
-            )
-    else:
-        _ppt_add_sub_line(tf_s2_r, "NA", color=(150, 150, 150))
+    watch_table_rows = []
+    for wi in watch_items[:12]:
+        is_dact = (wi["state"] == "DACT")
+        w_str = ", ".join(wi["wafers"][:4]) + (".." if len(wi["wafers"]) > 4 else "")
+        note_str = wi.get("note", "") if is_dact else ""
+        if w_str and note_str:
+            detail_txt = f"{w_str} ｜ {note_str}"
+        elif note_str:
+            detail_txt = note_str
+        else:
+            detail_txt = w_str
+
+        watch_table_rows.append({
+            "bg": (255, 245, 245) if is_dact else (255, 255, 255),
+            "cells": [
+                {"text": wi["tool"], "bold": True, "color": (192, 0, 0) if is_dact else (33, 37, 41)},
+                {"text": wi["state"], "bold": True, "color": (192, 0, 0) if is_dact else (25, 135, 84), "align": PP_ALIGN.CENTER},
+                {"text": detail_txt, "color": (192, 0, 0) if is_dact else (33, 37, 41)},
+            ],
+        })
+
+    _build_s2_summary_table(
+        6.66,
+        [1.28, 1.05, 4.15],
+        ["機台", "機台狀態", "對應 Wafer / 備註"],
+        watch_table_rows,
+    )
 
     out_buf = BytesIO()
     prs.save(out_buf)
