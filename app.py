@@ -3684,6 +3684,7 @@ def build_tool_history_records(df_route, df_logs):
 
     w_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
     s_col = next((c for c in df_route.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+    d_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
     m_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
     t_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
     f_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
@@ -3708,6 +3709,7 @@ def build_tool_history_records(df_route, df_logs):
 
     w_list = df_route[w_col].tolist()
     s_list = df_route[s_col].tolist() if s_col in df_route.columns else [""] * len(w_list)
+    d_list = df_route[d_col].tolist() if d_col in df_route.columns else [""] * len(w_list)
     m_list = df_route[m_col].tolist() if m_col in df_route.columns else [""] * len(w_list)
     t_list = df_route[t_col].tolist() if t_col in df_route.columns else [""] * len(w_list)
     f_list = df_route[f_col].tolist()
@@ -3741,12 +3743,15 @@ def build_tool_history_records(df_route, df_logs):
                 canon_mod = tool_default_mod.get(canon_tool.upper(), "")
 
             step_clean = clean_step(s_list[i])
+            desc_clean = str(d_list[i]).strip()
             in_time = prev_co_time if prev_co_time else (co_raw if step_clean == "1" else "")
 
             records.append({
                 "Module": canon_mod,
                 "機台": canon_tool,
                 "Wafer ID": wid_s,
+                "Step": step_clean,
+                "Step Description": desc_clean,
                 "下貨時間": in_time,
                 "過貨時間": co_raw,
             })
@@ -3785,7 +3790,10 @@ def render_tool_history_fragment(history_records):
         else [r for r in history_records if r["機台"] == selected_tool]
     )
 
-    df_th = pd.DataFrame(filtered, columns=["Module", "機台", "Wafer ID", "下貨時間", "過貨時間"])
+    df_th = pd.DataFrame(
+        filtered,
+        columns=["Module", "機台", "Wafer ID", "Step", "Step Description", "下貨時間", "過貨時間"],
+    )
     st.dataframe(
         df_th,
         use_container_width=True,
