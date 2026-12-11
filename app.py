@@ -275,6 +275,7 @@ div[data-testid="stSelectbox"]:has(input[aria-label="ksr_tech_filter"]) div[data
 div[data-testid="stSelectbox"]:has(input[aria-label="ksr_shuttle_filter"]) div[data-baseweb="select"] > div,
 div[data-testid="stSelectbox"]:has(input[aria-label="bank_shuttle_filter"]) div[data-baseweb="select"] > div,
 div[data-testid="stSelectbox"]:has(input[aria-label="shipped_shuttle_filter"]) div[data-baseweb="select"] > div,
+div[data-testid="stSelectbox"]:has(input[aria-label="tool_history_filter"]) div[data-baseweb="select"] > div,
 .ksr-compact-filter div[data-baseweb="select"] > div {
     min-height: 32px !important;
     height: 32px !important;
@@ -3665,8 +3666,135 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
             case_db_map.get(tid_sel.upper(), {}),
         )
 
+
 # =========================================================================
-# 3. 七大分頁籤主畫面
+# 2.9 Tool History 機台過貨歷史組裝與極簡篩選區塊 (無 Icon / 無備註文字)
+# =========================================================================
+def _is_valid_timestamp_str(val):
+    s = str(val).strip()
+    if not s:
+        return False
+    if s.upper() in ["NAN", "NONE", "BANK", "HOLD", "INPR", "SCRP", "SKIP"]:
+        return False
+    return bool(re.search(r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}", s))
+
+def build_tool_history_records(df_route, df_logs):
+    if df_route is None or df_route.empty:
+        return []
+
+    w_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+    s_col = next((c for c in df_route.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+    m_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
+    t_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
+    f_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
+
+    if w_col not in df_route.columns or f_col not in df_route.columns:
+        return []
+
+    # 整理每片晶圓的第 1 站 Kick-off 時間 (來自 wafer_status 的 KICK OFF 動作，供 Step 1 作為下貨時間)
+    kickoff_map = {}
+    if df_logs is not None and not df_logs.empty:
+        lw_cols = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+        la_col = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
+        lt_col = next((c for c in df_logs.columns if "check out" in str(c).lower()), "Check out Time")
+        if lw_cols and la_col in df_logs.columns and lt_col in df_logs.columns:
+            lw_c = lw_cols[0]
+            for wv, av, tv in zip(df_logs[lw_c].tolist(), df_logs[la_col].tolist(), df_logs[lt_col].tolist()):
+                if str(av).strip().upper() == "KICK OFF" and _is_valid_timestamp_str(tv):
+                    kickoff_map[str(wv).strip().upper()] = str(tv).strip()
+
+    mod_norm = {m.upper(): m for m in CASE_CENTER_MODULES}
+    tool_default_mod = {tid.upper(): mod for mod, tid, _ in CASE_CENTER_TOOLS}
+
+    w_list = df_route[w_col].tolist()
+    s_list = df_route[s_col].tolist() if s_col in df_route.columns else [""] * len(w_list)
+    m_list = df_route[m_col].tolist() if m_col in df_route.columns else [""] * len(w_list)
+    t_list = df_route[t_col].tolist() if t_col in df_route.columns else [""] * len(w_list)
+    f_list = df_route[f_col].tolist()
+
+    wafer_buckets = {}
+    for idx, wid_raw in enumerate(w_list):
+        wid_s = str(wid_raw).strip()
+        if wid_s:
+            wafer_buckets.setdefault(wid_s, []).append(idx)
+
+    records = []
+    for wid_s, idxs in wafer_buckets.items():
+        prev_co_time = kickoff_map.get(wid_s.upper(), "")
+        for i in idxs:
+            co_raw = str(f_list[i]).strip()
+            if not _is_valid_timestamp_str(co_raw):
+                # SKIP 不重置上一站完成時間，使跳站後的下一站能正確接續上一有效站的完成時間作為下貨時間
+                if co_raw.upper() != "SKIP":
+                    prev_co_time = ""
+                continue
+
+            raw_tool = str(t_list[i]).strip()
+            canon_tool = _match_route_tool_to_canonical(raw_tool)
+            if not canon_tool:
+                prev_co_time = co_raw
+                continue
+
+            raw_mod = str(m_list[i]).strip()
+            canon_mod = mod_norm.get(raw_mod.upper(), raw_mod)
+            if not canon_mod:
+                canon_mod = tool_default_mod.get(canon_tool.upper(), "")
+
+            step_clean = clean_step(s_list[i])
+            in_time = prev_co_time if prev_co_time else (co_raw if step_clean == "1" else "")
+
+            records.append({
+                "Module": canon_mod,
+                "機台": canon_tool,
+                "Wafer ID": wid_s,
+                "下貨時間": in_time,
+                "過貨時間": co_raw,
+            })
+            prev_co_time = co_raw
+
+    records.sort(key=lambda r: r["過貨時間"], reverse=True)
+    return records
+
+@optional_fragment
+def render_tool_history_fragment(history_records):
+    std_tools = []
+    for _, tid, _ in CASE_CENTER_TOOLS:
+        if tid not in std_tools:
+            std_tools.append(tid)
+    for r in history_records:
+        t_val = r["機台"]
+        if t_val and t_val not in std_tools:
+            std_tools.append(t_val)
+
+    tool_options = ["All Tools"] + std_tools
+
+    _, th_col_filter = st.columns([6.4, 1.6], vertical_alignment="bottom")
+    with th_col_filter:
+        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+        selected_tool = st.selectbox(
+            "tool_history_filter",
+            options=tool_options,
+            index=0,
+            label_visibility="collapsed",
+        )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    filtered = (
+        history_records
+        if selected_tool == "All Tools"
+        else [r for r in history_records if r["機台"] == selected_tool]
+    )
+
+    df_th = pd.DataFrame(filtered, columns=["Module", "機台", "Wafer ID", "下貨時間", "過貨時間"])
+    st.dataframe(
+        df_th,
+        use_container_width=True,
+        hide_index=True,
+        height=560,
+    )
+
+# =========================================================================
+# 3. 八大分頁籤主畫面
 # =========================================================================
 # 啟動時平行預載雲端三張分頁 (若已在 180 秒快取內則 0 毫秒直接跳過)
 prefetch_all_sheets_parallel()
@@ -3678,7 +3806,8 @@ all_tabs = st.tabs([
     "📦 Bank Wafers", 
     "📊 Wafer Overview", 
     "📈 Key Stage Report (KSR)",
-    "🛠️ Case Center"
+    "🛠️ Case Center",
+    "Tool History"
 ])
 
 # =========================================================================
@@ -5222,5 +5351,15 @@ with all_tabs[6]:
         tool_wip_wafers_map,
         case_db_map,
     )
+
+
+# =========================================================================
+# 頁籤 8: Tool History (極簡機台過貨歷史查詢：僅機台篩選選單 + 5 欄明細表)
+# =========================================================================
+with all_tabs[7]:
+    df_route_th, _ = fetch_route_data_via_csv("route_template")
+    df_logs_th, _ = fetch_route_data_via_csv("wafer_status")
+    tool_hist_records = build_tool_history_records(df_route_th, df_logs_th)
+    render_tool_history_fragment(tool_hist_records)
 
 # === END OF APP.PY ===
