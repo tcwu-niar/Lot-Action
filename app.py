@@ -581,39 +581,36 @@ def optional_fragment(func):
         return st.experimental_fragment(func)
     return func
 
-@st.cache_data(ttl=600, show_spinner=False)
-def _discover_sheet_gid_map():
-    headers = {
+@st.cache_resource
+def _get_http_session():
+    sess = requests.Session()
+    sess.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
+    })
+    adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10)
+    sess.mount("https://", adapter)
+    return sess
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _discover_sheet_gid_map():
+    sess = _get_http_session()
     gid_map = {"route_template": "0"}
     try:
-        for u in [
-            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/htmlview",
-            f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/edit"
-        ]:
-            resp = requests.get(u, headers=headers, timeout=12)
-            if resp.status_code == 200:
-                txt = resp.text
-                # 解析 htmlview 的 items.push({name: "...", ..., gid: "..."})
-                for m in re.finditer(r'name:\s*"([^"]+)"[^}]*?gid:\s*"(\d+)"', txt):
-                    gid_map[m.group(1).strip().lower()] = m.group(2)
-                # 解析 edit 頁面的 JSON 結構 [gid, ["sheet_name", ...]] 或 "sheetId":gid,"title":"..."
-                for m in re.finditer(r'"sheetId":(\d+),"title":"([^"]+)"', txt):
-                    gid_map[m.group(2).strip().lower()] = m.group(1)
-                for m in re.finditer(r'\[\d+,\d+,"(\d+)",\[\{"1":\[\[0,0,"([^"]+)"', txt):
-                    gid_map[m.group(2).strip().lower()] = m.group(1)
-                if len(gid_map) > 1:
-                    break
+        # 僅抓取超輕量 htmlview (比 /edit 快 5 倍以上)
+        resp = sess.get(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/htmlview", timeout=6)
+        if resp.status_code == 200:
+            txt = resp.text
+            for m in re.finditer(r'name:\s*"([^"]+)"[^}]*?gid:\s*"(\d+)"', txt):
+                gid_map[m.group(1).strip().lower()] = m.group(2)
+            for m in re.finditer(r'"sheetId":(\d+),"title":"([^"]+)"', txt):
+                gid_map[m.group(2).strip().lower()] = m.group(1)
     except Exception:
         pass
     return gid_map
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=180, show_spinner=False)
 def _download_sheet_from_google(sheet_name="route_template"):
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    }
+    sess = _get_http_session()
     clean_target = str(sheet_name).strip()
     enc_sheet = requests.utils.quote(clean_target)
     candidate_urls = []
@@ -621,7 +618,6 @@ def _download_sheet_from_google(sheet_name="route_template"):
     if clean_target == "route_template":
         candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid=0")
     else:
-        # 1. 優先透過自動解析出的分頁 gid 使用 /export?format=csv，100% 完整匯出不受篩選器與 gviz 表頭合併影響
         gid_map = _discover_sheet_gid_map()
         matched_gid = gid_map.get(clean_target.lower())
         if not matched_gid:
@@ -629,55 +625,76 @@ def _download_sheet_from_google(sheet_name="route_template"):
                 if clean_target.lower() in k_name or k_name in clean_target.lower():
                     matched_gid = v_gid
                     break
+
+        # 🎯 關鍵加速：若 `case_center` 分頁尚未在試算表中建立 (不在 gid_map 裡)，直接快取回傳空表！
+        # 避免每次點擊都因為拋出 Exception 不進快取而重複發送 4 次失敗的 HTTP 請求與 sleep 等待！
+        if clean_target.lower() == "case_center" and not matched_gid and len(gid_map) > 1:
+            return pd.DataFrame()
+
         if matched_gid:
             candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/export?format=csv&gid={matched_gid}")
 
-        # 2. 備援使用 gviz 並強制指定 headers=1 (防止把無數值的多列資料合併進表頭！) 與相容分頁尾端空白
         candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&headers=1&sheet={enc_sheet}")
-        candidate_urls.append(f"https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}/gviz/tq?tqx=out:csv&headers=1&sheet={enc_sheet}%20")
 
     last_err = ""
     for url in candidate_urls:
-        for _ in range(2):
-            try:
-                response = requests.get(url, headers=headers, timeout=25)
-                if response.status_code == 200:
-                    head_sample = response.text[:300].lstrip().lower()
-                    if head_sample.startswith("<!doctype html") or head_sample.startswith("<html"):
-                        last_err = "試算表共用權限受阻（回傳了 Google 登入頁），請確認試算表權限設為「知道連結的任何人皆可檢視」"
-                        break
-                    
-                    df_data = pd.read_csv(StringIO(response.text), dtype=str)
-                    if df_data.empty and len(df_data.columns) <= 1:
-                        last_err = f"分頁 `{sheet_name}` 目前無資料或分頁名稱不符"
-                        break
+        try:
+            response = sess.get(url, timeout=12)
+            if response.status_code == 200:
+                head_sample = response.text[:300].lstrip().lower()
+                if head_sample.startswith("<!doctype html") or head_sample.startswith("<html"):
+                    last_err = "試算表共用權限受阻（回傳了 Google 登入頁），請確認試算表權限設為「知道連結的任何人皆可檢視」"
+                    break
 
-                    # 防護檢查：若未使用 headers=1 或回退到了預設頁籤 (gid=0)，檢查欄位是否包含預期欄位
-                    cols_clean = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
-                    if clean_target == "wafer_status":
-                        cols_lower = [c.lower() for c in cols_clean]
-                        if not any("action" == c or "action record" == c or "hold note" == c for c in cols_lower):
-                            last_err = f"分頁 `{sheet_name}` 欄位結構不符: {cols_clean[:5]}"
-                            break
-                    elif clean_target == "case_center":
-                        cols_lower = [c.lower() for c in cols_clean]
-                        if not any("tool id" == c or "tool record" == c or "機台紀錄" == c for c in cols_lower):
-                            last_err = f"分頁 `{sheet_name}` 尚未初始化或欄位不符"
-                            break
+                df_data = pd.read_csv(StringIO(response.text), dtype=str, na_filter=False)
+                if df_data.empty and len(df_data.columns) <= 1:
+                    if clean_target.lower() == "case_center":
+                        return pd.DataFrame()
+                    last_err = f"分頁 `{sheet_name}` 目前無資料或分頁名稱不符"
+                    continue
 
-                    df_data.columns = cols_clean
-                    df_data = df_data.fillna("")
-                    for col in df_data.columns:
-                        df_data[col] = df_data[col].astype(str).str.strip()
-                        df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
-                    return df_data
-                else:
-                    last_err = f"Google 伺服器回傳 HTTP {response.status_code}"
-            except Exception as e:
-                last_err = f"網路連線逾時或異常 ({e})"
-            time.sleep(0.5)
+                cols_clean = [str(c).strip().replace('\n', '').replace('\r', '') for c in df_data.columns]
+                if clean_target == "wafer_status":
+                    cols_lower = [c.lower() for c in cols_clean]
+                    if not any("action" == c or "action record" == c or "hold note" == c for c in cols_lower):
+                        last_err = f"分頁 `{sheet_name}` 欄位結構不符: {cols_clean[:5]}"
+                        continue
+                elif clean_target == "case_center":
+                    cols_lower = [c.lower() for c in cols_clean]
+                    if not any("tool id" == c or "tool record" == c or "機台紀錄" == c for c in cols_lower):
+                        # 分頁尚未建立時回傳空表並寫入快取，絕不拋出例外拖慢後續互動！
+                        return pd.DataFrame()
 
+                df_data.columns = cols_clean
+                for col in df_data.columns:
+                    df_data[col] = df_data[col].str.strip()
+                    df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
+                return df_data
+            else:
+                if clean_target.lower() == "case_center" and response.status_code in [400, 404]:
+                    return pd.DataFrame()
+                last_err = f"Google 伺服器回傳 HTTP {response.status_code}"
+        except Exception as e:
+            last_err = f"網路連線逾時或異常 ({e})"
+
+    if clean_target.lower() == "case_center":
+        return pd.DataFrame()
     raise RuntimeError(last_err)
+
+def prefetch_all_sheets_parallel():
+    """首次載入或按下 Refresh 時，使用多執行緒同時平行下載 3 個分頁，總耗時從串聯累加縮短為單一請求時間"""
+    _discover_sheet_gid_map()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [
+            ex.submit(_download_sheet_from_google, "route_template"),
+            ex.submit(_download_sheet_from_google, "wafer_status"),
+            ex.submit(_download_sheet_from_google, "case_center"),
+        ]
+        for f in futs:
+            try:
+                f.result()
+            except Exception:
+                pass
 
 def fetch_route_data_via_csv(sheet_name="route_template"):
     backup_key = f"_last_good_df_{sheet_name}"
@@ -691,7 +708,7 @@ def fetch_route_data_via_csv(sheet_name="route_template"):
             return st.session_state[backup_key], f"Cached ({err_msg})"
         return pd.DataFrame(), err_msg
 
-# 1. 供 Ongoing / KSR 抓取目前有效 HOLD / SCRP 備註 (同時支援 Action Record 與 Hold Note 欄位名)
+# 1. 供 Ongoing / KSR 抓取目前有效 HOLD / SCRP 備註 (向量化高速版，取代緩慢的 iterrows)
 def build_log_hold_note_map(df_logs):
     hold_map = {}
     if df_logs is None or df_logs.empty:
@@ -700,19 +717,23 @@ def build_log_hold_note_map(df_logs):
     ls_col = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
     lh_col = find_log_record_col(df_logs.columns)
     la_col = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
-    if lw_cols and ls_col in df_logs.columns and lh_col in df_logs.columns:
+    if lw_cols and ls_col in df_logs.columns and lh_col in df_logs.columns and la_col in df_logs.columns:
         lw_col = lw_cols[0]
-        for _, lrow in df_logs.iterrows():
-            k = (str(lrow.get(lw_col, "")).strip().upper(), clean_step(lrow.get(ls_col, "")))
-            act_v = str(lrow.get(la_col, "")).strip().upper()
-            note_v = str(lrow.get(lh_col, "")).strip()
-            if act_v in ["HOLD", "SCRAP", "SCRP"] and note_v:
-                hold_map[k] = note_v
+        w_vals = df_logs[lw_col].tolist()
+        s_vals = df_logs[ls_col].tolist()
+        a_vals = df_logs[la_col].tolist()
+        n_vals = df_logs[lh_col].tolist()
+        for wv, sv, av, nv in zip(w_vals, s_vals, a_vals, n_vals):
+            act_v = str(av).strip().upper()
+            if act_v in ["HOLD", "SCRAP", "SCRP"]:
+                note_v = str(nv).strip()
+                if note_v:
+                    hold_map[(str(wv).strip().upper(), clean_step(sv))] = note_v
             elif act_v in ["UNHOLD", "UNSCRAP"]:
-                hold_map.pop(k, None)
+                hold_map.pop((str(wv).strip().upper(), clean_step(sv)), None)
     return hold_map
 
-# 2. 供 Wafer History 依 Step 號碼從 wafer_status 對應讀取所有 Action Record (含 SKIP / HOLD / 備註)
+# 2. 供 Wafer History 依 Step 號碼從 wafer_status 對應讀取所有 Action Record (高速 zip 版)
 def build_step_action_record_map(df_logs, target_wafer_id):
     rec_map = {}
     if df_logs is None or df_logs.empty or not str(target_wafer_id).strip():
@@ -724,12 +745,13 @@ def build_step_action_record_map(df_logs, target_wafer_id):
         return rec_map
     lw_col = lw_cols[0]
     wid_u = str(target_wafer_id).strip().upper()
-    sub_logs = df_logs[df_logs[lw_col].astype(str).str.strip().str.upper() == wid_u]
-    for _, lrow in sub_logs.iterrows():
-        s_key = clean_step(lrow.get(ls_col, ""))
-        note_v = str(lrow.get(lh_col, "")).strip()
-        if s_key and note_v:
-            rec_map[s_key] = note_v
+    sub_logs = df_logs[df_logs[lw_col].str.upper() == wid_u]
+    for sv, nv in zip(sub_logs[ls_col].tolist(), sub_logs[lh_col].tolist()):
+        note_v = str(nv).strip()
+        if note_v:
+            s_key = clean_step(sv)
+            if s_key:
+                rec_map[s_key] = note_v
     return rec_map
 
 def make_auto_dismiss_dialog(title, width="large"):
@@ -741,6 +763,7 @@ def make_auto_dismiss_dialog(title, width="large"):
 # =========================================================================
 # 1.5 純向量無背景 Process Flow SVG 產生器
 # =========================================================================
+@st.cache_data(show_spinner=False)
 def build_process_flow_svgs():
     C_SI = "#4A90D9"
     C_OX = "#92D050"
@@ -3533,6 +3556,15 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         unsafe_allow_html=True,
     )
 
+    # 🎯 秒切優化：在繪製表格前直接從 session_state 預讀使用者剛點擊的 Module 列，一次局部重繪同時更新上下兩表，完全免除 st.rerun() 全域重跑！
+    pre_mod_state = st.session_state.get("case_module_summary_table", {})
+    pre_rows = pre_mod_state.get("selection", {}).get("rows", []) if isinstance(pre_mod_state, dict) else []
+    if pre_rows and 0 <= pre_rows[0] < len(module_summary_rows):
+        cand_mod = module_summary_rows[pre_rows[0]]["Module"]
+        if cand_mod != st.session_state.case_selected_module:
+            st.session_state.case_selected_module = cand_mod
+            st.session_state.case_tool_table_ver += 1
+
     df_mod_sum = pd.DataFrame(module_summary_rows)
     sel_mod_curr = st.session_state.case_selected_module
 
@@ -3577,7 +3609,6 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         if new_mod != st.session_state.case_selected_module:
             st.session_state.case_selected_module = new_mod
             st.session_state.case_tool_table_ver += 1
-            st.rerun()
 
     active_mod = st.session_state.case_selected_module
     st.markdown("---")
@@ -3637,6 +3668,9 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
 # =========================================================================
 # 3. 七大分頁籤主畫面
 # =========================================================================
+# 啟動時平行預載雲端三張分頁 (若已在 180 秒快取內則 0 毫秒直接跳過)
+prefetch_all_sheets_parallel()
+
 all_tabs = st.tabs([
     "🔍 Ongoing Wafer", 
     "📜 Wafer History", 
@@ -5036,7 +5070,8 @@ with all_tabs[6]:
                 if res_cc.status_code == 200 and "Success" in res_cc.text:
                     st.success(f"✅ `{ca['tool_id']}` 機況與停機紀錄已成功儲存至雲端後台！")
                     time.sleep(1.0)
-                    st.cache_data.clear()
+                    _download_sheet_from_google.clear()
+                    _discover_sheet_gid_map.clear()
                     st.session_state.case_tool_table_ver += 1
                     st.rerun()
                 else:
@@ -5086,34 +5121,37 @@ with all_tabs[6]:
         d_col = next((c for c in df_route_cc.columns if "description" in str(c).lower()), "Step description")
 
         if w_col in df_route_cc.columns:
-            for wid, w_grp in df_route_cc.groupby(w_col, sort=False):
-                if not str(wid).strip():
-                    continue
-                w_grp = w_grp.reset_index(drop=True)
-                has_scrap, is_banked = False, False
-                active_row = None
+            w_list_cc = df_route_cc[w_col].tolist()
+            f_list_cc = [str(x).strip().upper() for x in df_route_cc[f_col].tolist()] if f_col in df_route_cc.columns else [""] * len(w_list_cc)
+            m_list_cc = df_route_cc[m_col].tolist() if m_col in df_route_cc.columns else [""] * len(w_list_cc)
+            t_list_cc = df_route_cc[t_col].tolist() if t_col in df_route_cc.columns else [""] * len(w_list_cc)
+            s_list_cc = df_route_cc[s_col].tolist() if s_col in df_route_cc.columns else [""] * len(w_list_cc)
+            d_list_cc = df_route_cc[d_col].tolist() if d_col in df_route_cc.columns else [""] * len(w_list_cc)
 
-                for _, r in w_grp.iterrows():
-                    if str(r.get(f_col, "")).strip().upper() == "SCRP":
-                        has_scrap = True
-                        break
-                if has_scrap:
-                    continue
+            wafer_buckets = {}
+            for idx_cc, wid_raw in enumerate(w_list_cc):
+                wid_s = str(wid_raw).strip()
+                if wid_s:
+                    wafer_buckets.setdefault(wid_s, []).append(idx_cc)
 
-                for _, r in w_grp.iterrows():
-                    fv = str(r.get(f_col, "")).strip().upper()
+            for wid_s, idxs in wafer_buckets.items():
+                if any(f_list_cc[i] == "SCRP" for i in idxs):
+                    continue
+                act_i = None
+                is_banked = False
+                for i in idxs:
+                    fv = f_list_cc[i]
                     if fv in ["", "NAN", "INPR", "HOLD", "BANK"]:
                         if fv == "BANK":
                             is_banked = True
                         else:
-                            active_row = r
+                            act_i = i
                         break
-
-                if is_banked or active_row is None:
+                if is_banked or act_i is None:
                     continue
 
-                raw_mod = str(active_row.get(m_col, "")).strip()
-                raw_tool = str(active_row.get(t_col, "")).strip()
+                raw_mod = str(m_list_cc[act_i]).strip()
+                raw_tool = str(t_list_cc[act_i]).strip()
                 canon_mod = mod_norm_lookup.get(raw_mod.upper(), "")
                 canon_tool = _match_route_tool_to_canonical(raw_tool)
 
@@ -5132,9 +5170,9 @@ with all_tabs[6]:
                 if matched_pair is not None:
                     tool_wip_counts[matched_pair] += 1
                     tool_wip_wafers_map[matched_pair].append({
-                        "wid": str(wid).strip(),
-                        "step": clean_step(active_row.get(s_col, "")),
-                        "desc": str(active_row.get(d_col, "")).strip(),
+                        "wid": wid_s,
+                        "step": clean_step(s_list_cc[act_i]),
+                        "desc": str(d_list_cc[act_i]).strip(),
                     })
 
     module_summary_rows = []
