@@ -6,6 +6,7 @@ import datetime
 import time      
 import re
 import base64
+import json
 import concurrent.futures
 import html as html_lib
 from io import StringIO, BytesIO
@@ -411,6 +412,9 @@ if "upload_working_df" not in st.session_state:
 
 if "upload_editor_ver" not in st.session_state:
     st.session_state.upload_editor_ver = 0
+
+if "upload_route_sync_token" not in st.session_state:
+    st.session_state.upload_route_sync_token = ""
 
 if "last_uploaded_file_sig" not in st.session_state:
     st.session_state.last_uploaded_file_sig = None
@@ -4114,78 +4118,141 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             key=f"cc_down_hrs_{tool_id}",
         )
 
-    st.markdown("**📋 機台紀錄 NotePad（Enter 換行即獨立成行；可反白下方文字後點選按鈕套用顏色與粗體）**")
+    st.markdown("**📋 機台紀錄 NotePad（Enter 換行即獨立成行；反白下方文字後點選按鈕即可直接套用顏色與粗體）**")
     txt_key = f"cc_notepad_txt_{tool_id}"
     if txt_key not in st.session_state:
         st.session_state[txt_key] = str(curr_case_info.get("tool_record", "")).strip()
 
     components.html(
-        """
-        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-family:'Microsoft JhengHei',sans-serif; padding:2px 0;">
+        r"""
+        <div id="cc_toolbar" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-family:'Microsoft JhengHei',sans-serif; padding:2px 0; user-select:none;">
             <span style="font-size:12.5px; color:#495057; font-weight:bold;">標示樣式：</span>
-            <button type="button" onclick="wrapSel('**','**','粗體文字')" style="cursor:pointer; padding:4px 11px; border:1px solid #adb5bd; border-radius:5px; background:#f8f9fa; color:#212529; font-weight:900; font-size:13px;">B 粗體</button>
-            <button type="button" onclick="wrapSel('[red]','[/red]','紅字重點')" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#fff5f5; color:#d93025; font-weight:bold; font-size:13px;">🔴 紅字</button>
-            <button type="button" onclick="wrapSel('[blue]','[/blue]','藍字進度')" style="cursor:pointer; padding:4px 10px; border:1px solid #b6d4fe; border-radius:5px; background:#e7f1ff; color:#0d6efd; font-weight:bold; font-size:13px;">🔵 藍字</button>
-            <button type="button" onclick="wrapSel('[green]','[/green]','綠字復歸')" style="cursor:pointer; padding:4px 10px; border:1px solid #badbcc; border-radius:5px; background:#d1e7dd; color:#198754; font-weight:bold; font-size:13px;">🟢 綠字</button>
-            <button type="button" onclick="wrapSel('[orange]','[/orange]','橘字注意')" style="cursor:pointer; padding:4px 10px; border:1px solid #ffe69c; border-radius:5px; background:#fff3cd; color:#e65100; font-weight:bold; font-size:13px;">🟠 橘字</button>
-            <button type="button" onclick="wrapSel('[purple]','[/purple]','紫字標記')" style="cursor:pointer; padding:4px 10px; border:1px solid #e2d9f3; border-radius:5px; background:#f3f0ff; color:#8e24aa; font-weight:bold; font-size:13px;">🟣 紫字</button>
-            <button type="button" onclick="wrapSel('[bg-yellow]','[/bg-yellow]','黃底高亮')" style="cursor:pointer; padding:4px 10px; border:1px solid #ffecb5; border-radius:5px; background:#fff3cd; color:#664d03; font-weight:bold; font-size:13px;">🟨 黃底</button>
-            <button type="button" onclick="wrapSel('[bg-red]','[/bg-red]','紅底警示')" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#ffe3e3; color:#c92a2a; font-weight:bold; font-size:13px;">🟥 紅底</button>
-            <button type="button" onclick="clearTags()" style="cursor:pointer; padding:4px 10px; border:1px solid #dee2e6; border-radius:5px; background:#ffffff; color:#6c757d; font-size:12.5px;">🧹 清除選取樣式</button>
+            <button type="button" data-open="**" data-close="**" data-sample="粗體文字" style="cursor:pointer; padding:4px 11px; border:1px solid #adb5bd; border-radius:5px; background:#f8f9fa; color:#212529; font-weight:900; font-size:13px;">B 粗體</button>
+            <button type="button" data-open="[red]" data-close="[/red]" data-sample="紅字重點" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#fff5f5; color:#d93025; font-weight:bold; font-size:13px;">🔴 紅字</button>
+            <button type="button" data-open="[blue]" data-close="[/blue]" data-sample="藍字進度" style="cursor:pointer; padding:4px 10px; border:1px solid #b6d4fe; border-radius:5px; background:#e7f1ff; color:#0d6efd; font-weight:bold; font-size:13px;">🔵 藍字</button>
+            <button type="button" data-open="[green]" data-close="[/green]" data-sample="綠字復歸" style="cursor:pointer; padding:4px 10px; border:1px solid #badbcc; border-radius:5px; background:#d1e7dd; color:#198754; font-weight:bold; font-size:13px;">🟢 綠字</button>
+            <button type="button" data-open="[orange]" data-close="[/orange]" data-sample="橘字注意" style="cursor:pointer; padding:4px 10px; border:1px solid #ffe69c; border-radius:5px; background:#fff3cd; color:#e65100; font-weight:bold; font-size:13px;">🟠 橘字</button>
+            <button type="button" data-open="[purple]" data-close="[/purple]" data-sample="紫字標記" style="cursor:pointer; padding:4px 10px; border:1px solid #e2d9f3; border-radius:5px; background:#f3f0ff; color:#8e24aa; font-weight:bold; font-size:13px;">🟣 紫字</button>
+            <button type="button" data-open="[bg-yellow]" data-close="[/bg-yellow]" data-sample="黃底高亮" style="cursor:pointer; padding:4px 10px; border:1px solid #ffecb5; border-radius:5px; background:#fff3cd; color:#664d03; font-weight:bold; font-size:13px;">🟨 黃底</button>
+            <button type="button" data-open="[bg-red]" data-close="[/bg-red]" data-sample="紅底警示" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#ffe3e3; color:#c92a2a; font-weight:bold; font-size:13px;">🟥 紅底</button>
+            <button type="button" data-action="clear" style="cursor:pointer; padding:4px 10px; border:1px solid #dee2e6; border-radius:5px; background:#ffffff; color:#6c757d; font-size:12.5px;">🧹 清除選取樣式</button>
         </div>
         <script>
         (function() {
+            const pWin = window.parent;
+            const pDoc = pWin.document;
+            let savedRange = { start: 0, end: 0 };
+
             function getDialogTextarea() {
-                const pDoc = window.parent.document;
-                const dlg = pDoc.querySelector('div[role="dialog"]');
-                return dlg ? dlg.querySelector('textarea') : null;
-            }
-            function commitToStreamlitTextarea(ta, nextVal, selStart, selEnd) {
-                const lastVal = ta.value;
-                const nativeSetter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
-                nativeSetter.call(ta, nextVal);
-                if (ta._valueTracker) {
-                    ta._valueTracker.setValue(lastVal);
+                const dlg = pDoc.querySelector('div[role="dialog"]') || pDoc.querySelector('[data-testid="stDialog"]');
+                if (dlg) {
+                    const t = dlg.querySelector('textarea');
+                    if (t) return t;
                 }
-                ta.dispatchEvent(new Event('input', { bubbles: true }));
-                ta.dispatchEvent(new Event('change', { bubbles: true }));
+                const allTas = pDoc.querySelectorAll('textarea');
+                return allTas.length ? allTas[allTas.length - 1] : null;
+            }
+
+            function recordSel() {
+                const ta = getDialogTextarea();
+                if (!ta) return;
+                if (typeof ta.selectionStart === 'number' && typeof ta.selectionEnd === 'number') {
+                    savedRange = { start: ta.selectionStart, end: ta.selectionEnd };
+                }
+            }
+
+            function attachTracker() {
+                const ta = getDialogTextarea();
+                if (ta && !ta.__ccSelTracked) {
+                    ta.__ccSelTracked = true;
+                    ['keyup', 'mouseup', 'select', 'click', 'input', 'focus'].forEach(ev => {
+                        ta.addEventListener(ev, recordSel);
+                    });
+                    recordSel();
+                }
+            }
+            attachTracker();
+            setInterval(attachTracker, 250);
+
+            function commitToStreamlit(ta, nextVal, newStart, newEnd) {
                 ta.focus();
-                ta.setSelectionRange(selStart, selEnd);
-                if (window.__updateCcLivePreview) {
-                    window.__updateCcLivePreview(nextVal);
+                const prevVal = ta.value;
+                const proto = pWin.HTMLTextAreaElement ? pWin.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (desc && desc.set) {
+                    desc.set.call(ta, nextVal);
+                } else {
+                    ta.value = nextVal;
                 }
+                if (ta._valueTracker) {
+                    ta._valueTracker.setValue(prevVal);
+                }
+                const EvInput = pWin.InputEvent || pWin.Event || Event;
+                const EvBase = pWin.Event || Event;
+                ta.dispatchEvent(new EvInput('input', { bubbles: true, cancelable: true }));
+                ta.dispatchEvent(new EvBase('change', { bubbles: true, cancelable: true }));
+                ta.setSelectionRange(newStart, newEnd);
+                savedRange = { start: newStart, end: newEnd };
+                ta.dispatchEvent(new EvBase('blur', { bubbles: true }));
+                setTimeout(() => {
+                    ta.focus();
+                    ta.setSelectionRange(newStart, newEnd);
+                }, 15);
             }
-            window.wrapSel = function(openTag, closeTag, sampleTxt) {
-                const ta = getDialogTextarea();
-                if (!ta) return;
-                const start = ta.selectionStart;
-                const end = ta.selectionEnd;
-                const val = ta.value;
-                const selected = (end > start) ? val.substring(start, end) : sampleTxt;
-                const rep = openTag + selected + closeTag;
-                const nextVal = val.substring(0, start) + rep + val.substring(end);
-                commitToStreamlitTextarea(ta, nextVal, start + openTag.length, start + openTag.length + selected.length);
-            };
-            window.clearTags = function() {
-                const ta = getDialogTextarea();
-                if (!ta) return;
-                const start = ta.selectionStart;
-                const end = ta.selectionEnd;
-                if (end <= start) return;
-                const val = ta.value;
-                let seg = val.substring(start, end);
-                for (let i = 0; i < 3; i++) {
-                    seg = seg.replace(/\*\*(.+?)\*\*/gs, '$1')
-                             .replace(/\[b\](.+?)\[\/b\]/gis, '$1')
-                             .replace(/\[(red|blue|green|orange|purple|bg-yellow|bg-red)\](.+?)\[\/\1\]/gis, '$2');
+
+            function stripMarkup(seg) {
+                let out = seg;
+                for (let k = 0; k < 4; k++) {
+                    out = out.split('**').join('');
+                    ['b', 'B', 'red', 'RED', 'blue', 'BLUE', 'green', 'GREEN', 'orange', 'ORANGE', 'purple', 'PURPLE', 'bg-yellow', 'BG-YELLOW', 'bg-red', 'BG-RED'].forEach(t => {
+                        out = out.split('[' + t + ']').join('').split('[/' + t + ']').join('');
+                    });
                 }
-                const nextVal = val.substring(0, start) + seg + val.substring(end);
-                commitToStreamlitTextarea(ta, nextVal, start, start + seg.length);
-            };
+                return out;
+            }
+
+            document.querySelectorAll('#cc_toolbar button').forEach(btn => {
+                btn.addEventListener('mousedown', function(e) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const ta = getDialogTextarea();
+                    if (!ta) return;
+
+                    let start = (typeof ta.selectionStart === 'number') ? ta.selectionStart : savedRange.start;
+                    let end = (typeof ta.selectionEnd === 'number') ? ta.selectionEnd : savedRange.end;
+                    if (start === end && savedRange.end > savedRange.start) {
+                        start = savedRange.start;
+                        end = savedRange.end;
+                    }
+                    const val = ta.value || '';
+                    start = Math.max(0, Math.min(start, val.length));
+                    end = Math.max(start, Math.min(end, val.length));
+
+                    if (btn.getAttribute('data-action') === 'clear') {
+                        if (end > start) {
+                            const cleaned = stripMarkup(val.substring(start, end));
+                            const nextVal = val.substring(0, start) + cleaned + val.substring(end);
+                            commitToStreamlit(ta, nextVal, start, start + cleaned.length);
+                        } else {
+                            const cleanedAll = stripMarkup(val);
+                            commitToStreamlit(ta, cleanedAll, 0, cleanedAll.length);
+                        }
+                        return;
+                    }
+
+                    const openTag = btn.getAttribute('data-open') || '';
+                    const closeTag = btn.getAttribute('data-close') || '';
+                    const sampleTxt = btn.getAttribute('data-sample') || '文字';
+                    const selected = (end > start) ? val.substring(start, end) : sampleTxt;
+                    const rep = openTag + selected + closeTag;
+                    const nextVal = val.substring(0, start) + rep + val.substring(end);
+                    commitToStreamlit(ta, nextVal, start + openTag.length, start + openTag.length + selected.length);
+                });
+            });
         })();
         </script>
         """,
-        height=44,
+        height=46,
     )
 
     tw_tz_np = datetime.timezone(datetime.timedelta(hours=8))
@@ -4198,22 +4265,22 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
     )
     rec_input = st.text_area(
         "機台紀錄內容",
-        height=240,
+        height=230,
         placeholder=placeholder_txt,
         label_visibility="collapsed",
         key=txt_key,
     )
 
-    # 即時富文本預覽區 (打字或點選顏色/粗體按鈕皆可 0 延遲即時同步顯示效果)
     components.html(
-        f"""
+        r"""
         <div style="font-family:'Microsoft JhengHei',sans-serif;">
             <div style="font-size:13px; font-weight:bold; color:#495057; margin-bottom:5px;">👁️ 表格顯示即時預覽（儲存後於表格呈現之換行、顏色與粗體效果）：</div>
             <div id="cc_live_preview_box" style="border:1px solid #dee2e6; border-radius:6px; padding:12px 14px; background:#ffffff; line-height:1.8; font-size:14px; min-height:84px; max-height:165px; overflow-y:auto; color:#212529; word-break:break-word;"></div>
         </div>
         <script>
-        (function() {{
-            const colorMap = {{
+        (function() {
+            const pDoc = window.parent.document;
+            const colorMap = {
                 'red': 'color:#d93025;',
                 'blue': 'color:#0d6efd;',
                 'green': 'color:#198754;',
@@ -4221,40 +4288,62 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                 'purple': 'color:#8e24aa;',
                 'bg-yellow': 'background-color:#fff3cd; color:#664d03; padding:1px 6px; border-radius:4px; font-weight:600;',
                 'bg-red': 'background-color:#ffe3e3; color:#c92a2a; padding:1px 6px; border-radius:4px; font-weight:600;'
-            }};
-            function escHtml(str) {{
+            };
+            function escHtml(str) {
                 return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-            }}
-            function renderRich(raw) {{
+            }
+            function replacePair(text, openStr, closeStr, htmlOpen, htmlClose) {
+                let res = text;
+                const lowOpen = openStr.toLowerCase();
+                const lowClose = closeStr.toLowerCase();
+                let guard = 0;
+                while (guard++ < 200) {
+                    const lower = res.toLowerCase();
+                    const i1 = lower.indexOf(lowOpen);
+                    if (i1 === -1) break;
+                    const i2 = lower.indexOf(lowClose, i1 + openStr.length);
+                    if (i2 === -1) break;
+                    const inner = res.substring(i1 + openStr.length, i2);
+                    res = res.substring(0, i1) + htmlOpen + inner + htmlClose + res.substring(i2 + closeStr.length);
+                }
+                return res;
+            }
+            function renderRich(raw) {
                 let s = escHtml((raw || '').trim());
                 if (!s) return "<span style='color:#adb5bd;'>—</span>";
-                for (let i = 0; i < 3; i++) {{
-                    s = s.replace(/\*\*(.+?)\*\*/gs, '<b>$1</b>');
-                    s = s.replace(/\[b\](.+?)\[\/b\]/gis, '<b>$1</b>');
-                    for (const [k, css] of Object.entries(colorMap)) {{
-                        const re = new RegExp('\\[' + k + '\\](.+?)\\[\\/' + k + '\\]', 'gis');
-                        s = s.replace(re, "<span style='" + css + "'>$1</span>");
-                    }}
-                }}
-                return s.replace(/\n/g, '<br>');
-            }}
+                for (let pass = 0; pass < 3; pass++) {
+                    s = replacePair(s, '**', '**', '<b>', '</b>');
+                    s = replacePair(s, '[b]', '[/b]', '<b>', '</b>');
+                    for (const [k, css] of Object.entries(colorMap)) {
+                        s = replacePair(s, '[' + k + ']', '[/' + k + ']', "<span style='" + css + "'>", '</span>');
+                    }
+                }
+                return s.split('\n').join('<br>');
+            }
+            function getDialogTextarea() {
+                const dlg = pDoc.querySelector('div[role="dialog"]') || pDoc.querySelector('[data-testid="stDialog"]');
+                if (dlg) {
+                    const t = dlg.querySelector('textarea');
+                    if (t) return t;
+                }
+                const allTas = pDoc.querySelectorAll('textarea');
+                return allTas.length ? allTas[allTas.length - 1] : null;
+            }
             const box = document.getElementById('cc_live_preview_box');
-            function syncFromTa() {{
-                const pDoc = window.parent.document;
-                const dlg = pDoc.querySelector('div[role="dialog"]');
-                const ta = dlg ? dlg.querySelector('textarea') : null;
-                if (ta && box) {{
-                    box.innerHTML = renderRich(ta.value);
-                    if (!ta.__ccPreviewBound) {{
-                        ta.__ccPreviewBound = true;
-                        ta.addEventListener('input', () => {{ box.innerHTML = renderRich(ta.value); }});
-                        ta.addEventListener('change', () => {{ box.innerHTML = renderRich(ta.value); }});
-                    }}
-                }}
-            }}
-            syncFromTa();
-            setInterval(syncFromTa, 250);
-        }})();
+            let lastRendered = null;
+            function syncPreview() {
+                const ta = getDialogTextarea();
+                if (ta && box) {
+                    const cur = ta.value || '';
+                    if (cur !== lastRendered) {
+                        lastRendered = cur;
+                        box.innerHTML = renderRich(cur);
+                    }
+                }
+            }
+            syncPreview();
+            setInterval(syncPreview, 120);
+        })();
         </script>
         """,
         height=205,
@@ -4709,6 +4798,435 @@ def render_tool_history_fragment(history_records):
         hide_index=True,
         height=560,
     )
+
+# =========================================================================
+# 2.95 Upload New Wafer 步驟重新編號與「滑鼠拖曳移動 + 插入步驟」互動工具
+# =========================================================================
+def _renumber_upload_route_df(df_in, auto_renumber=True):
+    df = df_in.fillna("").copy().reset_index(drop=True)
+    if df.empty or not auto_renumber:
+        return df
+    step_col = next((c for c in df.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+    wafer_col = next((c for c in df.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+    fco_col = next((c for c in df.columns if "check out" in str(c).lower()), "Check out Time")
+
+    if step_col not in df.columns:
+        return df
+
+    has_multi_wids = (wafer_col in df.columns) and any(str(x).strip() != "" for x in df[wafer_col])
+    if has_multi_wids:
+        for _, grp in df.groupby(wafer_col, sort=False):
+            for seq_no, r_idx in enumerate(grp.index, start=1):
+                df.at[r_idx, step_col] = str(seq_no)
+            if fco_col in df.columns:
+                vals = [str(df.at[ri, fco_col]).strip().upper() for ri in grp.index]
+                if all(v in ["", "BANK"] for v in vals):
+                    for pos_i, ri in enumerate(grp.index):
+                        df.at[ri, fco_col] = "BANK" if pos_i == 0 else ""
+    else:
+        for r_idx in range(len(df)):
+            df.at[r_idx, step_col] = str(r_idx + 1)
+        if fco_col in df.columns:
+            vals = [str(df.at[ri, fco_col]).strip().upper() for ri in range(len(df))]
+            if all(v in ["", "BANK"] for v in vals):
+                for ri in range(len(df)):
+                    df.at[ri, fco_col] = "BANK" if ri == 0 else ""
+    return df
+
+@st.dialog("🖐️ 拖曳排序與插入製程步驟 (Drag & Drop + Insert Steps)", width="large")
+def show_upload_drag_insert_dialog(base_df):
+    st.caption(
+        "💡 **操作方式**：按住每列最左側 **`⠿` 把手即可上下拖曳移動步驟**；點擊任一列右側 **`+上`**、**`+下`**、**`⧉`** 或 **`✕`** 可即時在指定位置插入、複製或刪除步驟，也可直接點擊格子修改內容。完成後點擊右下角 **「✅ 套用順序與步驟至編輯表」** 即可同步！"
+    )
+
+    cols_all = list(base_df.columns)
+    records_json = json.dumps(base_df.fillna("").to_dict(orient="records"), ensure_ascii=False)
+    cols_json = json.dumps(cols_all, ensure_ascii=False)
+    mods_json = json.dumps(CASE_CENTER_MODULES, ensure_ascii=False)
+
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stTextInput"]:has(input[aria-label="__upload_dnd_bridge__"]) {
+            position: absolute !important;
+            width: 1px !important;
+            height: 1px !important;
+            opacity: 0 !important;
+            overflow: hidden !important;
+            pointer-events: none !important;
+            z-index: -1 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    bridge_payload = st.text_input(
+        "__upload_dnd_bridge__",
+        value="",
+        key=f"__upload_dnd_bridge_in_{st.session_state.upload_editor_ver}",
+        label_visibility="collapsed",
+    )
+
+    if bridge_payload and bridge_payload.startswith("{"):
+        try:
+            parsed = json.loads(bridge_payload)
+            token = str(parsed.get("token", ""))
+            if token and token != st.session_state.get("upload_route_sync_token", ""):
+                st.session_state.upload_route_sync_token = token
+                new_rows = parsed.get("rows", [])
+                auto_renum = bool(parsed.get("auto_renumber", True))
+                new_df = pd.DataFrame(new_rows)
+                for c in cols_all:
+                    if c not in new_df.columns:
+                        new_df[c] = ""
+                new_df = new_df[cols_all].fillna("")
+                new_df = _renumber_upload_route_df(new_df, auto_renumber=auto_renum)
+                st.session_state.upload_working_df = new_df
+                st.session_state.upload_editor_ver += 1
+                st.rerun()
+        except Exception as e:
+            st.error(f"套用步驟順序失敗：{e}")
+
+    html_dnd = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <meta charset="utf-8">
+    <style>
+        * {{ box-sizing: border-box; font-family: 'Microsoft JhengHei', sans-serif; }}
+        body {{ margin: 0; padding: 2px; background: transparent; color: #212529; }}
+        .top-bar {{
+            display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+            gap: 8px; padding: 8px 10px; background: #f8f9fa; border: 1px solid #dee2e6;
+            border-radius: 6px; margin-bottom: 8px;
+        }}
+        .btn {{
+            cursor: pointer; border: 1px solid #ced4da; background: #ffffff; color: #212529;
+            border-radius: 5px; padding: 5px 10px; font-size: 12.5px; font-weight: 600;
+            transition: all 0.12s ease;
+        }}
+        .btn:hover {{ background: #e9ecef; }}
+        .btn-primary {{
+            background: #0d6efd; border-color: #0d6efd; color: #ffffff;
+            padding: 8px 18px; font-size: 14px; font-weight: bold;
+        }}
+        .btn-primary:hover {{ background: #0b5ed7; }}
+        .btn-ins {{ background: #e7f5ff; border-color: #a5d8ff; color: #1864ab; padding: 3px 7px; font-size: 12px; }}
+        .btn-ins:hover {{ background: #d0ebff; }}
+        .btn-dup {{ background: #f3f0ff; border-color: #d0bfff; color: #5f3dc4; padding: 3px 7px; font-size: 12px; }}
+        .btn-dup:hover {{ background: #e5dbff; }}
+        .btn-del {{ background: #fff5f5; border-color: #ffc9c9; color: #c92a2a; padding: 3px 7px; font-size: 12px; }}
+        .btn-del:hover {{ background: #ffe3e3; }}
+        .tbl-scroll {{
+            max-height: 430px; overflow-y: auto; overflow-x: auto;
+            border: 1px solid #dee2e6; border-radius: 6px; background: #ffffff;
+        }}
+        table {{ width: 100%; min-width: 920px; border-collapse: collapse; font-size: 13px; }}
+        thead th {{
+            position: sticky; top: 0; z-index: 5; background: #f1f3f5; color: #495057;
+            padding: 8px 6px; border-bottom: 2px solid #dee2e6; text-align: left; white-space: nowrap;
+        }}
+        tbody tr {{ border-bottom: 1px solid #e9ecef; background: #ffffff; transition: background 0.1s; }}
+        tbody tr:hover {{ background: #f8fbff; }}
+        tbody tr.dragging {{ opacity: 0.45; background: #fff3bf !important; }}
+        tbody tr.drop-above {{ border-top: 3px solid #0d6efd !important; }}
+        tbody tr.drop-below {{ border-bottom: 3px solid #0d6efd !important; }}
+        td {{ padding: 4px 5px; vertical-align: middle; }}
+        .drag-handle {{
+            cursor: grab; text-align: center; font-size: 18px; color: #868e96;
+            user-select: none; width: 34px; font-weight: bold;
+        }}
+        .drag-handle:active {{ cursor: grabbing; color: #0d6efd; }}
+        .step-badge {{
+            display: inline-block; min-width: 34px; text-align: center; font-weight: bold;
+            background: #e9ecef; color: #343a40; border-radius: 4px; padding: 3px 6px; font-size: 12.5px;
+        }}
+        input.cell-in, select.cell-in {{
+            width: 100%; border: 1px solid transparent; background: transparent;
+            padding: 4px 5px; border-radius: 4px; font-size: 13px; color: #212529;
+        }}
+        input.cell-in:hover, select.cell-in:hover {{ border-color: #dee2e6; background: #ffffff; }}
+        input.cell-in:focus, select.cell-in:focus {{
+            outline: none; border-color: #0d6efd; background: #ffffff; box-shadow: 0 0 0 2px rgba(13,110,253,0.15);
+        }}
+        .footer-bar {{
+            display: flex; justify-content: space-between; align-items: center;
+            margin-top: 10px; padding-top: 6px;
+        }}
+    </style>
+    </head>
+    <body>
+        <div class="top-bar">
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <button type="button" class="btn" onclick="insertAt(0)">➕ 在最頂端插入第 1 站</button>
+                <button type="button" class="btn" onclick="insertAt(rowsData.length)">➕ 在最底部新增一站</button>
+                <label style="font-size:13px; display:flex; align-items:center; gap:5px; margin-left:8px; cursor:pointer; font-weight:600; color:#1864ab;">
+                    <input type="checkbox" id="auto_renum_chk" checked onchange="renderTable()">
+                    自動依順序重新編號 Step (1, 2, 3...)
+                </label>
+            </div>
+            <div id="row_cnt_lbl" style="font-size:12.5px; color:#495057; font-weight:bold;"></div>
+        </div>
+
+        <div class="tbl-scroll" id="scroll_box">
+            <table>
+                <thead>
+                    <tr>
+                        <th style="width:36px; text-align:center;">拖曳</th>
+                        <th style="width:92px;">Wafer ID</th>
+                        <th style="width:62px; text-align:center;">Step</th>
+                        <th style="width:88px;">Module</th>
+                        <th style="min-width:190px;">Step description</th>
+                        <th style="width:115px;">Process Tool</th>
+                        <th style="width:130px;">Recipe</th>
+                        <th style="width:120px;">Check point</th>
+                        <th style="width:86px;">Owner</th>
+                        <th style="width:68px;">Q Time</th>
+                        <th style="width:205px; text-align:center;">插入 / 移動 / 刪除</th>
+                    </tr>
+                </thead>
+                <tbody id="dnd_tbody"></tbody>
+            </table>
+        </div>
+
+        <div class="footer-bar">
+            <span style="font-size:12px; color:#6c757d;">提示：也可使用每列右側 ↑ ↓ 微調順序，或按住左側 ⠿ 直接跨多列快速拖曳。</span>
+            <button type="button" class="btn btn-primary" onclick="applyToStreamlit()">✅ 套用順序與步驟至編輯表</button>
+        </div>
+
+    <script>
+    const ALL_COLS = {cols_json};
+    const MOD_OPTS = {mods_json};
+    let rowsData = {records_json};
+    let dragSrcIdx = null;
+
+    function findCol(cands, fallback) {{
+        for (const c of ALL_COLS) {{
+            const cl = c.trim().toLowerCase();
+            if (cands.includes(cl)) return c;
+        }}
+        return ALL_COLS.includes(fallback) ? fallback : ALL_COLS[0];
+    }}
+    const COL_WID = findCol(['wafer id', 'id', 'wafer'], 'Wafer ID');
+    const COL_STEP = findCol(['step', 'step no.', 'step no'], 'Step');
+    const COL_MOD = findCol(['module'], 'Module');
+    const COL_DESC = findCol(['step description', 'description'], 'Step description');
+    const COL_TOOL = findCol(['process tool', 'tool'], 'Process Tool');
+    const COL_REC = findCol(['recipe'], 'Recipe');
+    const COL_CP = findCol(['check point', 'checkpoint'], 'Check point');
+    const COL_OWN = findCol(['stage owner', 'owner'], 'Stage Owner');
+    const COL_QT = findCol(['q time', 'q-time'], 'Q Time');
+    const COL_FCO = findCol(['check out time'], 'Check out Time');
+
+    function makeBlankTemplateFromNeighbor(refIdx) {{
+        const obj = {{}};
+        ALL_COLS.forEach(c => obj[c] = '');
+        const ref = rowsData[Math.max(0, Math.min(refIdx, rowsData.length - 1))];
+        if (ref) {{
+            ['Wafer ID', 'Shuttle Name', 'Product Type', 'Customer', 'Tech.'].forEach(k => {{
+                if (ALL_COLS.includes(k)) obj[k] = ref[k] || '';
+            }});
+            if (COL_WID && ref[COL_WID]) obj[COL_WID] = ref[COL_WID];
+        }}
+        if (COL_MOD) obj[COL_MOD] = 'ME';
+        return obj;
+    }}
+
+    function computePreviewSteps() {{
+        const autoRenum = document.getElementById('auto_renum_chk').checked;
+        if (!autoRenum) return rowsData.map(r => r[COL_STEP] || '');
+        const hasWids = rowsData.some(r => String(r[COL_WID] || '').trim() !== '');
+        if (!hasWids) {{
+            return rowsData.map((_, i) => String(i + 1));
+        }}
+        const counts = {{}};
+        return rowsData.map(r => {{
+            const w = String(r[COL_WID] || '').trim() || '__EMPTY__';
+            counts[w] = (counts[w] || 0) + 1;
+            return String(counts[w]);
+        }});
+    }}
+
+    function escAttr(v) {{
+        return String(v || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }}
+
+    function renderTable() {{
+        const tbody = document.getElementById('dnd_tbody');
+        const autoRenum = document.getElementById('auto_renum_chk').checked;
+        const previewSteps = computePreviewSteps();
+        document.getElementById('row_cnt_lbl').textContent = '目前總列數：' + rowsData.length + ' 列';
+
+        const htmlRows = rowsData.map((r, idx) => {{
+            const stepVal = previewSteps[idx];
+            const stepCell = autoRenum
+                ? `<span class="step-badge">${{escAttr(stepVal)}}</span>`
+                : `<input class="cell-in" style="text-align:center; font-weight:bold;" value="${{escAttr(r[COL_STEP])}}" oninput="rowsData[${{idx}}][COL_STEP]=this.value">`;
+
+            let modOptsHtml = `<option value="">--</option>`;
+            const curMod = String(r[COL_MOD] || '').trim();
+            const seenMods = new Set(MOD_OPTS);
+            if (curMod && !seenMods.has(curMod)) {{
+                modOptsHtml += `<option value="${{escAttr(curMod)}}" selected>${{escAttr(curMod)}}</option>`;
+            }}
+            MOD_OPTS.forEach(m => {{
+                const sel = (m === curMod) ? 'selected' : '';
+                modOptsHtml += `<option value="${{escAttr(m)}}" ${{sel}}>${{escAttr(m)}}</option>`;
+            }});
+
+            return `
+            <tr draggable="true" data-idx="${{idx}}">
+                <td class="drag-handle" title="按住上下拖曳此步驟">⠿</td>
+                <td><input class="cell-in" value="${{escAttr(r[COL_WID])}}" placeholder="(共用)" oninput="rowsData[${{idx}}][COL_WID]=this.value"></td>
+                <td style="text-align:center;">${{stepCell}}</td>
+                <td><select class="cell-in" onchange="rowsData[${{idx}}][COL_MOD]=this.value">${{modOptsHtml}}</select></td>
+                <td><input class="cell-in" value="${{escAttr(r[COL_DESC])}}" placeholder="輸入站點描述..." oninput="rowsData[${{idx}}][COL_DESC]=this.value"></td>
+                <td><input class="cell-in" value="${{escAttr(r[COL_TOOL])}}" placeholder="機台..." oninput="rowsData[${{idx}}][COL_TOOL]=this.value"></td>
+                <td><input class="cell-in" value="${{escAttr(r[COL_REC])}}" oninput="rowsData[${{idx}}][COL_REC]=this.value"></td>
+                <td><input class="cell-in" value="${{escAttr(r[COL_CP])}}" oninput="rowsData[${{idx}}][COL_CP]=this.value"></td>
+                <td><input class="cell-in" value="${{escAttr(r[COL_OWN])}}" oninput="rowsData[${{idx}}][COL_OWN]=this.value"></td>
+                <td><input class="cell-in" value="${{escAttr(r[COL_QT])}}" oninput="rowsData[${{idx}}][COL_QT]=this.value"></td>
+                <td style="white-space:nowrap; text-align:center;">
+                    <button type="button" class="btn btn-ins" title="在此列上方插入新步驟" onclick="insertAt(${{idx}})">+上</button>
+                    <button type="button" class="btn btn-ins" title="在此列下方插入新步驟" onclick="insertAt(${{idx + 1}})">+下</button>
+                    <button type="button" class="btn" style="padding:3px 6px; font-size:12px;" title="上移一站" onclick="moveStep(${{idx}}, -1)">↑</button>
+                    <button type="button" class="btn" style="padding:3px 6px; font-size:12px;" title="下移一站" onclick="moveStep(${{idx}}, 1)">↓</button>
+                    <button type="button" class="btn btn-dup" title="複製此步驟至下一列" onclick="dupRow(${{idx}})">⧉</button>
+                    <button type="button" class="btn btn-del" title="刪除此步驟" onclick="delRow(${{idx}})">✕</button>
+                </td>
+            </tr>`;
+        }});
+        tbody.innerHTML = htmlRows.join('');
+        bindDragEvents();
+    }}
+
+    function bindDragEvents() {{
+        const trs = document.querySelectorAll('#dnd_tbody tr');
+        trs.forEach(tr => {{
+            tr.querySelectorAll('input, select, button').forEach(el => {{
+                el.addEventListener('mousedown', () => {{ tr.setAttribute('draggable', 'false'); }});
+                el.addEventListener('mouseup', () => {{ tr.setAttribute('draggable', 'true'); }});
+                el.addEventListener('blur', () => {{ tr.setAttribute('draggable', 'true'); }});
+            }});
+
+            tr.addEventListener('dragstart', function(e) {{
+                dragSrcIdx = parseInt(this.getAttribute('data-idx'), 10);
+                this.classList.add('dragging');
+                if (e.dataTransfer) {{
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', String(dragSrcIdx));
+                }}
+            }});
+
+            tr.addEventListener('dragover', function(e) {{
+                e.preventDefault();
+                if (dragSrcIdx === null) return;
+                const rect = this.getBoundingClientRect();
+                const isTopHalf = (e.clientY - rect.top) < (rect.height / 2);
+                this.classList.toggle('drop-above', isTopHalf);
+                this.classList.toggle('drop-below', !isTopHalf);
+            }});
+
+            tr.addEventListener('dragleave', function() {{
+                this.classList.remove('drop-above', 'drop-below');
+            }});
+
+            tr.addEventListener('drop', function(e) {{
+                e.preventDefault();
+                this.classList.remove('drop-above', 'drop-below');
+                if (dragSrcIdx === null) return;
+                const targetIdx = parseInt(this.getAttribute('data-idx'), 10);
+                if (isNaN(targetIdx) || targetIdx === dragSrcIdx) return;
+
+                const rect = this.getBoundingClientRect();
+                const insertBefore = (e.clientY - rect.top) < (rect.height / 2);
+                const movedItem = rowsData.splice(dragSrcIdx, 1)[0];
+                let destIdx = targetIdx;
+                if (dragSrcIdx < targetIdx) destIdx -= 1;
+                if (!insertBefore) destIdx += 1;
+                destIdx = Math.max(0, Math.min(destIdx, rowsData.length));
+                rowsData.splice(destIdx, 0, movedItem);
+                dragSrcIdx = null;
+                renderTable();
+            }});
+
+            tr.addEventListener('dragend', function() {{
+                dragSrcIdx = null;
+                document.querySelectorAll('#dnd_tbody tr').forEach(r => {{
+                    r.classList.remove('dragging', 'drop-above', 'drop-below');
+                }});
+            }});
+        }});
+    }}
+
+    window.insertAt = function(pos) {{
+        const newRow = makeBlankTemplateFromNeighbor(pos > 0 ? pos - 1 : 0);
+        rowsData.splice(pos, 0, newRow);
+        renderTable();
+    }};
+
+    window.moveStep = function(idx, dir) {{
+        const tgt = idx + dir;
+        if (tgt < 0 || tgt >= rowsData.length) return;
+        const tmp = rowsData[idx];
+        rowsData[idx] = rowsData[tgt];
+        rowsData[tgt] = tmp;
+        renderTable();
+    }};
+
+    window.dupRow = function(idx) {{
+        const copyObj = Object.assign({{}}, rowsData[idx]);
+        if (COL_FCO) copyObj[COL_FCO] = '';
+        rowsData.splice(idx + 1, 0, copyObj);
+        renderTable();
+    }};
+
+    window.delRow = function(idx) {{
+        if (rowsData.length <= 1) return;
+        rowsData.splice(idx, 1);
+        renderTable();
+    }};
+
+    window.applyToStreamlit = function() {{
+        const autoRenum = document.getElementById('auto_renum_chk').checked;
+        const previewSteps = computePreviewSteps();
+        if (autoRenum) {{
+            rowsData.forEach((r, i) => {{ r[COL_STEP] = previewSteps[i]; }});
+        }}
+        const payloadStr = JSON.stringify({{
+            token: 'sync_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+            auto_renumber: autoRenum,
+            rows: rowsData
+        }});
+        const pWin = window.parent;
+        const pDoc = pWin.document;
+        const bridgeIn = pDoc.querySelector('input[aria-label="__upload_dnd_bridge__"]');
+        if (!bridgeIn) {{
+            alert('找不到同步橋接元件，請關閉視窗後再試一次。');
+            return;
+        }}
+        const prev = bridgeIn.value;
+        const proto = pWin.HTMLInputElement ? pWin.HTMLInputElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+        setter.call(bridgeIn, payloadStr);
+        if (bridgeIn._valueTracker) {{
+            bridgeIn._valueTracker.setValue(prev);
+        }}
+        const EvIn = pWin.InputEvent || pWin.Event || Event;
+        const EvBase = pWin.Event || Event;
+        bridgeIn.dispatchEvent(new EvIn('input', {{ bubbles: true }}));
+        bridgeIn.dispatchEvent(new EvBase('change', {{ bubbles: true }}));
+        bridgeIn.focus();
+        bridgeIn.dispatchEvent(new pWin.KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+        bridgeIn.dispatchEvent(new EvBase('blur', {{ bubbles: true }}));
+    }};
+
+    renderTable();
+    </script>
+    </body>
+    </html>
+    """
+    components.html(html_dnd, height=540, scrolling=False)
 
 # =========================================================================
 # 3. 八大分頁籤主畫面
@@ -5299,7 +5817,9 @@ with all_tabs[2]:
 
     if st.session_state.upload_working_df is not None:
         st.markdown("---")
-        st.markdown("**2. 預覽與編輯上傳內容 (可直接雙擊儲存格修改、亦可在底部新增或選取刪除列)**")
+        hd_u1, hd_u2, hd_u3 = st.columns([3.2, 1.5, 1.1], vertical_alignment="center")
+        with hd_u1:
+            st.markdown("**2. 預覽與編輯上傳內容（支援滑鼠拖曳排序、任意位置插入步驟與雙擊儲存格編輯）**")
         curr_work_df = st.session_state.upload_working_df
 
         with st.expander("⚡ 批次填入 / 覆寫欄位值 (Batch Fill Tool)", expanded=False):
@@ -5327,6 +5847,79 @@ with all_tabs[2]:
                     st.session_state.upload_editor_ver += 1
                     st.rerun()
 
+        with st.expander("➕ 快速插入新步驟 (Quick Insert Step at Any Position)", expanded=False):
+            step_col_q = next((c for c in curr_work_df.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+            desc_col_q = next((c for c in curr_work_df.columns if "description" in str(c).lower()), "Step description")
+            mod_col_q = next((c for c in curr_work_df.columns if "module" in str(c).lower()), "Module")
+            tool_col_q = next((c for c in curr_work_df.columns if "tool" in str(c).lower()), "Process Tool")
+            rec_col_q = next((c for c in curr_work_df.columns if "recipe" in str(c).lower()), "Recipe")
+            cp_col_q = next((c for c in curr_work_df.columns if "check point" in str(c).lower()), "Check point")
+            own_col_q = next((c for c in curr_work_df.columns if "owner" in str(c).lower()), "Stage Owner")
+            wid_col_q = next((c for c in curr_work_df.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+
+            row_labels_q = [
+                f"第 {ri + 1} 列 ｜ {str(curr_work_df.iloc[ri].get(wid_col_q, '')).strip() or '(共用)'} - Step {curr_work_df.iloc[ri].get(step_col_q, '')}: {curr_work_df.iloc[ri].get(desc_col_q, '')}"
+                for ri in range(len(curr_work_df))
+            ]
+
+            qi_c1, qi_c2, qi_c3 = st.columns([2.4, 1.3, 1.3], vertical_alignment="bottom")
+            with qi_c1:
+                anchor_idx = st.selectbox(
+                    "基準步驟位置",
+                    options=list(range(len(row_labels_q))) if row_labels_q else [0],
+                    format_func=lambda i: row_labels_q[i] if i < len(row_labels_q) else "",
+                    key="qi_anchor_idx",
+                )
+            with qi_c2:
+                ins_pos_mode = st.selectbox("插入方向", ["在此步驟「下方」插入", "在此步驟「上方」插入"], key="qi_pos_mode")
+            with qi_c3:
+                ins_auto_renum = st.checkbox("插入後自動重編 Step", value=True, key="qi_auto_renum")
+
+            qi_f1, qi_f2, qi_f3, qi_f4, qi_f5, qi_f6 = st.columns([0.9, 1.8, 1.2, 1.2, 1.2, 1.0], vertical_alignment="bottom")
+            with qi_f1:
+                new_mod_v = st.selectbox("Module", options=CASE_CENTER_MODULES, index=8, key="qi_mod_v")
+            with qi_f2:
+                new_desc_v = st.text_input("Step description", placeholder="例如: Wafer Check", key="qi_desc_v")
+            with qi_f3:
+                new_tool_v = st.text_input("Process Tool", placeholder="例如: OM", key="qi_tool_v")
+            with qi_f4:
+                new_rec_v = st.text_input("Recipe", key="qi_rec_v")
+            with qi_f5:
+                new_cp_v = st.text_input("Check point", key="qi_cp_v")
+            with qi_f6:
+                new_own_v = st.text_input("Stage Owner", key="qi_own_v")
+
+            if st.button("➕ 插入此新步驟至表格", use_container_width=True, key="qi_do_insert_btn"):
+                work_cp = curr_work_df.copy().reset_index(drop=True)
+                ref_row = work_cp.iloc[anchor_idx] if len(work_cp) > 0 else pd.Series(dtype=str)
+                blank_dict = {c: "" for c in work_cp.columns}
+                for meta_k in ["Wafer ID", "Shuttle Name", "Product Type", "Customer", "Tech."]:
+                    if meta_k in blank_dict and meta_k in ref_row:
+                        blank_dict[meta_k] = str(ref_row.get(meta_k, ""))
+                if wid_col_q in blank_dict and wid_col_q in ref_row:
+                    blank_dict[wid_col_q] = str(ref_row.get(wid_col_q, ""))
+                if mod_col_q in blank_dict:
+                    blank_dict[mod_col_q] = new_mod_v
+                if desc_col_q in blank_dict:
+                    blank_dict[desc_col_q] = new_desc_v.strip()
+                if tool_col_q in blank_dict:
+                    blank_dict[tool_col_q] = new_tool_v.strip()
+                if rec_col_q in blank_dict:
+                    blank_dict[rec_col_q] = new_rec_v.strip()
+                if cp_col_q in blank_dict:
+                    blank_dict[cp_col_q] = new_cp_v.strip()
+                if own_col_q in blank_dict:
+                    blank_dict[own_col_q] = new_own_v.strip()
+
+                ins_at = anchor_idx if "上方" in ins_pos_mode else (anchor_idx + 1)
+                top_part = work_cp.iloc[:ins_at]
+                bot_part = work_cp.iloc[ins_at:]
+                merged_df = pd.concat([top_part, pd.DataFrame([blank_dict]), bot_part], ignore_index=True)
+                merged_df = _renumber_upload_route_df(merged_df, auto_renumber=ins_auto_renum)
+                st.session_state.upload_working_df = merged_df
+                st.session_state.upload_editor_ver += 1
+                st.rerun()
+
         edited_df = st.data_editor(
             curr_work_df,
             use_container_width=True,
@@ -5334,6 +5927,16 @@ with all_tabs[2]:
             num_rows="dynamic",
             key=f"wafer_upload_editor_{st.session_state.upload_editor_ver}"
         )
+
+        with hd_u2:
+            if st.button("🖐️ 拖曳移動 & 插入步驟", type="primary", use_container_width=True, key="open_upload_dnd_btn"):
+                st.session_state.upload_working_df = edited_df.fillna("").copy().reset_index(drop=True)
+                show_upload_drag_insert_dialog(st.session_state.upload_working_df)
+        with hd_u3:
+            if st.button("🔢 重新編號 Step", use_container_width=True, key="renum_upload_steps_btn"):
+                st.session_state.upload_working_df = _renumber_upload_route_df(edited_df, auto_renumber=True)
+                st.session_state.upload_editor_ver += 1
+                st.rerun()
 
         if st.button("Check Upload to System", type="primary", use_container_width=True):
             upload_wafer_col = next((c for c in edited_df.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
