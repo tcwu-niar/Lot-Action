@@ -428,6 +428,12 @@ if "case_tool_table_ver" not in st.session_state:
 if "case_notepad_open" not in st.session_state:
     st.session_state.case_notepad_open = False
 
+if "case_pasted_img_map" not in st.session_state:
+    st.session_state.case_pasted_img_map = {}
+
+if "case_last_paste_token" not in st.session_state:
+    st.session_state.case_last_paste_token = ""
+
 st.markdown("<div class='app-main-title' style='font-size: 20px; font-weight: bold; padding-top: 0.2rem; padding-bottom: 0.8rem;'>TSRI Lot Tracing System</div>", unsafe_allow_html=True)
 
 MY_ORGANIZATION_GAS_URL = "https://script.google.com/macros/s/AKfycbxSpHeSlbCyMgn0cH60fh62eM_nYoaCwkSCZF1UJMTeC-3z1wQJ1RVLXge1kvzadmKM/exec"
@@ -4038,8 +4044,9 @@ CASE_COLOR_MAP = {
 }
 
 def strip_case_rich_tags(raw_text):
-    """供 PPT 週報匯出或純文字摘要使用：自動移除顏色與粗體標記，保留乾淨純文字"""
+    """供 PPT 週報匯出或純文字摘要使用：自動移除顏色、粗體與貼圖標記，保留乾淨純文字"""
     s = str(raw_text or "")
+    s = re.sub(r"\[img\](.+?)\[/img\]", "[附圖]", s, flags=re.DOTALL | re.IGNORECASE)
     for _ in range(3):
         s = re.sub(r"\*\*(.+?)\*\*", r"\1", s, flags=re.DOTALL)
         s = re.sub(r"\[b\](.+?)\[/b\]", r"\1", s, flags=re.DOTALL | re.IGNORECASE)
@@ -4052,10 +4059,24 @@ def strip_case_rich_tags(raw_text):
     return s
 
 def render_case_rich_html(raw_text):
-    """將機台紀錄中的換行、**粗體** 與 [red]...[/red] 等顏色標記安全轉為多行 HTML"""
+    """將機台紀錄中的換行、**粗體**、[red]...[/red] 顏色標記與 [img]...[/img] 貼上截圖安全轉為多行 HTML"""
     s = html_lib.escape(str(raw_text or "").strip())
     if not s:
         return "<span style='color:#adb5bd;'>—</span>"
+
+    def _img_repl(m):
+        url_escaped = m.group(1).strip()
+        if url_escaped.lower().startswith(("https://", "http://", "data:image/")):
+            return (
+                f"<div style='margin:6px 0;'>"
+                f"<a class='cc-no-row-open' href='{url_escaped}' target='_blank' title='點擊於新分頁放大檢視原圖'>"
+                f"<img class='cc-no-row-open' src='{url_escaped}' style='max-width:340px; max-height:220px; border-radius:6px; "
+                f"border:1px solid #ced4da; box-shadow:0 2px 6px rgba(0,0,0,0.08); cursor:zoom-in; display:inline-block;' />"
+                f"</a></div>"
+            )
+        return m.group(0)
+
+    s = re.sub(r"\[img\](.+?)\[/img\]", _img_repl, s, flags=re.DOTALL | re.IGNORECASE)
 
     for _ in range(3):
         s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s, flags=re.DOTALL)
@@ -4073,6 +4094,29 @@ def render_case_rich_html(raw_text):
             s = re.sub(pattern, rf"<span style='{css_str}'>\1</span>", s, flags=re.DOTALL | re.IGNORECASE)
 
     return s.replace("\n", "<br>")
+
+def _upload_pasted_b64_to_freeimage(data_url_str):
+    """將剪貼簿貼上的 Base64 截圖上傳至圖床回傳短網址；若外部圖床連線受阻則自動降級使用壓縮 Data URL"""
+    raw_s = str(data_url_str or "").strip()
+    if not raw_s:
+        return ""
+    b64_part = raw_s.split(",", 1)[1] if "," in raw_s else raw_s
+    try:
+        img_bytes = base64.b64decode(b64_part)
+        payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
+        files = {"source": ("clipboard.jpg", img_bytes, "image/jpeg")}
+        res = requests.post("https://freeimage.host/api/1/upload", data=payload, files=files, timeout=20)
+        if res.status_code == 200:
+            j = res.json()
+            url_out = j.get("image", {}).get("url", "")
+            if url_out:
+                return url_out
+    except Exception:
+        pass
+    # 若圖床暫時無回應，且壓縮後 Data URL 長度在 Google Sheets 儲存格上限 (50,000 字元) 安全範圍內則直接保留
+    if len(raw_s) < 42000 and raw_s.startswith("data:image/"):
+        return raw_s
+    return ""
 
 @make_auto_dismiss_dialog("📝 機台紀錄 NotePad (Tool Status & Log)", width="large")
 def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr_case_info):
@@ -4118,10 +4162,59 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             key=f"cc_down_hrs_{tool_id}",
         )
 
-    st.markdown("**📋 機台紀錄 NotePad（Enter 換行即獨立成行；反白下方文字後點選按鈕即可直接套用顏色與粗體）**")
+    st.markdown("**📋 機台紀錄 NotePad（Enter 換行即獨立成行；可直接在輸入框按 `Ctrl+V` 貼上截圖，或反白文字套用顏色與粗體）**")
     txt_key = f"cc_notepad_txt_{tool_id}"
     if txt_key not in st.session_state:
         st.session_state[txt_key] = str(curr_case_info.get("tool_record", "")).strip()
+
+    # 隱藏剪貼簿貼圖橋接欄位：接收瀏覽器 Ctrl+V 截圖自動上傳雲端圖床並把 [img]網址[/img] 插入游標位置
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stTextInput"]:has(input[aria-label="__cc_paste_img_bridge__"]) {
+            position: absolute !important;
+            width: 1px !important;
+            height: 1px !important;
+            opacity: 0 !important;
+            overflow: hidden !important;
+            pointer-events: none !important;
+            z-index: -1 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    paste_bridge_val = st.text_input(
+        "__cc_paste_img_bridge__",
+        value="",
+        key=f"__cc_paste_bridge_{tool_id}",
+        label_visibility="collapsed",
+    )
+
+    if paste_bridge_val and paste_bridge_val.startswith("{"):
+        try:
+            p_obj = json.loads(paste_bridge_val)
+            p_tok = str(p_obj.get("token", ""))
+            if p_tok and p_tok != st.session_state.get("case_last_paste_token", ""):
+                st.session_state.case_last_paste_token = p_tok
+                cur_text_from_js = str(p_obj.get("current_text", st.session_state.get(txt_key, "")))
+                caret_pos = int(p_obj.get("caret", len(cur_text_from_js)))
+                b64_data = str(p_obj.get("data_url", ""))
+                with st.spinner("🖼️ 正在處理剪貼簿貼上的截圖..."):
+                    uploaded_url = _upload_pasted_b64_to_freeimage(b64_data)
+                if uploaded_url:
+                    caret_pos = max(0, min(caret_pos, len(cur_text_from_js)))
+                    before_s = cur_text_from_js[:caret_pos]
+                    after_s = cur_text_from_js[caret_pos:]
+                    lead_nl = "\n" if (before_s and not before_s.endswith("\n")) else ""
+                    trail_nl = "\n" if (after_s and not after_s.startswith("\n")) else ""
+                    img_tag = f"{lead_nl}[img]{uploaded_url}[/img]{trail_nl}"
+                    st.session_state[txt_key] = before_s + img_tag + after_s
+                    st.rerun()
+                else:
+                    st.warning("⚠️ 截圖處理失敗，請稍微縮小截圖範圍後再按 Ctrl+V 貼上。")
+        except Exception as e:
+            st.warning(f"剪貼簿貼圖解析異常：{e}")
 
     components.html(
         r"""
@@ -4136,6 +4229,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             <button type="button" data-open="[bg-yellow]" data-close="[/bg-yellow]" data-sample="黃底高亮" style="cursor:pointer; padding:4px 10px; border:1px solid #ffecb5; border-radius:5px; background:#fff3cd; color:#664d03; font-weight:bold; font-size:13px;">🟨 黃底</button>
             <button type="button" data-open="[bg-red]" data-close="[/bg-red]" data-sample="紅底警示" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#ffe3e3; color:#c92a2a; font-weight:bold; font-size:13px;">🟥 紅底</button>
             <button type="button" data-action="clear" style="cursor:pointer; padding:4px 10px; border:1px solid #dee2e6; border-radius:5px; background:#ffffff; color:#6c757d; font-size:12.5px;">🧹 清除選取樣式</button>
+            <span style="font-size:12px; color:#0b7285; background:#e3fafc; border:1px solid #99e9f2; border-radius:5px; padding:4px 9px; font-weight:600;">📋 截圖後在下方輸入框直接按 Ctrl+V 即可貼圖</span>
         </div>
         <script>
         (function() {
@@ -4161,7 +4255,62 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                 }
             }
 
-            function attachTracker() {
+            function sendPastedImageToStreamlit(blob, ta) {
+                const caret = (ta && typeof ta.selectionStart === 'number') ? ta.selectionStart : (ta ? (ta.value || '').length : 0);
+                const curText = ta ? (ta.value || '') : '';
+                const reader = new FileReader();
+                reader.onload = function(ev) {
+                    const img = new Image();
+                    img.onload = function() {
+                        const maxDim = 1280;
+                        let w = img.width;
+                        let h = img.height;
+                        if (w > maxDim || h > maxDim) {
+                            if (w >= h) {
+                                h = Math.round(h * (maxDim / w));
+                                w = maxDim;
+                            } else {
+                                w = Math.round(w * (maxDim / h));
+                                h = maxDim;
+                            }
+                        }
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        ctx.fillStyle = '#FFFFFF';
+                        ctx.fillRect(0, 0, w, h);
+                        ctx.drawImage(img, 0, 0, w, h);
+                        const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.84);
+
+                        const bridgeIn = pDoc.querySelector('input[aria-label="__cc_paste_img_bridge__"]');
+                        if (!bridgeIn) return;
+                        const payloadStr = JSON.stringify({
+                            token: 'paste_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+                            caret: caret,
+                            current_text: curText,
+                            data_url: compressedDataUrl
+                        });
+                        const prev = bridgeIn.value;
+                        const proto = pWin.HTMLInputElement ? pWin.HTMLInputElement.prototype : HTMLInputElement.prototype;
+                        Object.getOwnPropertyDescriptor(proto, 'value').set.call(bridgeIn, payloadStr);
+                        if (bridgeIn._valueTracker) {
+                            bridgeIn._valueTracker.setValue(prev);
+                        }
+                        const EvIn = pWin.InputEvent || pWin.Event || Event;
+                        const EvBase = pWin.Event || Event;
+                        bridgeIn.dispatchEvent(new EvIn('input', { bubbles: true }));
+                        bridgeIn.dispatchEvent(new EvBase('change', { bubbles: true }));
+                        bridgeIn.focus();
+                        bridgeIn.dispatchEvent(new pWin.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                        bridgeIn.dispatchEvent(new EvBase('blur', { bubbles: true }));
+                    };
+                    img.src = ev.target.result;
+                };
+                reader.readAsDataURL(blob);
+            }
+
+            function attachTrackerAndPaste() {
                 const ta = getDialogTextarea();
                 if (ta && !ta.__ccSelTracked) {
                     ta.__ccSelTracked = true;
@@ -4169,10 +4318,28 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                         ta.addEventListener(ev, recordSel);
                     });
                     recordSel();
+
+                    // 直接在 NotePad 輸入框攔截 Ctrl+V 剪貼簿圖片貼上事件
+                    ta.addEventListener('paste', function(e) {
+                        const cd = e.clipboardData || (e.originalEvent && e.originalEvent.clipboardData);
+                        if (!cd || !cd.items) return;
+                        for (let i = 0; i < cd.items.length; i++) {
+                            const item = cd.items[i];
+                            if (item.type && item.type.indexOf('image') !== -1) {
+                                const blob = item.getAsFile();
+                                if (blob) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    sendPastedImageToStreamlit(blob, ta);
+                                    return;
+                                }
+                            }
+                        }
+                    });
                 }
             }
-            attachTracker();
-            setInterval(attachTracker, 250);
+            attachTrackerAndPaste();
+            setInterval(attachTrackerAndPaste, 250);
 
             function commitToStreamlit(ta, nextVal, newStart, newEnd) {
                 ta.focus();
@@ -4252,20 +4419,20 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
         })();
         </script>
         """,
-        height=46,
+        height=76,
     )
 
     tw_tz_np = datetime.timezone(datetime.timedelta(hours=8))
     now_stamp = datetime.datetime.now(tw_tz_np).strftime("%m/%d %H:%M")
     placeholder_txt = (
-        f"每筆紀錄按 Enter 換行即會在表格獨立成行顯示...\n"
+        f"每筆紀錄按 Enter 換行即會在表格獨立成行顯示；截圖後直接在此按 Ctrl+V 即可貼入圖片...\n"
         f"範例：\n"
         f"[{now_stamp}] **[green]Power Cycle done，機台復歸正常[/green]**\n"
         f"[{now_stamp}] [red]**RF generator 異常報修廠商**[/red]，預計停機 8hr。"
     )
     rec_input = st.text_area(
         "機台紀錄內容",
-        height=230,
+        height=210,
         placeholder=placeholder_txt,
         label_visibility="collapsed",
         key=txt_key,
@@ -4274,8 +4441,8 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
     components.html(
         r"""
         <div style="font-family:'Microsoft JhengHei',sans-serif;">
-            <div style="font-size:13px; font-weight:bold; color:#495057; margin-bottom:5px;">👁️ 表格顯示即時預覽（儲存後於表格呈現之換行、顏色與粗體效果）：</div>
-            <div id="cc_live_preview_box" style="border:1px solid #dee2e6; border-radius:6px; padding:12px 14px; background:#ffffff; line-height:1.8; font-size:14px; min-height:84px; max-height:165px; overflow-y:auto; color:#212529; word-break:break-word;"></div>
+            <div style="font-size:13px; font-weight:bold; color:#495057; margin-bottom:5px;">👁️ 表格顯示即時預覽（含換行、顏色、粗體與貼上的截圖效果；若要刪除某張貼圖，只需在上方輸入框刪掉該行 `[img]...[/img]` 即可）：</div>
+            <div id="cc_live_preview_box" style="border:1px solid #dee2e6; border-radius:6px; padding:12px 14px; background:#ffffff; line-height:1.8; font-size:14px; min-height:84px; max-height:210px; overflow-y:auto; color:#212529; word-break:break-word;"></div>
         </div>
         <script>
         (function() {
@@ -4291,6 +4458,25 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             };
             function escHtml(str) {
                 return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            }
+            function replaceImgTags(text) {
+                let res = text;
+                let guard = 0;
+                while (guard++ < 100) {
+                    const lower = res.toLowerCase();
+                    const i1 = lower.indexOf('[img]');
+                    if (i1 === -1) break;
+                    const i2 = lower.indexOf('[/img]', i1 + 5);
+                    if (i2 === -1) break;
+                    const urlStr = res.substring(i1 + 5, i2).trim();
+                    const lowUrl = urlStr.toLowerCase();
+                    let repHtml = urlStr;
+                    if (lowUrl.startsWith('https://') || lowUrl.startsWith('http://') || lowUrl.startsWith('data:image/')) {
+                        repHtml = "<div style='margin:6px 0;'><img src='" + urlStr + "' style='max-width:300px; max-height:175px; border-radius:6px; border:1px solid #ced4da; box-shadow:0 2px 5px rgba(0,0,0,0.08); display:inline-block;' /></div>";
+                    }
+                    res = res.substring(0, i1) + repHtml + res.substring(i2 + 6);
+                }
+                return res;
             }
             function replacePair(text, openStr, closeStr, htmlOpen, htmlClose) {
                 let res = text;
@@ -4311,6 +4497,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             function renderRich(raw) {
                 let s = escHtml((raw || '').trim());
                 if (!s) return "<span style='color:#adb5bd;'>—</span>";
+                s = replaceImgTags(s);
                 for (let pass = 0; pass < 3; pass++) {
                     s = replacePair(s, '**', '**', '<b>', '</b>');
                     s = replacePair(s, '[b]', '[/b]', '<b>', '</b>');
@@ -4346,7 +4533,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
         })();
         </script>
         """,
-        height=205,
+        height=245,
     )
 
     b_col1, b_col2 = st.columns([3, 1])
@@ -4392,7 +4579,6 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         unsafe_allow_html=True,
     )
 
-    # 🎯 秒切優化：在繪製表格前直接從 session_state 預讀使用者剛點擊的 Module 列，一次局部重繪同時更新上下兩表，完全免除 st.rerun() 全域重跑！
     pre_mod_state = st.session_state.get("case_module_summary_table", {})
     pre_rows = pre_mod_state.get("selection", {}).get("rows", []) if isinstance(pre_mod_state, dict) else []
     if pre_rows and 0 <= pre_rows[0] < len(module_summary_rows):
@@ -4452,14 +4638,13 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
         f"🛠️ <span style='color: #0d6efd;'>{html_lib.escape(active_mod)}</span> 機台明細與機況紀錄 "
         f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-        f"（點擊下方任一機台列或快速編輯按鈕，即可彈出 NotePad 視窗更新停機時數、換行紀錄與顏色粗體標示）</span></div>",
+        f"（點擊下方任一機台列或快速編輯按鈕，即可彈出 NotePad 視窗更新停機時數、換行紀錄、顏色粗體與 Ctrl+V 貼上截圖）</span></div>",
         unsafe_allow_html=True,
     )
 
     sub_tools = tool_detail_map.get(active_mod, [])
 
     if sub_tools:
-        # 上方快速編輯機台按鈕列 (同時供表格列點擊自動連動觸發)
         btn_cols = st.columns(len(sub_tools), gap="small")
         clicked_tool_item = None
         for b_idx, t_item in enumerate(sub_tools):
@@ -4474,7 +4659,6 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                 ):
                     clicked_tool_item = t_item
 
-        # 組裝高列高、支援自動換行、顏色與粗體渲染之原生 HTML 機台明細表格
         table_parts = [
             """
             <style>
@@ -4594,7 +4778,7 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         table_parts.append("</tbody></table></div>")
         st.markdown("".join(table_parts), unsafe_allow_html=True)
 
-        # 綁定列點擊事件：點擊表格任一列直接觸發對應機台的 Streamlit 編輯按鈕 (反白選取複製文字時則不誤觸)
+        # 修復關鍵：在儲存機況 st.rerun() 重建此 iframe 時，必須先移除舊的失效監聽器再重新掛載最新實例，避免點擊列毫無反應！
         components.html(
             """
             <script>
@@ -4602,9 +4786,13 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                 try {
                     const pWin = window.parent;
                     const pDoc = pWin.document;
-                    if (pWin.__ccRowClickInstalled) return;
-                    pWin.__ccRowClickInstalled = true;
-                    pDoc.addEventListener('click', function(e) {
+                    if (pWin.__ccRowClickHandler) {
+                        pDoc.removeEventListener('click', pWin.__ccRowClickHandler, true);
+                    }
+                    pWin.__ccRowClickHandler = function(e) {
+                        if (e.target && e.target.closest && e.target.closest('.cc-no-row-open')) {
+                            return;
+                        }
                         const tr = e.target && e.target.closest ? e.target.closest('tr.cc-clickable-tr') : null;
                         if (!tr) return;
                         const sel = pWin.getSelection ? pWin.getSelection().toString() : '';
@@ -4619,7 +4807,8 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                                 break;
                             }
                         }
-                    });
+                    };
+                    pDoc.addEventListener('click', pWin.__ccRowClickHandler, true);
                 } catch (err) {}
             })();
             </script>
