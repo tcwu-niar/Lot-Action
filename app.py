@@ -212,6 +212,43 @@ CASE_CENTER_TOOLS = [
     ("ME", "Multi-meter", "Multi-meter"),
 ]
 
+ME_TOOLS_UPPER_SET = {tid.upper() for mod_k, tid, _ in CASE_CENTER_TOOLS if mod_k.upper() == "ME"} | {
+    "SE-044", "MUTI-METER", "MULTIMETER"
+}
+
+def is_me_measurement_step(mod_val, canon_tool_val):
+    """判定是否為量測站點 (Module 為 ME 或機台屬於量測設備)"""
+    if str(mod_val or "").strip().upper() == "ME":
+        return True
+    return str(canon_tool_val or "").strip().upper() in ME_TOOLS_UPPER_SET
+
+def extract_tool_state_and_record(raw_record, explicit_status="", had_downtime=False):
+    """從雲端紀錄解析機況 (UP / DACT / PM) 並剝除內部狀態前綴，保持顯示文字乾淨"""
+    rec = str(raw_record or "")
+    st_code = ""
+    exp_u = str(explicit_status or "").strip().upper()
+    if exp_u in ("UP", "DACT", "PM"):
+        st_code = exp_u
+
+    m = re.match(r"^\s*\[STATE:(UP|DACT|PM)\]\s*", rec, flags=re.IGNORECASE)
+    if m:
+        if not st_code:
+            st_code = m.group(1).upper()
+        rec = rec[m.end():]
+    rec = re.sub(r"^\s*\[STATE:(UP|DACT|PM)\]\s*", "", rec, flags=re.IGNORECASE)
+
+    if not st_code:
+        st_code = "DACT" if had_downtime else "UP"
+    return st_code, rec.strip()
+
+def pack_tool_state_and_record(tool_state, clean_record):
+    """儲存至雲端前將機況 (UP / DACT / PM) 封裝入紀錄前綴，免改 GAS 即可永久保存"""
+    st_u = str(tool_state or "UP").strip().upper()
+    if st_u not in ("UP", "DACT", "PM"):
+        st_u = "UP"
+    cleaned = re.sub(r"^\s*\[STATE:(UP|DACT|PM)\]\s*", "", str(clean_record or ""), flags=re.IGNORECASE).strip()
+    return f"[STATE:{st_u}]\n{cleaned}" if cleaned else f"[STATE:{st_u}]"
+
 # =========================================================================
 # 1. 系統全域基礎配置、RWD 響應式樣式與捲軸位置鎖定器
 # =========================================================================
@@ -782,20 +819,20 @@ def build_process_flow_svgs():
     C_M1 = "#BFBFBF"
     C_GLUE = "#D9D9D9"
     C_GLASS = "#DDEBF7"
-    C_PR = "#F49AC1"
+    C_PR = "#E69CEB"
     C_LINER = "#FFFF00"
     C_SEED = "#ED7D31"
     C_CU = "#FFC000"
     C_STUD = "#F8CBAD"
     C_SN = "#BFBFBF"
-    C_TAPE = "#66CCFF"
+    C_TAPE = "#4FC3F7"
     C_BLUE_TXT = "#0000EE"
 
-    def rct(x, y, w, h, fill, sw=1.2, dash=""):
+    def rct(x, y, w, h, fill, sw=1.1, dash=""):
         d = f' stroke-dasharray="{dash}"' if dash else ""
         return f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" fill="{fill}" stroke="#000" stroke-width="{sw}"{d}/>'
 
-    def poly(pts, fill, sw=1.2):
+    def poly(pts, fill, sw=1.1):
         pts_str = " ".join(f"{px:.1f},{py:.1f}" for px, py in pts)
         return f'<polygon points="{pts_str}" fill="{fill}" stroke="#000" stroke-width="{sw}" stroke-linejoin="miter"/>'
 
@@ -808,6 +845,13 @@ def build_process_flow_svgs():
         return (
             f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="middle" font-size="{sz}" font-weight="bold" fill="#000" font-family="sans-serif">'
             f'{prefix}<tspan dy="4" font-size="{int(sz*0.72)}">{sub}</tspan><tspan dy="-4">{suffix}</tspan></text>'
+        )
+
+    def sup_sub_txt(x, y, p1, sup, p2, sub, p3, sz=14):
+        return (
+            f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="middle" font-size="{sz}" font-weight="bold" fill="#000" font-family="sans-serif">'
+            f'{p1}<tspan dy="-5" font-size="{int(sz*0.68)}">{sup}</tspan><tspan dy="5">{p2}</tspan>'
+            f'<tspan dy="4" font-size="{int(sz*0.72)}">{sub}</tspan><tspan dy="-4">{p3}</tspan></text>'
         )
 
     def timeline_row(y_line, nodes, x1=45, x2=1145, arr_id="pf-arr"):
@@ -832,38 +876,40 @@ def build_process_flow_svgs():
             ])
         return "".join(s)
 
-    def tsv_pillars_ox_si(cx, y_top, top_ox=True, si_etch=True, bot_ox_etch=True, ox_col_txt="#fff", bot_ox_col="#fff", si_col="#fff"):
-        x0 = cx - 85.0
-        pxs = [x0, x0 + 64.0, x0 + 128.0]
-        vxs = [x0 + 42.0, x0 + 106.0]
+    def tsv_pillars_ox_si(cx, y_top, w_tot=170, top_ox="full", si_etch=False, bot_ox_etch=False, ox_col_txt="#fff", bot_ox_col="#fff", si_col="#fff"):
+        x0 = cx - w_tot / 2.0
+        pw = round(w_tot * 42.0 / 170.0, 1)
+        vw = round((w_tot - 3 * pw) / 2.0, 1)
+        pxs = [x0, x0 + pw + vw, x0 + 2 * (pw + vw)]
+        vxs = [x0 + pw, x0 + 2 * pw + vw]
         y_ox1 = y_top
         y_si = y_top + 14.0
         y_ox2 = y_si + 38.0
         p = []
         if not bot_ox_etch:
-            p.append(rct(x0, y_ox2, 170, 13, C_OX))
+            p.append(rct(x0, y_ox2, w_tot, 13, C_OX))
             p.append(txt(cx, y_ox2 + 6.5, "OX", sz=9.5, col=bot_ox_col))
         else:
             for px in pxs:
-                p.append(rct(px, y_ox2, 42, 13, C_OX))
-                p.append(txt(px + 21, y_ox2 + 6.5, "OX", sz=9.5, col=bot_ox_col))
+                p.append(rct(px, y_ox2, pw, 13, C_OX))
+                p.append(txt(px + pw / 2.0, y_ox2 + 6.5, "OX", sz=9, col=bot_ox_col))
         if not si_etch:
-            p.append(rct(x0, y_si, 170, 38, C_SI))
+            p.append(rct(x0, y_si, w_tot, 38, C_SI))
             p.append(txt(cx, y_si + 19, "Si", sz=10, col=si_col))
         else:
             for px in pxs:
-                p.append(rct(px, y_si, 42, 38, C_SI))
-                p.append(txt(px + 21, y_si + 19, "Si", sz=10, col=si_col))
+                p.append(rct(px, y_si, pw, 38, C_SI))
+                p.append(txt(px + pw / 2.0, y_si + 19, "Si", sz=9.5, col=si_col))
         if top_ox == "full":
-            p.append(rct(x0, y_ox1, 170, 14, C_OX))
+            p.append(rct(x0, y_ox1, w_tot, 14, C_OX))
             p.append(txt(cx, y_ox1 + 7, "OX", sz=9.5, col=ox_col_txt))
         elif top_ox == "pillars":
             for px in pxs:
-                p.append(rct(px, y_ox1, 42, 14, C_OX))
-                p.append(txt(px + 21, y_ox1 + 7, "OX", sz=9.5, col=ox_col_txt))
-        return "".join(p), pxs, vxs, y_ox1, y_si, y_ox2
+                p.append(rct(px, y_ox1, pw, 14, C_OX))
+                p.append(txt(px + pw / 2.0, y_ox1 + 7, "OX", sz=9, col=ox_col_txt))
+        return "".join(p), pxs, vxs, pw, y_ox1, y_si, y_ox2
 
-    def filled_tsv_core(cx, y_top, has_glass=True, over_cu_h=0):
+    def filled_tsv_core(cx, y_top, has_glass=True, over_cu_h=0, over_label="", has_tpad=False, show_via_label=True):
         x0 = cx - 85.0
         pxs = [x0, x0 + 64.0, x0 + 128.0]
         vxs = [x0 + 42.0, x0 + 106.0]
@@ -896,24 +942,44 @@ def build_process_flow_svgs():
             p.append(txt(px + 21, y_ox2 + 6.5, "OX", sz=9, col="#fff"))
 
         if over_cu_h > 0:
-            y_seed_top = y_lt - 2.5
+            y_seed_top = y_lt - 2.2
             y_cu_top = y_seed_top - over_cu_h
             p.append(poly([
-                (x0, y_seed_top), (x0 + 47, y_seed_top), (x0 + 47, y_m1 - 2.5), (x0 + 59, y_m1 - 2.5),
-                (x0 + 59, y_seed_top), (x0 + 111, y_seed_top), (x0 + 111, y_m1 - 2.5), (x0 + 123, y_m1 - 2.5),
+                (x0, y_seed_top), (x0 + 47, y_seed_top), (x0 + 47, y_m1 - 2.2), (x0 + 59, y_m1 - 2.2),
+                (x0 + 59, y_seed_top), (x0 + 111, y_seed_top), (x0 + 111, y_m1 - 2.2), (x0 + 123, y_m1 - 2.2),
                 (x0 + 123, y_seed_top), (x0 + 170, y_seed_top),
                 (x0 + 170, y_lt), (x0 + 125, y_lt), (x0 + 125, y_m1), (x0 + 109, y_m1),
                 (x0 + 109, y_lt), (x0 + 61, y_lt), (x0 + 61, y_m1), (x0 + 45, y_m1),
                 (x0 + 45, y_lt), (x0, y_lt)
-            ], C_SEED, sw=0.9))
+            ], C_SEED, sw=0.8))
             p.append(poly([
                 (x0, y_cu_top), (x0 + 170, y_cu_top), (x0 + 170, y_seed_top),
-                (x0 + 123, y_seed_top), (x0 + 123, y_m1 - 2.5), (x0 + 111, y_m1 - 2.5), (x0 + 111, y_seed_top),
-                (x0 + 59, y_seed_top), (x0 + 59, y_m1 - 2.5), (x0 + 47, y_m1 - 2.5), (x0 + 47, y_seed_top),
+                (x0 + 123, y_seed_top), (x0 + 123, y_m1 - 2.2), (x0 + 111, y_m1 - 2.2), (x0 + 111, y_seed_top),
+                (x0 + 59, y_seed_top), (x0 + 59, y_m1 - 2.2), (x0 + 47, y_m1 - 2.2), (x0 + 47, y_seed_top),
                 (x0, y_seed_top)
             ], C_CU, sw=1.1))
-            if over_cu_h >= 14:
-                p.append(txt(cx, y_cu_top + over_cu_h / 2.0, "TSV Cu (Over)", sz=9.5, col="#000"))
+            if over_label:
+                p.append(txt(cx, y_cu_top + over_cu_h / 2.0, over_label, sz=9.5, col="#000"))
+        elif has_tpad:
+            tpad_h = 8.0
+            y_sd_top = y_lt - 2.0
+            y_tp_top = y_sd_top - tpad_h
+            for vx in vxs:
+                pad_l = vx - 10.0
+                pad_r = vx + 32.0
+                p.append(poly([
+                    (pad_l, y_sd_top), (vx + 5.0, y_sd_top), (vx + 5.0, y_m1 - 2.2),
+                    (vx + 17.0, y_m1 - 2.2), (vx + 17.0, y_sd_top), (pad_r, y_sd_top),
+                    (pad_r, y_lt), (vx + 19.0, y_lt), (vx + 19.0, y_m1),
+                    (vx + 3.0, y_m1), (vx + 3.0, y_lt), (pad_l, y_lt)
+                ], C_SEED, sw=0.75))
+                p.append(poly([
+                    (pad_l, y_tp_top), (pad_r, y_tp_top), (pad_r, y_sd_top),
+                    (vx + 17.0, y_sd_top), (vx + 17.0, y_m1 - 2.2),
+                    (vx + 5.0, y_m1 - 2.2), (vx + 5.0, y_sd_top), (pad_l, y_sd_top)
+                ], C_CU, sw=1.0))
+                if show_via_label:
+                    p.append(txt(vx + 11.0, y_lt + 35, "TSV Cu", sz=8.5, col="#000", rot=90))
         else:
             for vx in vxs:
                 p.append(poly([
@@ -922,7 +988,8 @@ def build_process_flow_svgs():
                     (vx + 19.0, y_m1), (vx + 3.0, y_m1)
                 ], C_SEED, sw=0.8))
                 p.append(rct(vx + 5.0, y_lt, 12.0, y_m1 - 2.2 - y_lt, C_CU, sw=1.0))
-                p.append(txt(vx + 11.0, y_lt + 36, "TSV Cu", sz=8.5, col="#000", rot=90))
+                if show_via_label:
+                    p.append(txt(vx + 11.0, y_lt + 36, "TSV Cu", sz=8.5, col="#000", rot=90))
 
         p.append(base_stack(cx, y_m1, w=170, has_glass=has_glass))
         return "".join(p), pxs, vxs, y_lt, y_m1
@@ -931,167 +998,144 @@ def build_process_flow_svgs():
         '<defs><marker id="pf-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">'
         '<path d="M 0 1 L 10 5 L 0 9 z" fill="#000"/></marker></defs>'
     )
-
     xs5 = [145, 370, 595, 820, 1045]
-    s1 = [f'<svg viewBox="0 0 1190 560" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
-    s1.append(txt(45, 18, "Process of Record", sz=16, col="#b30000", anchor="start"))
-    s1.append(timeline_row(76, [
-        (xs5[0], txt(xs5[0], 48, "Wafer Edge Trim", sz=14)),
-        (xs5[1], txt(xs5[1], 48, "305 Glue on Wafer", sz=14)),
-        (xs5[2], txt(xs5[2], 48, "701 Glue on Glass", sz=14)),
-        (xs5[3], txt(xs5[3], 48, "W2W Bonding", sz=14)),
-        (xs5[4], txt(xs5[4], 48, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
+
+    # 1. Frontside Process (1~18站: SnAg Bump)
+    s_fs = [f'<svg viewBox="0 0 1190 225" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    s_fs.append(timeline_row(48, [
+        (xs5[0], txt(xs5[0], 20, "Ti/Cu seed layer", sz=14)),
+        (xs5[1], txt(xs5[1], 20, "LIT Patterning", sz=14)),
+        (xs5[2], txt(xs5[2], 20, "SnAg Bump (7 μm)", sz=14)),
+        (xs5[3], txt(xs5[3], 20, "PR Remove", sz=14)),
+        (xs5[4], txt(xs5[4], 20, "Seed layer etch", sz=14)),
     ]))
-
-    cx = xs5[0]
-    x0 = cx - 85
-    s1.extend([
-        rct(x0 + 7, 118, 156, 18, C_M1), txt(cx, 127, "Device (T18-M1)", sz=9.5, col="#000"),
-        rct(x0 + 7, 136, 156, 12, C_OX), txt(cx, 142, "OX", sz=9.5, col="#fff"),
-        poly([(x0 + 7, 148), (x0 + 163, 148), (x0 + 163, 170), (x0 + 170, 170), (x0 + 170, 204), (x0, 204), (x0, 170), (x0 + 7, 170)], C_SI),
-        txt(cx, 178, "Si", sz=10, col="#fff")
-    ])
-
-    for idx, glue_col in [(1, C_BLUE_TXT), (2, "#000")]:
-        cx = xs5[idx]
-        x0 = cx - 85
-        s1.extend([
-            poly([(x0, 102), (x0 + 170, 102), (x0 + 170, 170), (x0 + 163, 170), (x0 + 163, 118), (x0 + 7, 118), (x0 + 7, 170), (x0, 170)], C_GLUE),
-            txt(cx, 110, "305 Glue", sz=9.5, col=glue_col),
-            rct(x0 + 7, 118, 156, 18, C_M1), txt(cx, 127, "Device (T18-M1)", sz=9.5, col="#000"),
-            rct(x0 + 7, 136, 156, 12, C_OX), txt(cx, 142, "OX", sz=9.5, col="#fff"),
-            poly([(x0 + 7, 148), (x0 + 163, 148), (x0 + 163, 170), (x0 + 170, 170), (x0 + 170, 204), (x0, 204), (x0, 170), (x0 + 7, 170)], C_SI),
-            txt(cx, 178, "Si", sz=10, col="#fff")
+    for i, cx in enumerate(xs5):
+        x0 = cx - 85.0
+        s_fs.extend([
+            rct(x0, 118, 170, 20, C_M1), txt(cx, 128, "Device (T18-M1)", sz=9.5, col="#000"),
+            rct(x0, 138, 170, 13, C_OX), txt(cx, 144.5, "OX", sz=9.5, col="#fff"),
+            rct(x0, 151, 170, 38, C_SI), txt(cx, 170, "Si", sz=10, col="#fff"),
         ])
-    cx3 = xs5[2]
-    s1.extend([
-        rct(cx3 - 85, 224, 170, 16, C_GLUE), txt(cx3, 232, "701 Glue", sz=9.5, col=C_BLUE_TXT),
-        rct(cx3 - 85, 240, 170, 16, C_GLASS), txt(cx3, 248, "Glass", sz=9.5, col="#000")
-    ])
+        if i < 4:
+            s_fs.append(rct(x0, 113.5, 170, 4.5, C_CU, sw=0.9))
+        else:
+            for bx in [x0 + 38.0, x0 + 104.0]:
+                s_fs.append(rct(bx, 113.5, 28, 4.5, C_CU, sw=0.9))
+        if i in [1, 2]:
+            pr_col = C_BLUE_TXT if i == 1 else "#000"
+            for px_pr in [x0, x0 + 66.0, x0 + 132.0]:
+                s_fs.append(rct(px_pr, 91.5, 38, 22, C_PR))
+                s_fs.append(txt(px_pr + 19, 102.5, "PR", sz=9, col=pr_col))
+        if i in [2, 3, 4]:
+            sn_col = C_BLUE_TXT if i == 2 else "#000"
+            for bx in [x0 + 38.0, x0 + 104.0]:
+                s_fs.append(rct(bx, 99.5, 28, 14, C_SN))
+                s_fs.append(txt(bx + 14, 106.5, "Sn", sz=9, col=sn_col))
+    s_fs.append("</svg>")
+    svg_frontside = "".join(s_fs)
 
-    cx4 = xs5[3]
-    x4 = cx4 - 85
-    s1.extend([
-        poly([(x4, 102), (x4 + 170, 102), (x4 + 170, 134), (x4 + 163, 134), (x4 + 163, 156), (x4 + 7, 156), (x4 + 7, 134), (x4, 134)], C_SI),
-        txt(cx4, 126, "Si", sz=10, col="#fff"),
-        rct(x4 + 7, 156, 156, 12, C_OX), txt(cx4, 162, "OX", sz=9.5, col="#fff"),
-        rct(x4 + 7, 168, 156, 18, C_M1), txt(cx4, 177, "Device (T18-M1)", sz=9.5, col="#000"),
-        poly([(x4, 134), (x4 + 7, 134), (x4 + 7, 186), (x4 + 163, 186), (x4 + 163, 134), (x4 + 170, 134), (x4 + 170, 202), (x4, 202)], C_GLUE),
-        txt(cx4, 194, "305 Glue", sz=9.5, col=C_BLUE_TXT),
-        rct(x4, 202, 170, 15, C_GLUE), txt(cx4, 209.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
-        rct(x4, 217, 170, 16, C_GLASS), txt(cx4, 225, "Glass", sz=9.5, col="#000")
-    ])
-
-    cx5 = xs5[4]
-    s1.extend([
-        rct(cx5 - 85, 122, 170, 34, C_SI), txt(cx5, 139, "Si", sz=10, col="#fff"),
-        rct(cx5 - 85, 156, 170, 12, C_OX), txt(cx5, 162, "OX", sz=9.5, col="#fff"),
-        base_stack(cx5, 168, w=170, has_glass=True)
-    ])
-
-    s1.append('<line x1="45" y1="280" x2="1145" y2="280" stroke="#dee2e6" stroke-width="1.5" stroke-dasharray="6,4"/>')
-    s1.append(txt(45, 306, "Best Known Method", sz=16, col="#0b7285", anchor="start"))
-    s1.append(timeline_row(364, [
-        (xs5[0], txt(xs5[0], 336, "305 Glue on Wafer", sz=14)),
-        (xs5[1], txt(xs5[1], 336, "701 Glue on Glass", sz=14)),
-        (xs5[2], txt(xs5[2], 336, "W2W Bonding", sz=14)),
-        (xs5[3], txt(xs5[3], 336, "Wafer Edge Trim", sz=14)),
-        (xs5[4], txt(xs5[4], 336, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
+    # 2. W2W Bonding & Grinding Process (19~36站: 僅保留 Best Known Method)
+    s1 = [f'<svg viewBox="0 0 1190 255" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    s1.append(timeline_row(48, [
+        (xs5[0], txt(xs5[0], 20, "305 Glue on Wafer", sz=14)),
+        (xs5[1], txt(xs5[1], 20, "701 Glue on Glass", sz=14)),
+        (xs5[2], txt(xs5[2], 20, "W2W Bonding", sz=14)),
+        (xs5[3], txt(xs5[3], 20, "Wafer Edge Trim", sz=14)),
+        (xs5[4], txt(xs5[4], 20, "Wafer Grinding &amp; CMP(拋光)", sz=13.5))
     ]))
-
     for idx in [0, 1]:
         cx = xs5[idx]
-        x0 = cx - 85
+        x0 = cx - 85.0
         s1.extend([
-            rct(x0, 394, 170, 16, C_GLUE), txt(cx, 402, "305 Glue", sz=9.5, col=C_BLUE_TXT),
-            rct(x0, 410, 170, 19, C_M1), txt(cx, 419.5, "Device (T18-M1)", sz=9.5, col="#000"),
-            rct(x0, 429, 170, 12, C_OX), txt(cx, 435, "OX", sz=9.5, col="#fff"),
-            rct(x0, 441, 170, 38, C_SI), txt(cx, 460, "Si", sz=10, col="#fff")
+            rct(x0, 78, 170, 16, C_GLUE), txt(cx, 86, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+            rct(x0, 94, 170, 19, C_M1), txt(cx, 103.5, "Device (T18-M1)", sz=9.5, col="#000"),
+            rct(x0, 113, 170, 12, C_OX), txt(cx, 119, "OX", sz=9.5, col="#fff"),
+            rct(x0, 125, 170, 38, C_SI), txt(cx, 144, "Si", sz=10, col="#fff")
         ])
     cx2_b = xs5[1]
     s1.extend([
-        rct(cx2_b - 85, 506, 170, 16, C_GLUE), txt(cx2_b, 514, "701 Glue", sz=9.5, col=C_BLUE_TXT),
-        rct(cx2_b - 85, 522, 170, 16, C_GLASS), txt(cx2_b, 530, "Glass", sz=9.5, col="#000")
+        rct(cx2_b - 85, 184, 170, 16, C_GLUE), txt(cx2_b, 192, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(cx2_b - 85, 200, 170, 16, C_GLASS), txt(cx2_b, 208, "Glass", sz=9.5, col="#000")
     ])
-
     cx3_b = xs5[2]
-    x3_b = cx3_b - 85
+    x3_b = cx3_b - 85.0
     s1.extend([
-        rct(x3_b, 394, 170, 36, C_SI), txt(cx3_b, 412, "Si", sz=10, col="#fff"),
-        rct(x3_b, 430, 170, 12, C_OX), txt(cx3_b, 436, "OX", sz=9.5, col="#fff"),
-        rct(x3_b, 442, 170, 19, C_M1), txt(cx3_b, 451.5, "Device (T18-M1)", sz=9.5, col="#000"),
-        rct(x3_b, 461, 170, 15, C_GLUE), txt(cx3_b, 468.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
-        rct(x3_b, 476, 170, 15, C_GLUE), txt(cx3_b, 483.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
-        rct(x3_b, 491, 170, 16, C_GLASS), txt(cx3_b, 499, "Glass", sz=9.5, col="#000")
+        rct(x3_b, 78, 170, 36, C_SI), txt(cx3_b, 96, "Si", sz=10, col="#fff"),
+        rct(x3_b, 114, 170, 12, C_OX), txt(cx3_b, 120, "OX", sz=9.5, col="#fff"),
+        rct(x3_b, 126, 170, 19, C_M1), txt(cx3_b, 135.5, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x3_b, 145, 170, 15, C_GLUE), txt(cx3_b, 152.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x3_b, 160, 170, 15, C_GLUE), txt(cx3_b, 167.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x3_b, 175, 170, 16, C_GLASS), txt(cx3_b, 183, "Glass", sz=9.5, col="#000")
     ])
-
     cx4_b = xs5[3]
-    x4_b = cx4_b - 85
+    x4_b = cx4_b - 85.0
     s1.extend([
-        poly([(x4_b + 7, 394), (x4_b + 163, 394), (x4_b + 163, 417), (x4_b + 170, 417), (x4_b + 170, 430), (x4_b, 430), (x4_b, 417), (x4_b + 7, 417)], C_SI),
-        txt(cx4_b, 412, "Si", sz=10, col="#fff"),
-        rct(x4_b, 430, 170, 12, C_OX), txt(cx4_b, 436, "OX", sz=9.5, col="#fff"),
-        rct(x4_b, 442, 170, 19, C_M1), txt(cx4_b, 451.5, "Device (T18-M1)", sz=9.5, col="#000"),
-        rct(x4_b, 461, 170, 15, C_GLUE), txt(cx4_b, 468.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
-        rct(x4_b, 476, 170, 15, C_GLUE), txt(cx4_b, 483.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
-        rct(x4_b, 491, 170, 16, C_GLASS), txt(cx4_b, 499, "Glass", sz=9.5, col="#000")
+        rct(x4_b + 6, 82, 158, 32, C_SI), txt(cx4_b, 98, "Si", sz=10, col="#fff"),
+        rct(x4_b + 6, 114, 158, 12, C_OX), txt(cx4_b, 120, "OX", sz=9.5, col="#fff"),
+        rct(x4_b + 6, 126, 158, 19, C_M1), txt(cx4_b, 135.5, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x4_b, 145, 170, 15, C_GLUE), txt(cx4_b, 152.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4_b, 160, 170, 15, C_GLUE), txt(cx4_b, 167.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x4_b, 175, 170, 16, C_GLASS), txt(cx4_b, 183, "Glass", sz=9.5, col="#000")
     ])
-
     cx5_b = xs5[4]
+    x5_b = cx5_b - 85.0
     s1.extend([
-        rct(cx5_b - 85, 412, 170, 34, C_SI), txt(cx5_b, 429, "Si", sz=10, col="#fff"),
-        rct(cx5_b - 85, 446, 170, 12, C_OX), txt(cx5_b, 452, "OX", sz=9.5, col="#fff"),
-        base_stack(cx5_b, 458, w=170, has_glass=True)
+        rct(x5_b + 6, 98, 158, 16, C_SI), txt(cx5_b, 106, "Si", sz=9.5, col="#fff"),
+        rct(x5_b + 6, 114, 158, 12, C_OX), txt(cx5_b, 120, "OX", sz=9.5, col="#fff"),
+        rct(x5_b + 6, 126, 158, 19, C_M1), txt(cx5_b, 135.5, "Device (T18-M1)", sz=9.5, col="#000"),
+        rct(x5_b, 145, 170, 15, C_GLUE), txt(cx5_b, 152.5, "305 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x5_b, 160, 170, 15, C_GLUE), txt(cx5_b, 167.5, "701 Glue", sz=9.5, col=C_BLUE_TXT),
+        rct(x5_b, 175, 170, 16, C_GLASS), txt(cx5_b, 183, "Glass", sz=9.5, col="#000")
     ])
     s1.append("</svg>")
     svg_bonding = "".join(s1)
 
-    s2 = [f'<svg viewBox="0 0 1190 225" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    # 3. TSV Etch Process (37~61站: 6 nodes 含 PR Remove)
+    xs6 = [115, 310, 505, 700, 895, 1090]
+    s2 = [f'<svg viewBox="0 0 1210 225" style="width:100%; min-width:900px; height:auto; display:block;">{defs}']
     s2.append(timeline_row(48, [
-        (xs5[0], sub_txt(xs5[0], 20, "Top SiO", "2", " CVD")),
-        (xs5[1], txt(xs5[1], 20, "LIT Patterning", sz=14)),
-        (xs5[2], sub_txt(xs5[2], 20, "Surface SiO", "2", " Etch")),
-        (xs5[3], txt(xs5[3], 20, "Bosch Si Etch", sz=14)),
-        (xs5[4], sub_txt(xs5[4], 20, "1st BT SiO", "2", " Etch"))
-    ]))
+        (xs6[0], sub_txt(xs6[0], 20, "Top SiO", "2", " CVD")),
+        (xs6[1], txt(xs6[1], 20, "TSV LIT Patterning", sz=13.5)),
+        (xs6[2], sub_txt(xs6[2], 20, "Surface SiO", "2", " Etch", sz=13.5)),
+        (xs6[3], txt(xs6[3], 20, "Bosch Si Etch", sz=13.5)),
+        (xs6[4], sup_sub_txt(xs6[4], 20, "1", "st", " BT SiO", "2", " Etch", sz=13.5)),
+        (xs6[5], txt(xs6[5], 20, "PR Remove", sz=13.5)),
+    ], x1=30, x2=1180))
     configs_etch = [
-        (xs5[0], False, "full", False, False, "#002080", "#fff", "#fff"),
-        (xs5[1], True, "full", False, False, "#fff", "#fff", "#fff"),
-        (xs5[2], True, "pillars", False, False, "#002080", "#fff", "#fff"),
-        (xs5[3], True, "pillars", True, False, "#fff", "#fff", "#002080"),
-        (xs5[4], True, "pillars", True, True, "#fff", "#002080", "#fff"),
+        (xs6[0], False, C_BLUE_TXT, "full", False, False, C_BLUE_TXT, "#fff", "#fff"),
+        (xs6[1], True,  C_BLUE_TXT, "full", False, False, "#fff", "#fff", "#fff"),
+        (xs6[2], True,  "#000",     "pillars", False, False, C_BLUE_TXT, "#fff", "#fff"),
+        (xs6[3], True,  "#000",     "pillars", True, False, "#fff", "#fff", C_BLUE_TXT),
+        (xs6[4], True,  "#000",     "pillars", True, True, "#fff", C_BLUE_TXT, "#fff"),
+        (xs6[5], False, "#000",     "pillars", True, True, "#fff", C_BLUE_TXT, "#fff"),
     ]
-    for cx, has_pr, t_ox, s_et, b_et, t_col, b_col, s_col in configs_etch:
-        body_svg, pxs, _, _, _, y_ox2 = tsv_pillars_ox_si(
-            cx, 102, top_ox=t_ox, si_etch=s_et, bot_ox_etch=b_et,
+    for cx, has_pr, pr_tcol, t_ox, s_et, b_et, t_col, b_col, s_col in configs_etch:
+        body_svg, pxs, _, pw, _, _, y_ox2 = tsv_pillars_ox_si(
+            cx, 102, w_tot=156, top_ox=t_ox, si_etch=s_et, bot_ox_etch=b_et,
             ox_col_txt=t_col, bot_ox_col=b_col, si_col=s_col
         )
         if has_pr:
             for px in pxs:
-                s2.append(rct(px, 82, 42, 20, C_PR))
-                s2.append(txt(px + 21, 92, "PR", sz=9.5, col="#000"))
+                s2.append(rct(px, 82, pw, 20, C_PR))
+                s2.append(txt(px + pw / 2.0, 92, "PR", sz=9, col=pr_tcol))
         s2.append(body_svg)
-        s2.append(base_stack(cx, y_ox2 + 13, w=170, has_glass=True))
+        s2.append(base_stack(cx, y_ox2 + 13, w=156, has_glass=True))
     s2.append("</svg>")
     svg_etch = "".join(s2)
 
+    # 4. TSV Cu ECP Process (62~68站: 4 nodes)
     xs4 = [210, 465, 720, 975]
-    s3 = [f'<svg viewBox="0 0 1190 235" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
-    n2_lbl = (
-        sub_txt(xs4[1], 14, "2nd Bottom SiO", "2", " Etch", sz=13.5).replace('fill="#000"', 'fill="#1c3faa"') +
-        txt(xs4[1], 32, "(蝕刻完M1會裸露)", sz=12.5, col="#1c3faa")
-    )
-    s3.append(timeline_row(56, [
-        (xs4[0], sub_txt(xs4[0], 24, "Liner SiO", "2", " CVD")),
-        (xs4[1], n2_lbl),
-        (xs4[2], txt(xs4[2], 24, "Ti/Cu seed layer", sz=14)),
-        (xs4[3], txt(xs4[3], 24, "TSV Cu ECP", sz=14))
+    s3 = [f'<svg viewBox="0 0 1190 230" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
+    s3.append(timeline_row(52, [
+        (xs4[0], sub_txt(xs4[0], 22, "Liner SiO", "2", " CVD")),
+        (xs4[1], sup_sub_txt(xs4[1], 22, "2", "nd", " Bottom SiO", "2", " Etch")),
+        (xs4[2], txt(xs4[2], 22, "Ti/Cu seed layer", sz=14)),
+        (xs4[3], txt(xs4[3], 22, "TSV Cu ECP", sz=14))
     ], x1=90, x2=1110))
-
     for i, cx in enumerate(xs4):
         x0 = cx - 85.0
         pxs = [x0, x0 + 64.0, x0 + 128.0]
-        y_lt, y_ox1, y_si, y_ox2, y_m1 = 88.0, 102.0, 115.0, 153.0, 166.0
+        y_lt, y_ox1, y_si, y_ox2, y_m1 = 86.0, 100.0, 113.0, 151.0, 164.0
         if i == 0:
             y_bot_open = y_m1 - 8.0
             s3.append(poly([
@@ -1134,41 +1178,39 @@ def build_process_flow_svgs():
             for vx_cu in [x0 + 48.5, x0 + 112.5]:
                 cu_h = (y_m1 - 2.8) - (y_lt - 2.8)
                 s3.append(rct(vx_cu, y_lt - 2.8, 9.0, cu_h, C_CU, sw=1.1))
-                s3.append(txt(vx_cu + 4.5, y_lt + 37, "TSV Cu", sz=8.5, col="#002080", rot=90))
+                s3.append(txt(vx_cu + 4.5, y_lt + 37, "TSV Cu", sz=8.5, col=C_BLUE_TXT, rot=90))
 
         s3.append(base_stack(cx, y_m1, w=170, has_glass=True))
     s3.append("</svg>")
     svg_cu_ecp = "".join(s3)
 
+    # 5. T-Pad Process (69~92站: 雙排 10 站一體成形 T-Pad)
     s4 = [f'<svg viewBox="0 0 1190 455" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
     s4.append(timeline_row(44, [
         (xs5[0], txt(xs5[0], 18, "Cu ECP (Over)", sz=14)),
-        (xs5[1], txt(xs5[1], 18, "Cu CMP", sz=14)),
+        (xs5[1], txt(xs5[1], 18, "Cu CMP (to 2μm)", sz=14)),
         (xs5[2], txt(xs5[2], 18, "RDL Pattern by C4 Mask", sz=13.5)),
         (xs5[3], txt(xs5[3], 18, "Cu Etch", sz=14)),
         (xs5[4], txt(xs5[4], 18, "PR Remove", sz=14))
     ]))
     for i, cx in enumerate(xs5):
-        over_h = 16 if i == 0 else (6 if i in [1, 2] else 0)
-        core_svg, pxs, vxs, _, _ = filled_tsv_core(cx, 104, has_glass=True, over_cu_h=over_h)
-        s4.append(core_svg)
-        pads_x = [vxs[0] - 8.0, vxs[1] - 8.0]
-        if i == 2:
-            for pdx in pads_x:
-                s4.append(rct(pdx, 81.5, 38, 14, C_PR))
-                s4.append(txt(pdx + 19, 88.5, "PR", sz=9, col="#002080"))
-        elif i == 3:
-            for pdx in pads_x:
-                s4.append(rct(pdx, 101.5, 38, 2.5, C_SEED, sw=0.7))
-                s4.append(rct(pdx, 93.5, 38, 8, C_CU))
-                s4.append(txt(pdx + 19, 97.5, "Cu", sz=8, col="#002080"))
-                s4.append(rct(pdx, 79.5, 38, 14, C_PR))
-                s4.append(txt(pdx + 19, 86.5, "PR", sz=9, col="#002080"))
-        elif i == 4:
-            for pdx in pads_x:
-                s4.append(rct(pdx, 101.5, 38, 2.5, C_SEED, sw=0.7))
-                s4.append(rct(pdx, 93.5, 38, 8, C_CU))
-                s4.append(txt(pdx + 19, 97.5, "Cu", sz=8, col="#002080"))
+        if i == 0:
+            core_svg, _, _, _, _ = filled_tsv_core(cx, 104, has_glass=True, over_cu_h=16, over_label="TSV Cu (Over 5μm)")
+            s4.append(core_svg)
+        elif i in [1, 2]:
+            core_svg, _, vxs, _, _ = filled_tsv_core(cx, 104, has_glass=True, over_cu_h=7)
+            s4.append(core_svg)
+            if i == 2:
+                for vx in vxs:
+                    s4.append(rct(vx - 10.0, 81.0, 42, 13.8, C_PR))
+                    s4.append(txt(vx + 11.0, 88.0, "PR", sz=9, col=C_BLUE_TXT))
+        elif i in [3, 4]:
+            core_svg, _, vxs, _, _ = filled_tsv_core(cx, 104, has_glass=True, has_tpad=True, show_via_label=(i == 4))
+            s4.append(core_svg)
+            if i == 3:
+                for vx in vxs:
+                    s4.append(rct(vx - 10.0, 80.0, 42, 14.0, C_PR))
+                    s4.append(txt(vx + 11.0, 87.0, "PR", sz=9, col="#000"))
 
     s4.append(timeline_row(268, [
         (xs5[0], sub_txt(xs5[0], 242, "SiO", "2", " CVD")),
@@ -1178,34 +1220,66 @@ def build_process_flow_svgs():
         (xs5[4], txt(xs5[4], 242, "PR Remove", sz=14))
     ]))
     for i, cx in enumerate(xs5):
-        core_svg, pxs, vxs, _, _ = filled_tsv_core(cx, 336, has_glass=True)
         x0 = cx - 85.0
-        pads_x = [vxs[0] - 8.0, vxs[1] - 8.0]
         if i == 0:
-            s4.append(rct(x0, 306, 170, 30, C_OX))
-            s4.append(txt(cx, 316, "OX", sz=9.5, col="#002080"))
+            s4.append(rct(x0, 304, 170, 32, C_OX))
         elif i in [1, 2]:
-            s4.append(rct(x0, 316, 170, 20, C_OX))
-            s4.append(txt(cx, 322, "OX", sz=9, col="#002080" if i == 1 else "#000"))
+            s4.append(rct(x0, 314, 170, 22, C_OX))
         elif i in [3, 4]:
-            for sx, sw_ox in [(x0, 39.0), (x0 + 69.0, 32.0), (x0 + 131.0, 39.0)]:
-                s4.append(rct(sx, 316, sw_ox, 20, C_OX))
-                s4.append(txt(sx + sw_ox / 2.0, 326, "OX", sz=8.5, col="#002080"))
-        if i in [2, 3]:
-            for sx, sw_pr in [(x0, 39.0), (x0 + 69.0, 32.0), (x0 + 131.0, 39.0)]:
-                s4.append(rct(sx, 302, sw_pr, 14, C_PR))
-                s4.append(txt(sx + sw_pr / 2.0, 309, "PR", sz=8.5, col="#002080"))
+            for sx, sw_ox in [(x0, 38.0), (x0 + 68.0, 34.0), (x0 + 132.0, 38.0)]:
+                s4.append(rct(sx, 314, sw_ox, 22, C_OX))
+                s4.append(txt(sx + sw_ox / 2.0, 325, "OX", sz=8.5, col=C_BLUE_TXT))
+        core_svg, _, vxs, _, _ = filled_tsv_core(cx, 336, has_glass=True, has_tpad=True, show_via_label=False)
         s4.append(core_svg)
-        for pdx in pads_x:
-            s4.append(rct(pdx, 333.5, 38, 2.5, C_SEED, sw=0.7))
-            s4.append(rct(pdx, 325.5, 38, 8, C_CU))
-            s4.append(txt(pdx + 19, 329.5, "Cu", sz=8, col="#000"))
+        if i == 0:
+            s4.append(txt(cx, 315, "OX", sz=9.5, col=C_BLUE_TXT))
+        elif i in [1, 2]:
+            s4.append(txt(cx, 320, "OX", sz=9, col=C_BLUE_TXT if i == 1 else "#000"))
+        if i in [2, 3]:
+            for sx, sw_pr in [(x0, 38.0), (x0 + 68.0, 34.0), (x0 + 132.0, 38.0)]:
+                s4.append(rct(sx, 300, sw_pr, 14, C_PR))
+                s4.append(txt(sx + sw_pr / 2.0, 307, "PR", sz=8.5, col=C_BLUE_TXT))
     s4.append("</svg>")
     svg_cu_pad = "".join(s4)
 
+    # 6A. Bump Process - TSV1.0 版本 (Without T-Pad, Step 69~82: 5 站)
+    sb10 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    sb10.append(timeline_row(48, [
+        (xs5[0], txt(xs5[0], 20, "Ti/Cu seed layer", sz=14)),
+        (xs5[1], txt(xs5[1], 20, "LIT Patterning", sz=14)),
+        (xs5[2], txt(xs5[2], 20, "Cu Stud (7±2 μm)", sz=14)),
+        (xs5[3], txt(xs5[3], 20, "SnAg Bump (75±5 μm)", sz=13.5)),
+        (xs5[4], txt(xs5[4], 20, "JSR Remove", sz=14)),
+    ]))
+    for i, cx in enumerate(xs5):
+        x0 = cx - 85.0
+        core_svg, _, _, _, _ = filled_tsv_core(cx, 126, has_glass=True, has_tpad=False, show_via_label=True)
+        sb10.append(core_svg)
+        sb10.append(rct(x0, 122.5, 170, 3.5, C_SEED, sw=0.7))
+        jsr_segs = [(x0, 36.0), (x0 + 68.0, 34.0), (x0 + 134.0, 36.0)]
+        open_segs = [(x0 + 36.0, 32.0), (x0 + 102.0, 32.0)]
+        if i in [1, 2, 3]:
+            j_col = C_BLUE_TXT if i == 1 else "#000"
+            for sx, sw_j in jsr_segs:
+                sb10.append(rct(sx, 97.5, sw_j, 25.0, C_PR))
+                sb10.append(txt(sx + sw_j / 2.0, 110, "JSR", sz=8.5, col=j_col))
+        if i in [2, 3, 4]:
+            cu_col = C_BLUE_TXT if i == 2 else "#000"
+            for bx, bw in open_segs:
+                sb10.append(rct(bx, 111.5, bw, 11.0, C_STUD))
+                sb10.append(txt(bx + bw / 2.0, 117.0, "Cu", sz=8.5, col=cu_col))
+        if i in [3, 4]:
+            sn_col = C_BLUE_TXT if i == 3 else "#000"
+            for bx, bw in open_segs:
+                sb10.append(rct(bx, 91.5, bw, 20.0, C_SN))
+                sb10.append(txt(bx + bw / 2.0, 101.5, "Sn", sz=8.5, col=sn_col))
+    sb10.append("</svg>")
+    svg_bump_10 = "".join(sb10)
+
+    # 6B. Bump Process - TSV1.5 版本 (With T-Pad, Step 93~106: 4 站)
     xb4 = [175, 425, 675, 925]
-    s5 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
-    s5.append(timeline_row(48, [
+    sb15 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
+    sb15.append(timeline_row(48, [
         (xb4[0], txt(xb4[0], 20, "Ti/Cu seed layer", sz=14)),
         (xb4[1], txt(xb4[1], 20, "JSR Patterning", sz=14)),
         (xb4[2], txt(xb4[2], 20, "Cu Stud + Sn/Ag Bump", sz=14)),
@@ -1213,77 +1287,121 @@ def build_process_flow_svgs():
     ], x1=65, x2=1120))
     for i, cx in enumerate(xb4):
         x0 = cx - 85.0
-        core_svg, pxs, vxs, _, _ = filled_tsv_core(cx, 126, has_glass=True)
-        pads_x = [vxs[0] - 8.0, vxs[1] - 8.0]
-        ox_segs = [(x0, 39.0), (x0 + 69.0, 32.0), (x0 + 131.0, 39.0)]
+        ox_segs = [(x0, 38.0), (x0 + 68.0, 34.0), (x0 + 132.0, 38.0)]
         for sx, sw_ox in ox_segs:
-            s5.append(rct(sx, 108, sw_ox, 18, C_OX))
-            s5.append(txt(sx + sw_ox / 2.0, 117, "OX", sz=8.5, col="#fff"))
-        s5.append(core_svg)
-        for pdx in pads_x:
-            s5.append(rct(pdx, 123.5, 38, 2.5, C_SEED, sw=0.7))
-            s5.append(rct(pdx, 115.5, 38, 8, C_CU))
-            s5.append(txt(pdx + 19, 119.5, "Cu", sz=8, col="#000"))
-        if i in [0, 1, 2]:
-            s5.append(poly([
-                (x0, 105.5), (x0 + 39, 105.5), (x0 + 39, 113), (x0 + 69, 113),
-                (x0 + 69, 105.5), (x0 + 101, 105.5), (x0 + 101, 113), (x0 + 131, 113),
-                (x0 + 131, 105.5), (x0 + 170, 105.5),
-                (x0 + 170, 108), (x0 + 133.5, 108), (x0 + 133.5, 115.5), (x0 + 98.5, 115.5),
-                (x0 + 98.5, 108), (x0 + 71.5, 108), (x0 + 71.5, 115.5), (x0 + 36.5, 115.5),
-                (x0 + 36.5, 108), (x0, 108)
-            ], C_SEED, sw=0.7))
+            sb15.append(rct(sx, 104, sw_ox, 22, C_OX))
+        core_svg, _, _, _, _ = filled_tsv_core(cx, 126, has_glass=True, has_tpad=True, show_via_label=True)
+        sb15.append(core_svg)
+        for sx, sw_ox in ox_segs:
+            sb15.append(txt(sx + sw_ox / 2.0, 115, "OX", sz=8.5, col="#fff"))
+        sb15.append(poly([
+            (x0, 101.2), (x0 + 40.8, 101.2), (x0 + 40.8, 113.2), (x0 + 65.2, 113.2),
+            (x0 + 65.2, 101.2), (x0 + 104.8, 101.2), (x0 + 104.8, 113.2), (x0 + 129.2, 113.2),
+            (x0 + 129.2, 101.2), (x0 + 170, 101.2),
+            (x0 + 170, 104.0), (x0 + 132.0, 104.0), (x0 + 132.0, 116.0), (x0 + 102.0, 116.0),
+            (x0 + 102.0, 104.0), (x0 + 68.0, 104.0), (x0 + 68.0, 116.0), (x0 + 38.0, 116.0),
+            (x0 + 38.0, 104.0), (x0, 104.0)
+        ], C_SEED, sw=0.7))
         if i in [1, 2]:
+            j_col = C_BLUE_TXT if i == 1 else "#000"
             for sx, sw_j in ox_segs:
-                s5.append(rct(sx, 80, sw_j, 25.5, C_PR))
-                s5.append(txt(sx + sw_j / 2.0, 93, "JSR", sz=8.5, col="#002080" if i == 1 else "#000"))
+                sb15.append(rct(sx, 78, sw_j, 23.2, C_PR))
+                sb15.append(txt(sx + sw_j / 2.0, 89.6, "JSR", sz=8.5, col=j_col))
         if i in [2, 3]:
-            for ox_p in [x0 + 39.0, x0 + 101.0]:
-                if i == 3:
-                    s5.append(rct(ox_p, 113, 30, 2.5, C_SEED, sw=0.6))
-                s5.append(rct(ox_p, 103, 30, 10, C_STUD))
-                s5.append(txt(ox_p + 15, 108, "Cu", sz=8, col="#002080"))
-                s5.append(rct(ox_p, 80, 30, 23, C_SN))
-                s5.append(txt(ox_p + 15, 91.5, "SnAg", sz=8.5, col="#002080"))
-    s5.append("</svg>")
-    svg_bump = "".join(s5)
+            for ox_l in [x0 + 38.0, x0 + 102.0]:
+                sb15.append(rct(ox_l + 2.8, 105.0, 24.4, 8.2, C_STUD))
+                sb15.append(txt(ox_l + 15.0, 109.1, "Cu", sz=7.8, col=C_BLUE_TXT))
+                sb15.append(poly([
+                    (ox_l, 78.0), (ox_l + 30.0, 78.0), (ox_l + 30.0, 101.2),
+                    (ox_l + 27.2, 101.2), (ox_l + 27.2, 105.0),
+                    (ox_l + 2.8, 105.0), (ox_l + 2.8, 101.2), (ox_l, 101.2)
+                ], C_SN, sw=1.0))
+                sb15.append(txt(ox_l + 15.0, 91.0, "SnAg", sz=8.2, col=C_BLUE_TXT))
+    sb15.append("</svg>")
+    svg_bump_15 = "".join(sb15)
 
-    s6 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
-    s6.append(timeline_row(48, [
+    # 7A. Dicing Process - TSV1.0 版本 (Without T-Pad, Step 83~92: 5 站)
+    sd10 = [f'<svg viewBox="0 0 1190 255" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    sd10.append(timeline_row(48, [
         (xs5[0], txt(xs5[0], 20, "Cu/Ti seed layer Etch", sz=14)),
         (xs5[1], txt(xs5[1], 20, "Bump cover by PR", sz=14)),
-        (xs5[2], txt(xs5[2], 20, "Dicing tape lamination", sz=14)),
-        (xs5[3], txt(xs5[3], 20, "Laser Debond", sz=14)),
+        (xs5[2], txt(xs5[2], 20, "Dicing tape lamination", sz=13.5)),
+        (xs5[3], txt(xs5[3], 20, "Laser Debond &amp; Wash", sz=13.5)),
         (xs5[4], txt(xs5[4], 20, "Dicing &amp; Pick-up Chip-let", sz=13.5))
     ]))
     for i, cx in enumerate(xs5):
         has_gls = (i < 3)
-        core_svg, pxs, vxs, _, _ = filled_tsv_core(cx, 126, has_glass=has_gls)
         x0 = cx - 85.0
         if i in [1, 2, 3]:
-            s6.append(rct(x0, 94, 170, 32, C_PR))
-            s6.append(txt(cx, 110, "PR", sz=9.5, col="#002080" if i == 1 else "#000"))
+            sd10.append(rct(x0, 93, 170, 33, C_PR))
+            sd10.append(txt(cx, 109.5, "PR", sz=9, col=C_BLUE_TXT if i == 1 else "#000"))
         if i in [2, 3]:
-            s6.append(rct(x0, 74, 170, 20, C_TAPE))
-            s6.append(txt(cx, 84, "Blue Tape", sz=9.5, col="#002080" if i == 2 else "#000"))
-        s6.append(core_svg)
-        for vx in vxs:
-            bx = vx - 7.0
-            s6.append(rct(bx, 123, 36, 3.0, C_SEED, sw=0.7))
-            s6.append(rct(bx + 2, 111, 32, 12, C_STUD))
-            s6.append(txt(bx + 18, 117, "Cu", sz=8.5, col="#000"))
-            s6.append(rct(bx + 2, 97, 32, 14, C_SN))
-            s6.append(txt(bx + 18, 104, "Sn", sz=8.5, col="#000"))
-    s6.append("</svg>")
-    svg_dicing = "".join(s6)
+            sd10.append(rct(x0, 73, 170, 20, C_TAPE))
+            sd10.append(txt(cx, 83, "Blue Tape", sz=9.5, col=C_BLUE_TXT if i == 2 else "#000"))
+        core_svg, _, _, _, _ = filled_tsv_core(cx, 126, has_glass=has_gls, has_tpad=False, show_via_label=True)
+        sd10.append(core_svg)
+        for bx in [x0 + 36.0, x0 + 102.0]:
+            sd10.append(rct(bx, 123.0, 32.0, 3.0, C_SEED, sw=0.7))
+            sd10.append(rct(bx, 111.5, 32.0, 11.5, C_STUD))
+            sd10.append(txt(bx + 16.0, 117.2, "Cu", sz=8.5, col="#000"))
+            sd10.append(rct(bx, 97.5, 32.0, 14.0, C_SN))
+            sd10.append(txt(bx + 16.0, 104.5, "Sn", sz=8.5, col="#000"))
+    sd10.append("</svg>")
+    svg_dicing_10 = "".join(sd10)
+
+    # 7B. Dicing Process - TSV1.5 版本 (With T-Pad, Step 107~116: 5 站)
+    sd15 = [f'<svg viewBox="0 0 1190 265" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    sd15.append(timeline_row(48, [
+        (xs5[0], txt(xs5[0], 20, "Cu/Ti seed layer Etch", sz=14)),
+        (xs5[1], txt(xs5[1], 20, "Bump cover by PR", sz=14)),
+        (xs5[2], txt(xs5[2], 20, "Dicing tape lamination", sz=13.5)),
+        (xs5[3], txt(xs5[3], 20, "Laser Debond &amp; Wash", sz=13.5)),
+        (xs5[4], txt(xs5[4], 20, "Dicing &amp; Pick-up Chip-let", sz=13.5))
+    ]))
+    for i, cx in enumerate(xs5):
+        has_gls = (i < 3)
+        x0 = cx - 85.0
+        ox_segs = [(x0, 38.0), (x0 + 68.0, 34.0), (x0 + 132.0, 38.0)]
+        if i in [1, 2, 3]:
+            sd15.append(rct(x0, 84, 170, 26, C_PR))
+            sd15.append(txt(cx, 96, "PR", sz=8.8, col=C_BLUE_TXT))
+        if i in [2, 3]:
+            sd15.append(rct(x0, 64, 170, 20, C_TAPE))
+            sd15.append(txt(cx, 74, "Blue Tape", sz=9.5, col=C_BLUE_TXT))
+        for sx, sw_ox in ox_segs:
+            sd15.append(rct(sx, 110, sw_ox, 22, C_OX))
+        core_svg, _, _, _, _ = filled_tsv_core(cx, 132, has_glass=has_gls, has_tpad=True, show_via_label=True)
+        sd15.append(core_svg)
+        for sx, sw_ox in ox_segs:
+            sd15.append(txt(sx + sw_ox / 2.0, 121, "OX", sz=8.5, col="#fff"))
+        for ox_l in [x0 + 38.0, x0 + 102.0]:
+            sd15.append(poly([
+                (ox_l - 3.0, 107.5), (ox_l + 2.8, 107.5), (ox_l + 2.8, 119.2),
+                (ox_l + 27.2, 119.2), (ox_l + 27.2, 107.5), (ox_l + 33.0, 107.5),
+                (ox_l + 33.0, 110.0), (ox_l + 30.0, 110.0), (ox_l + 30.0, 122.0),
+                (ox_l, 122.0), (ox_l, 110.0), (ox_l - 3.0, 110.0)
+            ], C_SEED, sw=0.7))
+            sd15.append(rct(ox_l + 2.8, 111.0, 24.4, 8.2, C_STUD))
+            sd15.append(txt(ox_l + 15.0, 115.1, "Cu", sz=7.8, col=C_BLUE_TXT))
+            sd15.append(poly([
+                (ox_l - 3.0, 88.0), (ox_l + 33.0, 88.0), (ox_l + 33.0, 107.5),
+                (ox_l + 27.2, 107.5), (ox_l + 27.2, 111.0),
+                (ox_l + 2.8, 111.0), (ox_l + 2.8, 107.5), (ox_l - 3.0, 107.5)
+            ], C_SN, sw=1.0))
+            sd15.append(txt(ox_l + 15.0, 98.5, "SnAg", sz=8.2, col=C_BLUE_TXT))
+    sd15.append("</svg>")
+    svg_dicing_15 = "".join(sd15)
 
     return {
+        "frontside": svg_frontside,
         "bonding": svg_bonding,
         "etch": svg_etch,
         "cu_ecp": svg_cu_ecp,
         "cu_pad": svg_cu_pad,
-        "bump": svg_bump,
-        "dicing": svg_dicing,
+        "bump_10": svg_bump_10,
+        "bump_15": svg_bump_15,
+        "dicing_10": svg_dicing_10,
+        "dicing_15": svg_dicing_15,
     }
 
 # =========================================================================
@@ -2217,12 +2335,12 @@ def _ppt_add_sub_line(tf, text, color=(0, 0, 0), bold=False, font_size=12.5):
     return p
 
 _PPT_S_POS = {
-    "w2w_s": 0.0,
-    "grind_s": 15.5,
-    "etch_s": 25.0,
-    "ecp_s": 45.5,
-    "tpad_s": 56.0,
-    "bump_s": 71.0,
+    "fs_s": 0.0,
+    "w2w_s": 12.5,
+    "etch_s": 32.0,
+    "ecp_s": 48.5,
+    "tpad_s": 61.5,
+    "bump_s": 76.0,
     "dice_s": 88.5,
     "end": 100.0,
 }
@@ -2235,65 +2353,63 @@ def _ppt_step_to_x_pos(step_str, is_15):
     m_val = _ppt_step_to_int(step_str)
     if is_15:
         m_val = max(1, min(m_val, 116))
-        if m_val <= 27:
-            return _PPT_S_POS["w2w_s"] + ((m_val - 1) / 26.0) * (_PPT_S_POS["grind_s"] - _PPT_S_POS["w2w_s"])
-        if m_val <= 37:
-            return _PPT_S_POS["grind_s"] + ((m_val - 27) / 10.0) * (_PPT_S_POS["etch_s"] - _PPT_S_POS["grind_s"])
+        if m_val <= 18:
+            return _PPT_S_POS["fs_s"] + ((m_val - 1) / 18.0) * (_PPT_S_POS["w2w_s"] - _PPT_S_POS["fs_s"])
+        if m_val <= 36:
+            return _PPT_S_POS["w2w_s"] + ((m_val - 19) / 18.0) * (_PPT_S_POS["etch_s"] - _PPT_S_POS["w2w_s"])
         if m_val <= 61:
-            return _PPT_S_POS["etch_s"] + ((m_val - 37) / 24.0) * (_PPT_S_POS["ecp_s"] - _PPT_S_POS["etch_s"])
+            return _PPT_S_POS["etch_s"] + ((m_val - 37) / 25.0) * (_PPT_S_POS["ecp_s"] - _PPT_S_POS["etch_s"])
         if m_val <= 68:
-            return _PPT_S_POS["ecp_s"] + ((m_val - 61) / 8.0) * (_PPT_S_POS["tpad_s"] - _PPT_S_POS["ecp_s"])
+            return _PPT_S_POS["ecp_s"] + ((m_val - 62) / 7.0) * (_PPT_S_POS["tpad_s"] - _PPT_S_POS["ecp_s"])
         if m_val <= 92:
             return _PPT_S_POS["tpad_s"] + ((m_val - 69) / 24.0) * (_PPT_S_POS["bump_s"] - _PPT_S_POS["tpad_s"])
-        if m_val <= 111:
-            return _PPT_S_POS["bump_s"] + ((m_val - 93) / 19.0) * (_PPT_S_POS["dice_s"] - _PPT_S_POS["bump_s"])
-        return _PPT_S_POS["dice_s"] + ((m_val - 112) / 4.0) * (_PPT_S_POS["end"] - _PPT_S_POS["dice_s"])
+        if m_val <= 106:
+            return _PPT_S_POS["bump_s"] + ((m_val - 93) / 14.0) * (_PPT_S_POS["dice_s"] - _PPT_S_POS["bump_s"])
+        return _PPT_S_POS["dice_s"] + ((m_val - 107) / 9.0) * (_PPT_S_POS["end"] - _PPT_S_POS["dice_s"])
     else:
         m_val = max(1, min(m_val, 92))
-        if m_val <= 27:
-            return _PPT_S_POS["w2w_s"] + ((m_val - 1) / 26.0) * (_PPT_S_POS["grind_s"] - _PPT_S_POS["w2w_s"])
-        if m_val <= 37:
-            return _PPT_S_POS["grind_s"] + ((m_val - 27) / 10.0) * (_PPT_S_POS["etch_s"] - _PPT_S_POS["grind_s"])
+        if m_val <= 18:
+            return _PPT_S_POS["fs_s"] + ((m_val - 1) / 18.0) * (_PPT_S_POS["w2w_s"] - _PPT_S_POS["fs_s"])
+        if m_val <= 36:
+            return _PPT_S_POS["w2w_s"] + ((m_val - 19) / 18.0) * (_PPT_S_POS["etch_s"] - _PPT_S_POS["w2w_s"])
         if m_val <= 61:
-            return _PPT_S_POS["etch_s"] + ((m_val - 37) / 24.0) * (_PPT_S_POS["ecp_s"] - _PPT_S_POS["etch_s"])
+            return _PPT_S_POS["etch_s"] + ((m_val - 37) / 25.0) * (_PPT_S_POS["ecp_s"] - _PPT_S_POS["etch_s"])
         if m_val <= 68:
-            return _PPT_S_POS["ecp_s"] + ((m_val - 61) / 7.0) * (_PPT_S_POS["tpad_s"] - _PPT_S_POS["ecp_s"])
-        if m_val == 69:
-            return _PPT_S_POS["bump_s"]
-        if m_val <= 88:
-            return _PPT_S_POS["bump_s"] + ((m_val - 69) / 19.0) * (_PPT_S_POS["dice_s"] - _PPT_S_POS["bump_s"])
-        return _PPT_S_POS["dice_s"] + ((m_val - 88) / 4.0) * (_PPT_S_POS["end"] - _PPT_S_POS["dice_s"])
+            return _PPT_S_POS["ecp_s"] + ((m_val - 62) / 6.0) * (_PPT_S_POS["tpad_s"] - _PPT_S_POS["ecp_s"])
+        if m_val <= 82:
+            return _PPT_S_POS["bump_s"] + ((m_val - 69) / 14.0) * (_PPT_S_POS["dice_s"] - _PPT_S_POS["bump_s"])
+        return _PPT_S_POS["dice_s"] + ((m_val - 83) / 9.0) * (_PPT_S_POS["end"] - _PPT_S_POS["dice_s"])
 
 def _ppt_get_section_name(step_str, is_15):
     if "." in str(step_str):
-        return "T-Pad"
+        return "T-Pad Process"
     m_val = _ppt_step_to_int(step_str)
     if is_15:
-        if m_val < 27:
-            return "W2W Bonding"
-        if m_val < 37:
-            return "Grinding"
-        if m_val < 61:
-            return "TSV Etch Section"
+        if m_val <= 18:
+            return "Frontside Process"
+        if m_val <= 36:
+            return "W2W Bonding & Grinding"
+        if m_val <= 61:
+            return "TSV Etch Process"
         if m_val <= 68:
-            return "TSV Cu ECP"
+            return "TSV Cu ECP Process"
         if m_val <= 92:
-            return "T-Pad"
-        if m_val <= 111:
-            return "Bumping Section"
-        return "Dicing"
+            return "T-Pad Process"
+        if m_val <= 106:
+            return "Bump Process"
+        return "Dicing Process"
     else:
-        if m_val < 27:
-            return "W2W Bonding"
-        if m_val < 37:
-            return "Grinding"
-        if m_val < 61:
-            return "TSV Etch Section"
+        if m_val <= 18:
+            return "Frontside Process"
+        if m_val <= 36:
+            return "W2W Bonding & Grinding"
+        if m_val <= 61:
+            return "TSV Etch Process"
         if m_val <= 68:
-            return "TSV Cu ECP"
-        if m_val < 88:
-            return "Bumping Section"
-        return "Dicing"
+            return "TSV Cu ECP Process"
+        if m_val <= 82:
+            return "Bump Process"
+        return "Dicing Process"
 
 def _ppt_reconstruct_prev_step(w_group, df_logs, wid, step_col, fco_col, cutoff_dt):
     route_steps = [clean_step(s) for s in w_group[step_col].tolist() if clean_step(s)]
@@ -2368,20 +2484,23 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     else:
         cutoff_dt = datetime.datetime.combine(cutoff_date, datetime.time(23, 59, 59))
 
-    # 解析 Case Center 機況紀錄 (判定 UP / DACT)
+    # 解析 Case Center 機況紀錄 (判定 UP / DACT / PM)
     case_down_map = {}
     if df_case is not None and not df_case.empty:
         tid_c = next((c for c in df_case.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
         down_c = next((c for c in df_case.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
         rec_c = next((c for c in df_case.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        st_c = next((c for c in df_case.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
         for _, cr in df_case.iterrows():
             tk = str(cr.get(tid_c, "")).strip().upper()
             if not tk:
                 continue
             hd = str(cr.get(down_c, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
-            clean_rc = strip_case_rich_tags(cr.get(rec_c, ""))
+            exp_st = str(cr.get(st_c, "")).strip() if st_c else ""
+            t_state_p, raw_no_prefix = extract_tool_state_and_record(cr.get(rec_c, ""), exp_st, hd)
+            clean_rc = strip_case_rich_tags(raw_no_prefix)
             rc_txt = " / ".join([ln.strip() for ln in clean_rc.splitlines() if ln.strip()])
-            case_down_map[tk] = {"had_downtime": hd, "note": rc_txt}
+            case_down_map[tk] = {"state": t_state_p, "had_downtime": hd, "note": rc_txt}
 
     log_hold_map = build_log_hold_note_map(df_logs) if (df_logs is not None and not df_logs.empty) else {}
 
@@ -2594,7 +2713,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                 if not watch_t:
                     continue
                 c_info = case_down_map.get(watch_t.upper(), {})
-                st_code = "DACT" if c_info.get("had_downtime") else "UP"
+                st_code = c_info.get("state") or ("DACT" if c_info.get("had_downtime") else "UP")
                 if watch_t not in next_tool_watch:
                     next_tool_watch[watch_t] = {
                         "tool": watch_t,
@@ -2975,23 +3094,23 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         return c_left + (vx / 100.0) * c_span
 
     sections_meta = [
-        ("W2W Bonding", _PPT_S_POS["w2w_s"], _PPT_S_POS["grind_s"]),
-        ("Grinding", _PPT_S_POS["grind_s"], _PPT_S_POS["etch_s"]),
-        ("TSV Etch Section", _PPT_S_POS["etch_s"], _PPT_S_POS["ecp_s"]),
-        ("TSV Cu ECP", _PPT_S_POS["ecp_s"], _PPT_S_POS["tpad_s"]),
-        ("T-Pad", _PPT_S_POS["tpad_s"], _PPT_S_POS["bump_s"]),
-        ("Bumping Section", _PPT_S_POS["bump_s"], _PPT_S_POS["dice_s"]),
-        ("Dicing", _PPT_S_POS["dice_s"], _PPT_S_POS["end"]),
+        ("Frontside Process", _PPT_S_POS["fs_s"], _PPT_S_POS["w2w_s"]),
+        ("W2W Bonding & Grinding", _PPT_S_POS["w2w_s"], _PPT_S_POS["etch_s"]),
+        ("TSV Etch Process", _PPT_S_POS["etch_s"], _PPT_S_POS["ecp_s"]),
+        ("TSV Cu ECP Process", _PPT_S_POS["ecp_s"], _PPT_S_POS["tpad_s"]),
+        ("T-Pad Process", _PPT_S_POS["tpad_s"], _PPT_S_POS["bump_s"]),
+        ("Bump Process", _PPT_S_POS["bump_s"], _PPT_S_POS["dice_s"]),
+        ("Dicing Process", _PPT_S_POS["dice_s"], _PPT_S_POS["end"]),
     ]
 
     any_10 = any(not w.get("is_15", True) for w in ksr_wip_list)
     any_15 = any(w.get("is_15", True) for w in ksr_wip_list) or (not ksr_wip_list)
     if any_15 and not any_10:
-        b_ticks = [("1", 0.0), ("27", 15.5), ("37", 25.0), ("61", 45.5), ("69", 56.0), ("93", 71.0), ("112", 88.5), ("116", 100.0)]
+        b_ticks = [("1", 0.0), ("19", 12.5), ("37", 32.0), ("62", 48.5), ("69", 61.5), ("93", 76.0), ("107", 88.5), ("116", 100.0)]
     elif any_10 and not any_15:
-        b_ticks = [("1", 0.0), ("27", 15.5), ("37", 25.0), ("61", 45.5), ("68", 56.0), ("69", 71.0), ("88", 88.5), ("92", 100.0)]
+        b_ticks = [("1", 0.0), ("19", 12.5), ("37", 32.0), ("62", 48.5), ("68", 61.5), ("69", 76.0), ("83", 88.5), ("92", 100.0)]
     else:
-        b_ticks = [("1", 0.0), ("27", 15.5), ("37", 25.0), ("61", 45.5), ("69", 56.0), ("69/93", 71.0), ("88/112", 88.5), ("92/116", 100.0)]
+        b_ticks = [("1", 0.0), ("19", 12.5), ("37", 32.0), ("62", 48.5), ("69", 61.5), ("69/93", 76.0), ("83/107", 88.5), ("92/116", 100.0)]
 
     step_groups = {}
     for w in ksr_wip_list:
@@ -3360,27 +3479,32 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     tb_s2_rh = s2.shapes.add_textbox(Inches(6.66), Inches(hdr_y_s2), Inches(6.48), Inches(0.30))
     _ppt_add_bullet_header(tb_s2_rh.text_frame, True, "下週需注意機況:", font_size=13.0)
 
+    st_rank_map = {"DACT": 0, "PM": 1, "UP": 2}
     watch_items = sorted(
         next_tool_watch.values(),
-        key=lambda x: (0 if x["state"] == "DACT" else 1, _tool_numeric_sort_key(x["tool"])),
+        key=lambda x: (st_rank_map.get(x["state"], 9), _tool_numeric_sort_key(x["tool"])),
     )
     for tk_u, c_inf in case_down_map.items():
-        if c_inf.get("had_downtime") and all(w_it["tool"].upper() != tk_u for w_it in watch_items):
+        st_c_val = c_inf.get("state") or ("DACT" if c_inf.get("had_downtime") else "UP")
+        if st_c_val in ("DACT", "PM") and all(w_it["tool"].upper() != tk_u for w_it in watch_items):
             canon_t = next((tid for _, tid, _ in CASE_CENTER_TOOLS if tid.upper() == tk_u), tk_u)
             if canon_t.upper() not in me_tools_upper:
                 watch_items.insert(0, {
                     "tool": canon_t,
-                    "state": "DACT",
+                    "state": st_c_val,
                     "note": c_inf.get("note", ""),
                     "wafers": [],
                     "roles": set(),
                 })
+    watch_items.sort(key=lambda x: (st_rank_map.get(x["state"], 9), _tool_numeric_sort_key(x["tool"])))
 
     watch_table_rows = []
     for wi in watch_items[:12]:
-        is_dact = (wi["state"] == "DACT")
+        st_v = wi["state"]
+        is_dact = (st_v == "DACT")
+        is_pm = (st_v == "PM")
         w_str = ", ".join(wi["wafers"])
-        note_str = wi.get("note", "") if is_dact else ""
+        note_str = wi.get("note", "") if (is_dact or is_pm) else ""
         if w_str and note_str:
             detail_txt = f"{w_str} ｜ {note_str}"
         elif note_str:
@@ -3388,12 +3512,16 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         else:
             detail_txt = w_str
 
+        row_bg_rgb = (255, 245, 245) if is_dact else ((255, 251, 230) if is_pm else (255, 255, 255))
+        st_col_rgb = (192, 0, 0) if is_dact else ((180, 120, 0) if is_pm else (25, 135, 84))
+        txt_col_rgb = (192, 0, 0) if is_dact else ((140, 95, 0) if is_pm else (33, 37, 41))
+
         watch_table_rows.append({
-            "bg": (255, 245, 245) if is_dact else (255, 255, 255),
+            "bg": row_bg_rgb,
             "cells": [
-                {"text": wi["tool"], "bold": True, "color": (192, 0, 0) if is_dact else (33, 37, 41), "align": PP_ALIGN.CENTER},
-                {"text": wi["state"], "bold": True, "color": (192, 0, 0) if is_dact else (25, 135, 84), "align": PP_ALIGN.CENTER},
-                {"text": detail_txt, "color": (192, 0, 0) if is_dact else (33, 37, 41), "align": PP_ALIGN.LEFT},
+                {"text": wi["tool"], "bold": True, "color": txt_col_rgb, "align": PP_ALIGN.CENTER},
+                {"text": st_v, "bold": True, "color": st_col_rgb, "align": PP_ALIGN.CENTER},
+                {"text": detail_txt, "color": txt_col_rgb, "align": PP_ALIGN.LEFT},
             ],
         })
 
@@ -3558,13 +3686,15 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
             if tc_v and tc_v not in tech_filter_options:
                 tech_filter_options.append(tc_v)
 
-    h_col1, h_col2, h_col_tech, h_col_sh = st.columns([1.5, 3.9, 1.2, 1.5], vertical_alignment="bottom")
+    h_col1, h_col2, h_col_tech, h_col_sh = st.columns([1.8, 3.6, 1.2, 1.5], vertical_alignment="bottom")
     with h_col1:
         st.markdown(
             '<div class="ksr-legend">'
-            '<span style="color: #009944;">■ 綠: Normal Run</span><br>'
+            '<span style="color: #009944;">■ 綠: Normal Run</span>　'
             '<span style="color: #92278f;">■ 紫: Hold Wafer</span><br>'
-            '<span style="color: #d9534f;">■ 紅: 報廢 (SCRP)</span>'
+            '<span style="color: #d9534f;">■ 紅: 報廢 (SCRP)</span>　'
+            '<span style="color: #ff6b6b;">┃ 淺紅線: 5站內 DACT</span>　'
+            '<span style="color: #e6a800;">┃ 黃線: 5站內 PM</span>'
             '</div>',
             unsafe_allow_html=True
         )
@@ -3643,93 +3773,126 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         raw_records = []
 
     svg_w = 1200.0
-    svg_h = 355.0
     pad_l = 35.0
     pad_r = 75.0
-    base_y = 260.0
-    sec_y = 52.0
-    max_bar_area_h = 160.0
 
     def to_px_x(vx):
         return pad_l + (vx / 100.0) * (svg_w - pad_l - pad_r)
 
+    # 彙整當前篩選條件下所有線上 WIP 晶圓 5 站內 (扣除量測站點) 遇到的 DACT / PM 機台插旗點
+    flag_map = {}
+    for rec_item in filtered_ksr_records:
+        for fl in rec_item.get("Upcoming_Flags", []):
+            fk = (fl["flag_step"], fl["tool_id"], fl["tool_state"])
+            if fk not in flag_map:
+                flag_map[fk] = {
+                    "step": fl["flag_step"],
+                    "step_lbl": fl["flag_step_label"],
+                    "tool_id": fl["tool_id"],
+                    "state": fl["tool_state"],
+                    "px": to_px_x(fl["flag_x_pos"]),
+                    "wafers": [],
+                }
+            w_tag = f"{rec_item['Wafer ID']} (目前 Step {rec_item['Step']})"
+            if w_tag not in flag_map[fk]["wafers"]:
+                flag_map[fk]["wafers"].append(w_tag)
+
+    sorted_flags = sorted(flag_map.values(), key=lambda x: (x["px"], 0 if x["state"] == "DACT" else 1))
+    flag_tier_last_px = [-999.0, -999.0, -999.0]
+    max_flag_tier = -1
+    for fl_obj in sorted_flags:
+        lbl_str = f"{fl_obj['state']} {fl_obj['tool_id']}"
+        fl_obj["label"] = lbl_str
+        need_w = len(lbl_str) * 7.2 + 18.0
+        assigned_tier = 0
+        for t_idx in range(3):
+            if fl_obj["px"] - flag_tier_last_px[t_idx] >= need_w:
+                assigned_tier = t_idx
+                flag_tier_last_px[t_idx] = fl_obj["px"]
+                break
+        else:
+            assigned_tier = 0
+            flag_tier_last_px[0] = fl_obj["px"]
+        fl_obj["tier"] = assigned_tier
+        if assigned_tier > max_flag_tier:
+            max_flag_tier = assigned_tier
+
+    # 若有插旗則自動在圖表上方保留專屬旗標註記區，絕不壓到區間標題或長條數字
+    top_flag_offset = (max_flag_tier + 1) * 20.0 + 10.0 if sorted_flags else 0.0
+    sec_y = 52.0 + top_flag_offset
+    base_y = 260.0 + top_flag_offset
+    svg_h = 355.0 + top_flag_offset
+    max_bar_area_h = 160.0
     unit_h = max_bar_area_h / float(max_cnt)
 
     sections_meta = [
-        ("sec_w2w", "W2W Bonding", S_POS["w2w_s"], S_POS["grind_s"]),
-        ("sec_grinding", "Grinding", S_POS["grind_s"], S_POS["etch_s"]),
-        ("sec_etch", "TSV Etch Section", S_POS["etch_s"], S_POS["ecp_s"]),
-        ("sec_cu_ecp", "TSV Cu ECP", S_POS["ecp_s"], S_POS["tpad_s"]),
-        ("sec_cu_pad", "T-Pad", S_POS["tpad_s"], S_POS["bump_s"]),
-        ("sec_bump", "Bumping Section", S_POS["bump_s"], S_POS["dice_s"]),
-        ("sec_dicing", "Dicing", S_POS["dice_s"], S_POS["end"]),
+        ("sec_frontside", "Frontside Process", S_POS["fs_s"], S_POS["w2w_s"]),
+        ("sec_w2w", "W2W Bonding & Grinding", S_POS["w2w_s"], S_POS["etch_s"]),
+        ("sec_etch", "TSV Etch Process", S_POS["etch_s"], S_POS["ecp_s"]),
+        ("sec_cu_ecp", "TSV Cu ECP Process", S_POS["ecp_s"], S_POS["tpad_s"]),
+        ("sec_cu_pad", "T-Pad Process", S_POS["tpad_s"], S_POS["bump_s"]),
+        ("sec_bump", "Bump Process", S_POS["bump_s"], S_POS["dice_s"]),
+        ("sec_dicing", "Dicing Process", S_POS["dice_s"], S_POS["end"]),
     ]
-    sec_bounds_map = {
-        "W2W Bonding": (S_POS["w2w_s"], S_POS["grind_s"]),
-        "Grinding": (S_POS["grind_s"], S_POS["etch_s"]),
-        "TSV Etch Section": (S_POS["etch_s"], S_POS["ecp_s"]),
-        "TSV Cu ECP": (S_POS["ecp_s"], S_POS["tpad_s"]),
-        "T-Pad": (S_POS["tpad_s"], S_POS["bump_s"]),
-        "Bumping Section": (S_POS["bump_s"], S_POS["dice_s"]),
-        "Dicing": (S_POS["dice_s"], S_POS["end"]),
-    }
+    sec_bounds_map = {s_name: (sx1, sx2) for _, s_name, sx1, sx2 in sections_meta}
 
     is_tsv10_only = (selected_tech_opt == "TSV1.0")
     if selected_tech_opt == "TSV1.0":
         boundaries = [
-            ("1", S_POS["w2w_s"]),
-            ("27", S_POS["grind_s"]),
+            ("1", S_POS["fs_s"]),
+            ("19", S_POS["w2w_s"]),
             ("37", S_POS["etch_s"]),
-            ("61", S_POS["ecp_s"]),
+            ("62", S_POS["ecp_s"]),
             ("68", S_POS["tpad_s"]),
             ("69", S_POS["bump_s"]),
-            ("88", S_POS["dice_s"]),
+            ("83", S_POS["dice_s"]),
             ("92", S_POS["end"]),
         ]
     elif selected_tech_opt in ["TSV1.5", "TSV1.5+TSV2.0", "TSV2.0"]:
         boundaries = [
-            ("1", S_POS["w2w_s"]),
-            ("27", S_POS["grind_s"]),
+            ("1", S_POS["fs_s"]),
+            ("19", S_POS["w2w_s"]),
             ("37", S_POS["etch_s"]),
-            ("61", S_POS["ecp_s"]),
+            ("62", S_POS["ecp_s"]),
             ("69", S_POS["tpad_s"]),
             ("93", S_POS["bump_s"]),
-            ("112", S_POS["dice_s"]),
+            ("107", S_POS["dice_s"]),
             ("116", S_POS["end"]),
         ]
     else:
         present_techs = set(df_items["Tech_Cat"].unique()) if not df_items.empty else set()
         if present_techs == {"TSV1.0"}:
+            is_tsv10_only = True
             boundaries = [
-                ("1", S_POS["w2w_s"]),
-                ("27", S_POS["grind_s"]),
+                ("1", S_POS["fs_s"]),
+                ("19", S_POS["w2w_s"]),
                 ("37", S_POS["etch_s"]),
-                ("61", S_POS["ecp_s"]),
+                ("62", S_POS["ecp_s"]),
                 ("68", S_POS["tpad_s"]),
                 ("69", S_POS["bump_s"]),
-                ("88", S_POS["dice_s"]),
+                ("83", S_POS["dice_s"]),
                 ("92", S_POS["end"]),
             ]
         elif present_techs and ("TSV1.0" not in present_techs):
             boundaries = [
-                ("1", S_POS["w2w_s"]),
-                ("27", S_POS["grind_s"]),
+                ("1", S_POS["fs_s"]),
+                ("19", S_POS["w2w_s"]),
                 ("37", S_POS["etch_s"]),
-                ("61", S_POS["ecp_s"]),
+                ("62", S_POS["ecp_s"]),
                 ("69", S_POS["tpad_s"]),
                 ("93", S_POS["bump_s"]),
-                ("112", S_POS["dice_s"]),
+                ("107", S_POS["dice_s"]),
                 ("116", S_POS["end"]),
             ]
         else:
             boundaries = [
-                ("1", S_POS["w2w_s"]),
-                ("27", S_POS["grind_s"]),
+                ("1", S_POS["fs_s"]),
+                ("19", S_POS["w2w_s"]),
                 ("37", S_POS["etch_s"]),
-                ("61", S_POS["ecp_s"]),
+                ("62", S_POS["ecp_s"]),
                 ("69", S_POS["tpad_s"]),
                 ("69/93", S_POS["bump_s"]),
-                ("88/112", S_POS["dice_s"]),
+                ("83/107", S_POS["dice_s"]),
                 ("92/116", S_POS["end"]),
             ]
 
@@ -3781,17 +3944,47 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         tp_x1 = to_px_x(S_POS["tpad_s"])
         tp_x2 = to_px_x(S_POS["bump_s"])
         svg_parts.append(
-            f'<rect x="{tp_x1:.1f}" y="18" width="{tp_x2 - tp_x1:.1f}" height="{base_y - 18:.1f}" fill="#f8f9fa" />'
+            f'<rect x="{tp_x1:.1f}" y="{sec_y - 32:.1f}" width="{tp_x2 - tp_x1:.1f}" height="{base_y - (sec_y - 32):.1f}" fill="#f8f9fa" />'
         )
 
     active_px_list = [r["draw_px"] for r in raw_records]
     for b_lbl, bx in boundaries:
         px = to_px_x(bx)
-        svg_parts.append(f'<line x1="{px:.1f}" y1="15" x2="{px:.1f}" y2="{base_y + 52:.1f}" stroke="#dcdcdc" stroke-width="1.5" stroke-dasharray="5,4" />')
+        svg_parts.append(f'<line x1="{px:.1f}" y1="{sec_y - 34:.1f}" x2="{px:.1f}" y2="{base_y + 52:.1f}" stroke="#dcdcdc" stroke-width="1.5" stroke-dasharray="5,4" />')
         if all(abs(px - apx) > 22.0 for apx in active_px_list):
             svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y - 6:.1f}" x2="{px:.1f}" y2="{base_y + 6:.1f}" stroke="#999999" stroke-width="1.5" />')
             svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="12.5" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
 
+    # 繪製 5 站內 (扣除量測站點) DACT (淺紅色實線) / PM (黃色實線) 插旗與線上方註記
+    for fl_obj in sorted_flags:
+        f_px = fl_obj["px"]
+        is_dact_fl = (fl_obj["state"] == "DACT")
+        line_col = "#ff8787" if is_dact_fl else "#fcc419"
+        badge_bg = "#ffe3e3" if is_dact_fl else "#fff3bf"
+        badge_stroke = "#fa5252" if is_dact_fl else "#f59f00"
+        txt_col = "#c92a2a" if is_dact_fl else "#b07900"
+
+        lbl_y = 14.0 + fl_obj["tier"] * 20.0
+        line_top_y = lbl_y + 8.5
+        lbl_escaped = html_lib.escape(fl_obj["label"])
+        tip_escaped = html_lib.escape(f"Step {fl_obj['step']} ({fl_obj['label']}) — 影響晶圓: {', '.join(fl_obj['wafers'])}")
+        box_w = max(72.0, len(fl_obj["label"]) * 7.2 + 16.0)
+
+        svg_parts.append(
+            f'<g>'
+            f'<title>{tip_escaped}</title>'
+            f'<line x1="{f_px:.1f}" y1="{line_top_y:.1f}" x2="{f_px:.1f}" y2="{base_y:.1f}" '
+            f'stroke="{line_col}" stroke-width="2.6" />'
+            f'<circle cx="{f_px:.1f}" cy="{base_y:.1f}" r="3.5" fill="{badge_stroke}" />'
+            f'<rect x="{f_px - box_w / 2.0:.1f}" y="{lbl_y - 10.5:.1f}" width="{box_w:.1f}" height="18.0" '
+            f'rx="4" fill="{badge_bg}" stroke="{badge_stroke}" stroke-width="1.1" />'
+            f'<text x="{f_px:.1f}" y="{lbl_y + 2.5:.1f}" text-anchor="middle" font-size="11.5" '
+            f'font-weight="bold" fill="{txt_col}" font-family="sans-serif">{lbl_escaped}</text>'
+            f'</g>'
+        )
+
+    sec_hit_top_pct = ((sec_y - 26.0) / svg_h) * 100.0
+    sec_hit_h_pct = (34.0 / svg_h) * 100.0
     sec_click_labels = []
     for s_id, s_name, sx1, sx2 in sections_meta:
         px1 = to_px_x(sx1) + 4.0
@@ -3799,17 +3992,17 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         pmid = (px1 + px2) / 2.0
         if is_tsv10_only and s_id == "sec_cu_pad":
             svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#d0d0d0" stroke-width="1.3" stroke-dasharray="4,3" marker-start="url(#ksr-arr-l-mute)" marker-end="url(#ksr-arr-r-mute)" />')
-            svg_parts.append(f'<text x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="13" fill="#c0c0c0" font-family="sans-serif">T-Pad (N/A)</text>')
+            svg_parts.append(f'<text x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="12.5" fill="#c0c0c0" font-family="sans-serif">T-Pad Process (N/A)</text>')
         else:
             svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#666666" stroke-width="1.5" marker-start="url(#ksr-arr-l)" marker-end="url(#ksr-arr-r)" />')
-            svg_parts.append(f'<text class="sec-svg-txt-{s_id}" x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="13.5" fill="#777777" font-family="sans-serif">{html_lib.escape(s_name)}</text>')
+            svg_parts.append(f'<text class="sec-svg-txt-{s_id}" x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="12.5" fill="#666666" font-family="sans-serif">{html_lib.escape(s_name)}</text>')
             l_pct = (px1 / svg_w) * 100.0
             w_pct = ((px2 - px1) / svg_w) * 100.0
             sec_click_labels.append(
-                f'<label for="pf_rad_{s_id}" class="ksr-sec-hit hit-open-{s_id}" title="點擊顯示 {html_lib.escape(s_name)} Process Flow" '
-                f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
+                f'<label for="pf_rad_{s_id}" class="ksr-sec-hit hit-open-{s_id}" title="點擊顯示 {html_lib.escape(s_name)} 剖面流程圖" '
+                f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%; top: {sec_hit_top_pct:.2f}%; height: {sec_hit_h_pct:.2f}%;"></label>'
                 f'<label for="pf_rad_none" class="ksr-sec-hit hit-close-{s_id}" title="點擊收合 Process Flow" '
-                f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%;"></label>'
+                f'style="left: {l_pct:.2f}%; width: {w_pct:.2f}%; top: {sec_hit_top_pct:.2f}%; height: {sec_hit_h_pct:.2f}%;"></label>'
             )
 
     axis_end_x = svg_w - pad_r + 18.0
@@ -3924,20 +4117,23 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
                 '</div>'
             )
 
+    chk_15_str = "" if is_tsv10_only else "checked"
+    chk_10_str = "checked" if is_tsv10_only else ""
+
     ksr_interactive_html = (
         '<style>'
         '.pf-rad { display: none !important; }'
         '.ksr-wrap { position: relative; width: 100%; background: #ffffff; border: 1px solid #e9ecef; border-radius: 8px; padding: 14px 10px 18px 10px; margin-bottom: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }'
         '.ksr-stage { position: relative; width: 100%; min-width: 880px; }'
-        '.ksr-sec-hit { position: absolute; top: 3%; height: 17%; cursor: pointer; z-index: 15; border-radius: 6px; transition: background 0.15s ease; }'
+        '.ksr-sec-hit { position: absolute; cursor: pointer; z-index: 15; border-radius: 6px; transition: background 0.15s ease; }'
         '.ksr-sec-hit:hover { background: rgba(13, 110, 253, 0.09); }'
-        '.hit-close-sec_w2w, .hit-close-sec_grinding, .hit-close-sec_etch, .hit-close-sec_cu_ecp, .hit-close-sec_cu_pad, .hit-close-sec_bump, .hit-close-sec_dicing { display: none; }'
+        '.hit-close-sec_frontside, .hit-close-sec_w2w, .hit-close-sec_etch, .hit-close-sec_cu_ecp, .hit-close-sec_cu_pad, .hit-close-sec_bump, .hit-close-sec_dicing { display: none; }'
+        '#pf_rad_sec_frontside:checked ~ .ksr-wrap .hit-open-sec_frontside { display: none; }'
+        '#pf_rad_sec_frontside:checked ~ .ksr-wrap .hit-close-sec_frontside { display: block; background: rgba(13, 110, 253, 0.12); }'
+        '#pf_rad_sec_frontside:checked ~ .ksr-wrap .sec-svg-txt-sec_frontside { fill: #0d6efd !important; font-weight: bold; }'
         '#pf_rad_sec_w2w:checked ~ .ksr-wrap .hit-open-sec_w2w { display: none; }'
         '#pf_rad_sec_w2w:checked ~ .ksr-wrap .hit-close-sec_w2w { display: block; background: rgba(13, 110, 253, 0.12); }'
         '#pf_rad_sec_w2w:checked ~ .ksr-wrap .sec-svg-txt-sec_w2w { fill: #0d6efd !important; font-weight: bold; }'
-        '#pf_rad_sec_grinding:checked ~ .ksr-wrap .hit-open-sec_grinding { display: none; }'
-        '#pf_rad_sec_grinding:checked ~ .ksr-wrap .hit-close-sec_grinding { display: block; background: rgba(13, 110, 253, 0.12); }'
-        '#pf_rad_sec_grinding:checked ~ .ksr-wrap .sec-svg-txt-sec_grinding { fill: #0d6efd !important; font-weight: bold; }'
         '#pf_rad_sec_etch:checked ~ .ksr-wrap .hit-open-sec_etch { display: none; }'
         '#pf_rad_sec_etch:checked ~ .ksr-wrap .hit-close-sec_etch { display: block; background: rgba(13, 110, 253, 0.12); }'
         '#pf_rad_sec_etch:checked ~ .ksr-wrap .sec-svg-txt-sec_etch { fill: #0d6efd !important; font-weight: bold; }'
@@ -3957,21 +4153,33 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         '.ksr-hit:hover, .ksr-hit:focus, .ksr-hit:active { background: rgba(13, 110, 253, 0.1); border-radius: 4px; }'
         '.ksr-tip { display: none; position: absolute; bottom: 102%; min-width: 220px; max-width: 340px; background: rgba(33, 37, 41, 0.96); color: #ffffff; padding: 10px 14px; border-radius: 6px; font-size: 12.5px; white-space: nowrap; z-index: 999; box-shadow: 0 4px 14px rgba(0,0,0,0.25); pointer-events: none; line-height: 1.45; }'
         '.ksr-hit:hover .ksr-tip, .ksr-hit:focus .ksr-tip, .ksr-hit:active .ksr-tip { display: block; }'
-        '.pf-flow-panel { display: none; width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; padding: 16px 4px 8px 4px; margin-top: 6px; background: transparent; border: none; }'
-        '#pf_rad_sec_w2w:checked ~ .pf-panel-bonding, #pf_rad_sec_grinding:checked ~ .pf-panel-bonding { display: block; }'
+        '.pf-flow-panel { display: none; width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; padding: 14px 4px 8px 4px; margin-top: 6px; background: transparent; border: none; }'
+        '#pf_rad_sec_frontside:checked ~ .pf-panel-frontside { display: block; }'
+        '#pf_rad_sec_w2w:checked ~ .pf-panel-bonding { display: block; }'
         '#pf_rad_sec_etch:checked ~ .pf-panel-etch { display: block; }'
         '#pf_rad_sec_cu_ecp:checked ~ .pf-panel-cu_ecp { display: block; }'
         '#pf_rad_sec_cu_pad:checked ~ .pf-panel-cu_pad { display: block; }'
         '#pf_rad_sec_bump:checked ~ .pf-panel-bump { display: block; }'
         '#pf_rad_sec_dicing:checked ~ .pf-panel-dicing { display: block; }'
+        '.pf-ver-bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }'
+        '.pf-ver-lbl { cursor: pointer; padding: 5px 14px; border-radius: 20px; border: 1px solid #ced4da; background: #f8f9fa; color: #495057; font-size: 13px; font-weight: bold; transition: all 0.15s ease; user-select: none; }'
+        '.pf-ver-lbl:hover { background: #e9ecef; }'
+        '.pf-sub-svg { display: none; }'
+        '#pf_bump_v15:checked ~ .pf-ver-bar label[for="pf_bump_v15"], #pf_bump_v10:checked ~ .pf-ver-bar label[for="pf_bump_v10"], '
+        '#pf_dice_v15:checked ~ .pf-ver-bar label[for="pf_dice_v15"], #pf_dice_v10:checked ~ .pf-ver-bar label[for="pf_dice_v10"] '
+        '{ background: #0d6efd; color: #ffffff; border-color: #0d6efd; }'
+        '#pf_bump_v15:checked ~ .pf-bump-svg-15 { display: block; }'
+        '#pf_bump_v10:checked ~ .pf-bump-svg-10 { display: block; }'
+        '#pf_dice_v15:checked ~ .pf-dice-svg-15 { display: block; }'
+        '#pf_dice_v10:checked ~ .pf-dice-svg-10 { display: block; }'
         '@media screen and (max-width: 920px) {'
         '  .ksr-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; padding-top: 75px; }'
         '}'
         '</style>'
         '<div>'
         '<input type="radio" name="ksr_pf_sel" id="pf_rad_none" class="pf-rad">'
+        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_frontside" class="pf-rad">'
         '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_w2w" class="pf-rad">'
-        '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_grinding" class="pf-rad">'
         '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_etch" class="pf-rad">'
         '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_cu_ecp" class="pf-rad">'
         '<input type="radio" name="ksr_pf_sel" id="pf_rad_sec_cu_pad" class="pf-rad">'
@@ -3980,15 +4188,36 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         '<div class="mobile-swipe-hint">📱 手機可左右滑動圖表；輕點長條看 Wafer 明細，輕點上方區間名稱顯示 Process Flow</div>'
         f'<div class="ksr-wrap"><div class="ksr-stage">{"".join(svg_parts)}{"".join(sec_click_labels)}{"".join(overlay_divs)}</div></div>'
         '<div style="font-size: 12.5px; color: #6c757d; margin-bottom: 8px;">'
-        '💡 提示：滑鼠移至長條上可檢視 Shuttle / Wafer ID；<b>直接點擊圖表上方的區間名稱（如 W2W Bonding、T-Pad 等）</b>即可在下方展開對應 Process Flow（再次點擊可收合）。'
+        '💡 提示：滑鼠移至長條上可檢視 Shuttle / Wafer ID；<b>直接點擊圖表上方的區間名稱（如 Frontside Process、W2W Bonding &amp; Grinding、Bump Process 等）</b>即可在下方展開對應 Process Flow（再次點擊可收合）。'
         '</div>'
         f'{hold_summary_html}'
+        f'<div class="pf-flow-panel pf-panel-frontside">{pf_svgs["frontside"]}</div>'
         f'<div class="pf-flow-panel pf-panel-bonding">{pf_svgs["bonding"]}</div>'
         f'<div class="pf-flow-panel pf-panel-etch">{pf_svgs["etch"]}</div>'
         f'<div class="pf-flow-panel pf-panel-cu_ecp">{pf_svgs["cu_ecp"]}</div>'
         f'<div class="pf-flow-panel pf-panel-cu_pad">{pf_svgs["cu_pad"]}</div>'
-        f'<div class="pf-flow-panel pf-panel-bump">{pf_svgs["bump"]}</div>'
-        f'<div class="pf-flow-panel pf-panel-dicing">{pf_svgs["dicing"]}</div>'
+        '<div class="pf-flow-panel pf-panel-bump">'
+        f'<input type="radio" name="pf_bump_ver" id="pf_bump_v15" class="pf-rad" {chk_15_str}>'
+        f'<input type="radio" name="pf_bump_ver" id="pf_bump_v10" class="pf-rad" {chk_10_str}>'
+        '<div class="pf-ver-bar">'
+        '<span style="font-size:13px; font-weight:bold; color:#495057;">選擇製程版本：</span>'
+        '<label for="pf_bump_v15" class="pf-ver-lbl">TSV1.5 / TSV2.0 版本 (With T-Pad, Step 93~106)</label>'
+        '<label for="pf_bump_v10" class="pf-ver-lbl">TSV1.0 版本 (Without T-Pad, Step 69~82)</label>'
+        '</div>'
+        f'<div class="pf-sub-svg pf-bump-svg-15">{pf_svgs["bump_15"]}</div>'
+        f'<div class="pf-sub-svg pf-bump-svg-10">{pf_svgs["bump_10"]}</div>'
+        '</div>'
+        '<div class="pf-flow-panel pf-panel-dicing">'
+        f'<input type="radio" name="pf_dice_ver" id="pf_dice_v15" class="pf-rad" {chk_15_str}>'
+        f'<input type="radio" name="pf_dice_ver" id="pf_dice_v10" class="pf-rad" {chk_10_str}>'
+        '<div class="pf-ver-bar">'
+        '<span style="font-size:13px; font-weight:bold; color:#495057;">選擇製程版本：</span>'
+        '<label for="pf_dice_v15" class="pf-ver-lbl">TSV1.5 / TSV2.0 版本 (With T-Pad, Step 107~116)</label>'
+        '<label for="pf_dice_v10" class="pf-ver-lbl">TSV1.0 版本 (Without T-Pad, Step 83~92)</label>'
+        '</div>'
+        f'<div class="pf-sub-svg pf-dice-svg-15">{pf_svgs["dicing_15"]}</div>'
+        f'<div class="pf-sub-svg pf-dice-svg-10">{pf_svgs["dicing_10"]}</div>'
+        '</div>'
         '</div>'
     )
 
@@ -4044,8 +4273,8 @@ CASE_COLOR_MAP = {
 }
 
 def strip_case_rich_tags(raw_text):
-    """供 PPT 週報匯出或純文字摘要使用：自動移除顏色、粗體與貼圖標記，保留乾淨純文字"""
-    s = str(raw_text or "")
+    """供 PPT 週報匯出或純文字摘要使用：自動移除狀態前綴、顏色、粗體與貼圖標記，保留乾淨純文字"""
+    s = re.sub(r"^\s*\[STATE:(UP|DACT|PM)\]\s*", "", str(raw_text or ""), flags=re.IGNORECASE)
     s = re.sub(r"\[img\](.+?)\[/img\]", "[附圖]", s, flags=re.DOTALL | re.IGNORECASE)
     for _ in range(3):
         s = re.sub(r"\*\*(.+?)\*\*", r"\1", s, flags=re.DOTALL)
@@ -4152,17 +4381,28 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
         st.caption("📍 目前無晶圓停留於此機台 (WIP: 0)")
 
     st.markdown("---")
-    c_dt1, c_dt2 = st.columns([1.3, 1.7], vertical_alignment="center")
+    c_st, c_dt1, c_dt2 = st.columns([1.15, 1.35, 1.5], vertical_alignment="center")
     default_down = bool(curr_case_info.get("had_downtime", False))
+    default_state = str(curr_case_info.get("tool_state", "DACT" if default_down else "UP")).strip().upper()
+    if default_state not in ("UP", "DACT", "PM"):
+        default_state = "UP"
     try:
         default_hrs = float(curr_case_info.get("downtime_hours", 0.0) or 0.0)
     except Exception:
         default_hrs = 0.0
 
+    with c_st:
+        state_opts = ["UP", "DACT", "PM"]
+        picked_state = st.selectbox(
+            "🚦 目前機況 (Tool Status)",
+            options=state_opts,
+            index=state_opts.index(default_state),
+            key=f"cc_state_sel_{tool_id}",
+        )
     with c_dt1:
         had_down = st.checkbox(
             "⚠️ 本週曾停機 (This Week Downtime)",
-            value=default_down,
+            value=(True if picked_state == "DACT" else default_down),
             key=f"cc_down_chk_{tool_id}",
         )
     with c_dt2:
@@ -4545,6 +4785,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                 "module": mod_name,
                 "tool_id": tool_id,
                 "tool_name": tool_name,
+                "tool_state": picked_state,
                 "had_downtime": bool(had_down),
                 "downtime_hours": _format_hours_str(down_hrs if had_down else 0),
                 "tool_record": rec_input.strip(),
@@ -4552,12 +4793,13 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             st.session_state.pop(txt_key, None)
             st.rerun()
     with b_col2:
-        if st.button("🧹 清空本週停機標記", use_container_width=True):
+        if st.button("🧹 清空停機並設為 UP", use_container_width=True):
             st.session_state.case_notepad_open = False
             st.session_state.case_center_save_action = {
                 "module": mod_name,
                 "tool_id": tool_id,
                 "tool_name": tool_name,
+                "tool_state": "UP",
                 "had_downtime": False,
                 "downtime_hours": "0",
                 "tool_record": rec_input.strip(),
@@ -4729,28 +4971,39 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
             <table class="cc-detail-table">
                 <thead>
                     <tr>
-                        <th style="width: 8%; text-align: center;">Module</th>
-                        <th style="width: 12%;">Tool ID</th>
-                        <th style="width: 15%;">Tool Name</th>
-                        <th style="width: 7%; text-align: center;">WIP</th>
-                        <th style="width: 58%;">機台紀錄</th>
+                        <th style="width: 7%; text-align: center;">Module</th>
+                        <th style="width: 11%;">Tool ID</th>
+                        <th style="width: 14%;">Tool Name</th>
+                        <th style="width: 8%; text-align: center;">機況</th>
+                        <th style="width: 6%; text-align: center;">WIP</th>
+                        <th style="width: 54%;">機台紀錄</th>
                     </tr>
                 </thead>
                 <tbody>
             """
         ]
 
+        state_cell_styles = {
+            "UP": "background-color:#28a745; color:#ffffff; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
+            "DACT": "background-color:#dc3545; color:#ffffff; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
+            "PM": "background-color:#ffc107; color:#212529; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
+        }
+
         for t_item in sub_tools:
             tid_c = t_item["Tool ID"]
             tname_c = t_item["Tool Name"]
+            t_state = str(t_item.get("機況", "UP")).strip().upper()
+            if t_state not in ("UP", "DACT", "PM"):
+                t_state = "UP"
             wip_c = int(t_item.get("WIP", 0))
             had_d = bool(t_item.get("_had_down", False))
             hrs_s = str(t_item.get("_down_hrs", "0"))
             raw_rec = str(t_item.get("_raw_record", ""))
 
-            tr_cls = "cc-clickable-tr cc-tr-down" if had_d else "cc-clickable-tr"
-            main_txt_style = "color:#c92a2a; font-weight:bold;" if had_d else "color:#212529;"
+            tr_cls = "cc-clickable-tr cc-tr-down" if (had_d or t_state == "DACT") else "cc-clickable-tr"
+            main_txt_style = "color:#c92a2a; font-weight:bold;" if (had_d or t_state == "DACT") else "color:#212529;"
             wip_style = "color:#0d6efd; font-weight:bold; font-size:15px;" if wip_c > 0 else "color:#6c757d;"
+            st_cell_css = state_cell_styles.get(t_state, state_cell_styles["UP"])
 
             down_badge_html = ""
             if had_d:
@@ -4762,16 +5015,17 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                     f"</span></div>"
                 )
             rec_html = down_badge_html + render_case_rich_html(raw_rec)
-            if had_d and not raw_rec.strip():
-                rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充停機原因與維修進度)</span>"
+            if (had_d or t_state in ("DACT", "PM")) and not raw_rec.strip():
+                rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充機況與維修/保養進度)</span>"
 
             btn_match_prefix = html_lib.escape(f"📝 {tid_c} (")
             table_parts.append(
                 f"<tr class='{tr_cls}' data-cc-btn='{btn_match_prefix}' title='點擊此列編輯 {html_lib.escape(tid_c)} 機台紀錄'>"
-                f"<td style='text-align:center; {main_txt_style}'>{html_lib.escape(active_mod)}</td>"
-                f"<td style='font-weight:bold; {main_txt_style}'>{html_lib.escape(tid_c)}</td>"
-                f"<td style='{main_txt_style}'>{html_lib.escape(tname_c)}</td>"
-                f"<td style='text-align:center; {wip_style}'>{wip_c}</td>"
+                f"<td style='text-align:center; vertical-align:middle; {main_txt_style}'>{html_lib.escape(active_mod)}</td>"
+                f"<td style='font-weight:bold; vertical-align:middle; {main_txt_style}'>{html_lib.escape(tid_c)}</td>"
+                f"<td style='vertical-align:middle; {main_txt_style}'>{html_lib.escape(tname_c)}</td>"
+                f"<td style='text-align:center; vertical-align:middle; {st_cell_css}'>{html_lib.escape(t_state)}</td>"
+                f"<td style='text-align:center; vertical-align:middle; {wip_style}'>{wip_c}</td>"
                 f"<td><div class='cc-td-box'>{rec_html}</div></td>"
                 f"</tr>"
             )
@@ -6632,14 +6886,15 @@ with all_tabs[4]:
 with all_tabs[5]:
     df_ksr, ksr_status = fetch_route_data_via_csv("route_template")
     df_ksr_logs, _ = fetch_route_data_via_csv("wafer_status")
+    df_ksr_case, _ = fetch_route_data_via_csv("case_center")
 
     S_POS = {
-        "w2w_s": 0.0,
-        "grind_s": 15.5,
-        "etch_s": 25.0,
-        "ecp_s": 45.5,
-        "tpad_s": 56.0,
-        "bump_s": 71.0,
+        "fs_s": 0.0,
+        "w2w_s": 12.5,
+        "etch_s": 32.0,
+        "ecp_s": 48.5,
+        "tpad_s": 61.5,
+        "bump_s": 76.0,
         "dice_s": 88.5,
         "end": 100.0
     }
@@ -6654,36 +6909,34 @@ with all_tabs[5]:
         m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
         if is_15:
             m_val = max(1, min(m_val, 116))
-            if m_val <= 27:
-                return S_POS["w2w_s"] + ((m_val - 1) / 26.0) * (S_POS["grind_s"] - S_POS["w2w_s"])
-            elif m_val <= 37:
-                return S_POS["grind_s"] + ((m_val - 27) / 10.0) * (S_POS["etch_s"] - S_POS["grind_s"])
+            if m_val <= 18:
+                return S_POS["fs_s"] + ((m_val - 1) / 18.0) * (S_POS["w2w_s"] - S_POS["fs_s"])
+            elif m_val <= 36:
+                return S_POS["w2w_s"] + ((m_val - 19) / 18.0) * (S_POS["etch_s"] - S_POS["w2w_s"])
             elif m_val <= 61:
-                return S_POS["etch_s"] + ((m_val - 37) / 24.0) * (S_POS["ecp_s"] - S_POS["etch_s"])
+                return S_POS["etch_s"] + ((m_val - 37) / 25.0) * (S_POS["ecp_s"] - S_POS["etch_s"])
             elif m_val <= 68:
-                return S_POS["ecp_s"] + ((m_val - 61) / 8.0) * (S_POS["tpad_s"] - S_POS["ecp_s"])
+                return S_POS["ecp_s"] + ((m_val - 62) / 7.0) * (S_POS["tpad_s"] - S_POS["ecp_s"])
             elif m_val <= 92:
                 return S_POS["tpad_s"] + ((m_val - 69) / 24.0) * (S_POS["bump_s"] - S_POS["tpad_s"])
-            elif m_val <= 111:
-                return S_POS["bump_s"] + ((m_val - 93) / 19.0) * (S_POS["dice_s"] - S_POS["bump_s"])
+            elif m_val <= 106:
+                return S_POS["bump_s"] + ((m_val - 93) / 14.0) * (S_POS["dice_s"] - S_POS["bump_s"])
             else:
-                return S_POS["dice_s"] + ((m_val - 112) / 4.0) * (S_POS["end"] - S_POS["dice_s"])
+                return S_POS["dice_s"] + ((m_val - 107) / 9.0) * (S_POS["end"] - S_POS["dice_s"])
         else:
             m_val = max(1, min(m_val, 92))
-            if m_val <= 27:
-                return S_POS["w2w_s"] + ((m_val - 1) / 26.0) * (S_POS["grind_s"] - S_POS["w2w_s"])
-            elif m_val <= 37:
-                return S_POS["grind_s"] + ((m_val - 27) / 10.0) * (S_POS["etch_s"] - S_POS["grind_s"])
+            if m_val <= 18:
+                return S_POS["fs_s"] + ((m_val - 1) / 18.0) * (S_POS["w2w_s"] - S_POS["fs_s"])
+            elif m_val <= 36:
+                return S_POS["w2w_s"] + ((m_val - 19) / 18.0) * (S_POS["etch_s"] - S_POS["w2w_s"])
             elif m_val <= 61:
-                return S_POS["etch_s"] + ((m_val - 37) / 24.0) * (S_POS["ecp_s"] - S_POS["etch_s"])
+                return S_POS["etch_s"] + ((m_val - 37) / 25.0) * (S_POS["ecp_s"] - S_POS["etch_s"])
             elif m_val <= 68:
-                return S_POS["ecp_s"] + ((m_val - 61) / 7.0) * (S_POS["tpad_s"] - S_POS["ecp_s"])
-            elif m_val == 69:
-                return S_POS["bump_s"]
-            elif m_val <= 88:
-                return S_POS["bump_s"] + ((m_val - 69) / 19.0) * (S_POS["dice_s"] - S_POS["bump_s"])
+                return S_POS["ecp_s"] + ((m_val - 62) / 6.0) * (S_POS["tpad_s"] - S_POS["ecp_s"])
+            elif m_val <= 82:
+                return S_POS["bump_s"] + ((m_val - 69) / 14.0) * (S_POS["dice_s"] - S_POS["bump_s"])
             else:
-                return S_POS["dice_s"] + ((m_val - 88) / 4.0) * (S_POS["end"] - S_POS["dice_s"])
+                return S_POS["dice_s"] + ((m_val - 83) / 9.0) * (S_POS["end"] - S_POS["dice_s"])
 
     def format_step_label(step_str):
         if "." in step_str:
@@ -6694,36 +6947,53 @@ with all_tabs[5]:
 
     def get_section_name_by_tech(step_str, is_15):
         if "." in step_str:
-            return "T-Pad"
+            return "T-Pad Process"
         m_val = int(re.findall(r'\d+', step_str)[0]) if re.findall(r'\d+', step_str) else 1
         if is_15:
-            if m_val < 27:
-                return "W2W Bonding"
-            elif m_val < 37:
-                return "Grinding"
-            elif m_val < 61:
-                return "TSV Etch Section"
+            if m_val <= 18:
+                return "Frontside Process"
+            elif m_val <= 36:
+                return "W2W Bonding & Grinding"
+            elif m_val <= 61:
+                return "TSV Etch Process"
             elif m_val <= 68:
-                return "TSV Cu ECP"
+                return "TSV Cu ECP Process"
             elif m_val <= 92:
-                return "T-Pad"
-            elif m_val <= 111:
-                return "Bumping Section"
+                return "T-Pad Process"
+            elif m_val <= 106:
+                return "Bump Process"
             else:
-                return "Dicing"
+                return "Dicing Process"
         else:
-            if m_val < 27:
-                return "W2W Bonding"
-            elif m_val < 37:
-                return "Grinding"
-            elif m_val < 61:
-                return "TSV Etch Section"
+            if m_val <= 18:
+                return "Frontside Process"
+            elif m_val <= 36:
+                return "W2W Bonding & Grinding"
+            elif m_val <= 61:
+                return "TSV Etch Process"
             elif m_val <= 68:
-                return "TSV Cu ECP"
-            elif m_val < 88:
-                return "Bumping Section"
+                return "TSV Cu ECP Process"
+            elif m_val <= 82:
+                return "Bump Process"
             else:
-                return "Dicing"
+                return "Dicing Process"
+
+    # 解析 Case Center 中目前處於 DACT 或 PM 之機台清單
+    ksr_tool_state_map = {}
+    if df_ksr_case is not None and not df_ksr_case.empty:
+        tid_kc = next((c for c in df_ksr_case.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        down_kc = next((c for c in df_ksr_case.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+        rec_kc = next((c for c in df_ksr_case.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        st_kc = next((c for c in df_ksr_case.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
+        for _, cr_k in df_ksr_case.iterrows():
+            tk_u = str(cr_k.get(tid_kc, "")).strip().upper()
+            if not tk_u:
+                continue
+            hd_k = str(cr_k.get(down_kc, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
+            exp_sk = str(cr_k.get(st_kc, "")).strip() if st_kc else ""
+            st_parsed, _ = extract_tool_state_and_record(cr_k.get(rec_kc, ""), exp_sk, hd_k)
+            if st_parsed in ("DACT", "PM") and tk_u not in ME_TOOLS_UPPER_SET:
+                ksr_tool_state_map[tk_u] = st_parsed
 
     if not df_ksr.empty:
         wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
@@ -6731,6 +7001,8 @@ with all_tabs[5]:
         shuttle_col = next((c for c in df_ksr.columns if "shuttle" in str(c).lower()), "Shuttle Name")
         fco_col = next((c for c in df_ksr.columns if "check out" in str(c).lower()), "Check out Time")
         desc_col = next((c for c in df_ksr.columns if "description" in str(c).lower()), "Step description")
+        mod_col = next((c for c in df_ksr.columns if "module" in str(c).lower()), "Module")
+        tool_col = next((c for c in df_ksr.columns if "tool" in str(c).lower()), "Process Tool")
         hold_note_col = find_mother_record_col(df_ksr.columns) or "Hold Note"
         tech_col_ksr = find_tech_col(df_ksr.columns)
 
@@ -6800,6 +7072,34 @@ with all_tabs[5]:
                         status_cat = "Normal Run"
                         bar_color = "#009944"
 
+                    # 掃描此在製晶圓未來 5 站內 (扣除量測站點與 SKIP 站點) 是否會遇到 DACT 或 PM 機台
+                    upcoming_flags = []
+                    if fco_status != "SCRP" and ksr_tool_state_map:
+                        steps_ahead = 0
+                        for look_i in range(wip_idx, total_steps):
+                            r_look = w_group.iloc[look_i]
+                            fco_look = str(r_look.get(fco_col, "")).strip().upper()
+                            if look_i > wip_idx and fco_look == "SKIP":
+                                continue
+                            canon_t = _match_route_tool_to_canonical(r_look.get(tool_col, ""))
+                            mod_v = str(r_look.get(mod_col, "")).strip()
+                            if is_me_measurement_step(mod_v, canon_t):
+                                continue
+                            if look_i > wip_idx:
+                                steps_ahead += 1
+                            if steps_ahead > 5:
+                                break
+                            if canon_t and canon_t.upper() in ksr_tool_state_map:
+                                t_st = ksr_tool_state_map[canon_t.upper()]
+                                raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
+                                upcoming_flags.append({
+                                    "tool_id": canon_t,
+                                    "tool_state": t_st,
+                                    "flag_step": raw_look_step,
+                                    "flag_step_label": format_step_label(raw_look_step),
+                                    "flag_x_pos": step_to_x_pos_by_tech(raw_look_step, is_15_effective),
+                                })
+
                     lot_tag = extract_lot_id_tag(wid)
                     lot_num_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
 
@@ -6816,7 +7116,8 @@ with all_tabs[5]:
                         "Color": bar_color,
                         "Hold_Note": hold_note_str,
                         "Step Description": str(active_row.get(desc_col, "")).strip(),
-                        "x_pos": step_to_x_pos_by_tech(step_str, is_15_effective)
+                        "x_pos": step_to_x_pos_by_tech(step_str, is_15_effective),
+                        "Upcoming_Flags": upcoming_flags,
                     })
 
         pf_svgs_cached = build_process_flow_svgs()
@@ -6851,20 +7152,23 @@ with all_tabs[6]:
 
         with st.spinner(f"正在處理 `{ca['tool_id']}` 機況與貼圖並儲存至雲端試算表..."):
             resolved_record = _resolve_pasted_images_before_save(ca["tool_record"])
+            chosen_state = str(ca.get("tool_state", "UP")).strip().upper()
+            packed_record = pack_tool_state_and_record(chosen_state, resolved_record)
             payload_cc = {
                 "action": "update_tool_case",
                 "module": ca["module"],
                 "tool_id": ca["tool_id"],
                 "tool_name": ca["tool_name"],
+                "tool_status": chosen_state,
                 "had_downtime": ca["had_downtime"],
                 "downtime_hours": ca["downtime_hours"],
-                "tool_record": resolved_record,
+                "tool_record": packed_record,
                 "updated_at": now_cc_str,
             }
             try:
                 res_cc = requests.post(MY_ORGANIZATION_GAS_URL, json=payload_cc, timeout=30)
                 if res_cc.status_code == 200 and "Success" in res_cc.text:
-                    st.success(f"✅ `{ca['tool_id']}` 機況與停機紀錄已成功儲存至雲端後台！")
+                    st.success(f"✅ `{ca['tool_id']}` 機況 ({chosen_state}) 與紀錄已成功儲存至雲端後台！")
                     time.sleep(1.0)
                     _download_sheet_from_google.clear()
                     _discover_sheet_gid_map.clear()
@@ -6888,6 +7192,7 @@ with all_tabs[6]:
         hrs_col_cc = next((c for c in df_case_db.columns if "hours" in str(c).lower() or "時數" in str(c)), "Downtime Hours")
         rec_col_cc = next((c for c in df_case_db.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
         upd_col_cc = next((c for c in df_case_db.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
+        st_col_cc = next((c for c in df_case_db.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
 
         for _, crow in df_case_db.iterrows():
             t_key = str(crow.get(tid_col_cc, "")).strip().upper()
@@ -6896,10 +7201,13 @@ with all_tabs[6]:
             raw_down = str(crow.get(down_col_cc, "")).strip().upper()
             had_d = raw_down in ["TRUE", "1", "YES", "Y", "DOWN"]
             hrs_s = _format_hours_str(crow.get(hrs_col_cc, "0"))
+            exp_st = str(crow.get(st_col_cc, "")).strip() if st_col_cc else ""
+            t_state_parsed, clean_tool_rec = extract_tool_state_and_record(crow.get(rec_col_cc, ""), exp_st, had_d)
             case_db_map[t_key] = {
+                "tool_state": t_state_parsed,
                 "had_downtime": had_d,
                 "downtime_hours": hrs_s,
-                "tool_record": str(crow.get(rec_col_cc, "")).strip(),
+                "tool_record": clean_tool_rec,
                 "updated_at": str(crow.get(upd_col_cc, "")).strip(),
             }
 
@@ -6981,17 +7289,20 @@ with all_tabs[6]:
                 continue
             db_rec = case_db_map.get(tid.upper(), {})
             had_d = bool(db_rec.get("had_downtime", False))
+            t_state_cur = str(db_rec.get("tool_state", "DACT" if had_d else "UP")).strip().upper()
             hrs_s = _format_hours_str(db_rec.get("downtime_hours", "0"))
             raw_note = str(db_rec.get("tool_record", "")).strip()
 
-            if had_d:
+            if had_d or t_state_cur == "DACT":
                 down_badges.append(f"{tid} ({hrs_s}h)")
+            elif t_state_cur == "PM":
+                down_badges.append(f"{tid} (PM)")
 
-            # 保留完整多行換行與顏色/粗體標記供富文本高列高表格直接渲染
             tool_detail_map[m_name].append({
                 "Module": m_name,
                 "Tool ID": tid,
                 "Tool Name": tname,
+                "機況": t_state_cur,
                 "WIP": tool_wip_counts.get((m_name, tid), 0),
                 "機台紀錄": raw_note,
                 "_raw_record": raw_note,
