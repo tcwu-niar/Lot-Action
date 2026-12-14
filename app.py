@@ -4113,10 +4113,25 @@ def _upload_pasted_b64_to_freeimage(data_url_str):
                 return url_out
     except Exception:
         pass
-    # 若圖床暫時無回應，且壓縮後 Data URL 長度在 Google Sheets 儲存格上限 (50,000 字元) 安全範圍內則直接保留
-    if len(raw_s) < 42000 and raw_s.startswith("data:image/"):
+    if len(raw_s) < 45000 and raw_s.startswith("data:image/"):
         return raw_s
     return ""
+
+def _resolve_pasted_images_before_save(raw_record_text):
+    """在按下『儲存機況至雲端後台』時，統一將內嵌的 [img]data:image/...[/img] 轉上傳為乾淨雲端短網址"""
+    s = str(raw_record_text or "")
+    if "data:image/" not in s.lower():
+        return s
+
+    def _repl(m):
+        inner = m.group(1).strip()
+        if inner.lower().startswith("data:image/"):
+            url_up = _upload_pasted_b64_to_freeimage(inner)
+            if url_up:
+                return f"[img]{url_up}[/img]"
+        return m.group(0)
+
+    return re.sub(r"\[img\](.+?)\[/img\]", _repl, s, flags=re.DOTALL | re.IGNORECASE)
 
 @make_auto_dismiss_dialog("📝 機台紀錄 NotePad (Tool Status & Log)", width="large")
 def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr_case_info):
@@ -4162,60 +4177,12 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             key=f"cc_down_hrs_{tool_id}",
         )
 
-    st.markdown("**📋 機台紀錄 NotePad（Enter 換行即獨立成行；可直接在輸入框按 `Ctrl+V` 貼上截圖，或反白文字套用顏色與粗體）**")
+    st.markdown("**📋 機台紀錄 NotePad（Enter 換行即獨立成行；可直接在輸入框按 `Ctrl+V` 秒貼截圖，或反白文字套用顏色與粗體）**")
     txt_key = f"cc_notepad_txt_{tool_id}"
     if txt_key not in st.session_state:
         st.session_state[txt_key] = str(curr_case_info.get("tool_record", "")).strip()
 
-    # 隱藏剪貼簿貼圖橋接欄位：接收瀏覽器 Ctrl+V 截圖自動上傳雲端圖床並把 [img]網址[/img] 插入游標位置
-    st.markdown(
-        """
-        <style>
-        div[data-testid="stTextInput"]:has(input[aria-label="__cc_paste_img_bridge__"]) {
-            position: absolute !important;
-            width: 1px !important;
-            height: 1px !important;
-            opacity: 0 !important;
-            overflow: hidden !important;
-            pointer-events: none !important;
-            z-index: -1 !important;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-    paste_bridge_val = st.text_input(
-        "__cc_paste_img_bridge__",
-        value="",
-        key=f"__cc_paste_bridge_{tool_id}",
-        label_visibility="collapsed",
-    )
-
-    if paste_bridge_val and paste_bridge_val.startswith("{"):
-        try:
-            p_obj = json.loads(paste_bridge_val)
-            p_tok = str(p_obj.get("token", ""))
-            if p_tok and p_tok != st.session_state.get("case_last_paste_token", ""):
-                st.session_state.case_last_paste_token = p_tok
-                cur_text_from_js = str(p_obj.get("current_text", st.session_state.get(txt_key, "")))
-                caret_pos = int(p_obj.get("caret", len(cur_text_from_js)))
-                b64_data = str(p_obj.get("data_url", ""))
-                with st.spinner("🖼️ 正在處理剪貼簿貼上的截圖..."):
-                    uploaded_url = _upload_pasted_b64_to_freeimage(b64_data)
-                if uploaded_url:
-                    caret_pos = max(0, min(caret_pos, len(cur_text_from_js)))
-                    before_s = cur_text_from_js[:caret_pos]
-                    after_s = cur_text_from_js[caret_pos:]
-                    lead_nl = "\n" if (before_s and not before_s.endswith("\n")) else ""
-                    trail_nl = "\n" if (after_s and not after_s.startswith("\n")) else ""
-                    img_tag = f"{lead_nl}[img]{uploaded_url}[/img]{trail_nl}"
-                    st.session_state[txt_key] = before_s + img_tag + after_s
-                    st.rerun()
-                else:
-                    st.warning("⚠️ 截圖處理失敗，請稍微縮小截圖範圍後再按 Ctrl+V 貼上。")
-        except Exception as e:
-            st.warning(f"剪貼簿貼圖解析異常：{e}")
-
+    # 純前端 0 重繪貼圖與樣式插入機制：貼圖時絕不觸發 Streamlit rerun，彈出視窗穩固不閃退，預覽框即時顯示截圖！
     components.html(
         r"""
         <div id="cc_toolbar" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-family:'Microsoft JhengHei',sans-serif; padding:2px 0; user-select:none;">
@@ -4229,13 +4196,15 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             <button type="button" data-open="[bg-yellow]" data-close="[/bg-yellow]" data-sample="黃底高亮" style="cursor:pointer; padding:4px 10px; border:1px solid #ffecb5; border-radius:5px; background:#fff3cd; color:#664d03; font-weight:bold; font-size:13px;">🟨 黃底</button>
             <button type="button" data-open="[bg-red]" data-close="[/bg-red]" data-sample="紅底警示" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#ffe3e3; color:#c92a2a; font-weight:bold; font-size:13px;">🟥 紅底</button>
             <button type="button" data-action="clear" style="cursor:pointer; padding:4px 10px; border:1px solid #dee2e6; border-radius:5px; background:#ffffff; color:#6c757d; font-size:12.5px;">🧹 清除選取樣式</button>
-            <span style="font-size:12px; color:#0b7285; background:#e3fafc; border:1px solid #99e9f2; border-radius:5px; padding:4px 9px; font-weight:600;">📋 截圖後在下方輸入框直接按 Ctrl+V 即可貼圖</span>
+            <button type="button" data-action="del-img" style="cursor:pointer; padding:4px 10px; border:1px solid #ffc9c9; border-radius:5px; background:#fff5f5; color:#c92a2a; font-size:12.5px; font-weight:bold;">🖼️ 移除最後貼圖</button>
+            <span id="cc_paste_status" style="font-size:12px; color:#0b7285; background:#e3fafc; border:1px solid #99e9f2; border-radius:5px; padding:4px 9px; font-weight:600;">📋 截圖後在下方輸入框直接按 Ctrl+V 即可貼圖</span>
         </div>
         <script>
         (function() {
             const pWin = window.parent;
             const pDoc = pWin.document;
             let savedRange = { start: 0, end: 0 };
+            const statusBadge = document.getElementById('cc_paste_status');
 
             function getDialogTextarea() {
                 const dlg = pDoc.querySelector('div[role="dialog"]') || pDoc.querySelector('[data-testid="stDialog"]');
@@ -4254,92 +4223,6 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                     savedRange = { start: ta.selectionStart, end: ta.selectionEnd };
                 }
             }
-
-            function sendPastedImageToStreamlit(blob, ta) {
-                const caret = (ta && typeof ta.selectionStart === 'number') ? ta.selectionStart : (ta ? (ta.value || '').length : 0);
-                const curText = ta ? (ta.value || '') : '';
-                const reader = new FileReader();
-                reader.onload = function(ev) {
-                    const img = new Image();
-                    img.onload = function() {
-                        const maxDim = 1280;
-                        let w = img.width;
-                        let h = img.height;
-                        if (w > maxDim || h > maxDim) {
-                            if (w >= h) {
-                                h = Math.round(h * (maxDim / w));
-                                w = maxDim;
-                            } else {
-                                w = Math.round(w * (maxDim / h));
-                                h = maxDim;
-                            }
-                        }
-                        const canvas = document.createElement('canvas');
-                        canvas.width = w;
-                        canvas.height = h;
-                        const ctx = canvas.getContext('2d');
-                        ctx.fillStyle = '#FFFFFF';
-                        ctx.fillRect(0, 0, w, h);
-                        ctx.drawImage(img, 0, 0, w, h);
-                        const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.84);
-
-                        const bridgeIn = pDoc.querySelector('input[aria-label="__cc_paste_img_bridge__"]');
-                        if (!bridgeIn) return;
-                        const payloadStr = JSON.stringify({
-                            token: 'paste_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-                            caret: caret,
-                            current_text: curText,
-                            data_url: compressedDataUrl
-                        });
-                        const prev = bridgeIn.value;
-                        const proto = pWin.HTMLInputElement ? pWin.HTMLInputElement.prototype : HTMLInputElement.prototype;
-                        Object.getOwnPropertyDescriptor(proto, 'value').set.call(bridgeIn, payloadStr);
-                        if (bridgeIn._valueTracker) {
-                            bridgeIn._valueTracker.setValue(prev);
-                        }
-                        const EvIn = pWin.InputEvent || pWin.Event || Event;
-                        const EvBase = pWin.Event || Event;
-                        bridgeIn.dispatchEvent(new EvIn('input', { bubbles: true }));
-                        bridgeIn.dispatchEvent(new EvBase('change', { bubbles: true }));
-                        bridgeIn.focus();
-                        bridgeIn.dispatchEvent(new pWin.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                        bridgeIn.dispatchEvent(new EvBase('blur', { bubbles: true }));
-                    };
-                    img.src = ev.target.result;
-                };
-                reader.readAsDataURL(blob);
-            }
-
-            function attachTrackerAndPaste() {
-                const ta = getDialogTextarea();
-                if (ta && !ta.__ccSelTracked) {
-                    ta.__ccSelTracked = true;
-                    ['keyup', 'mouseup', 'select', 'click', 'input', 'focus'].forEach(ev => {
-                        ta.addEventListener(ev, recordSel);
-                    });
-                    recordSel();
-
-                    // 直接在 NotePad 輸入框攔截 Ctrl+V 剪貼簿圖片貼上事件
-                    ta.addEventListener('paste', function(e) {
-                        const cd = e.clipboardData || (e.originalEvent && e.originalEvent.clipboardData);
-                        if (!cd || !cd.items) return;
-                        for (let i = 0; i < cd.items.length; i++) {
-                            const item = cd.items[i];
-                            if (item.type && item.type.indexOf('image') !== -1) {
-                                const blob = item.getAsFile();
-                                if (blob) {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    sendPastedImageToStreamlit(blob, ta);
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-            attachTrackerAndPaste();
-            setInterval(attachTrackerAndPaste, 250);
 
             function commitToStreamlit(ta, nextVal, newStart, newEnd) {
                 ta.focus();
@@ -4364,8 +4247,110 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                 setTimeout(() => {
                     ta.focus();
                     ta.setSelectionRange(newStart, newEnd);
-                }, 15);
+                }, 20);
             }
+
+            // 純前端即時壓縮剪貼簿截圖並直接寫入輸入框 (不觸發頁面重整、視窗絕不閃退！儲存時由後端自動轉上傳雲端圖床)
+            function insertPastedImageInline(blob, ta) {
+                if (statusBadge) {
+                    statusBadge.textContent = '⏳ 正在載入剪貼簿截圖...';
+                    statusBadge.style.background = '#fff3bf';
+                    statusBadge.style.color = '#e67700';
+                }
+                const caret = (ta && typeof ta.selectionStart === 'number') ? ta.selectionStart : (ta ? (ta.value || '').length : 0);
+                const reader = new FileReader();
+                reader.onload = function(ev) {
+                    const img = new Image();
+                    img.onload = function() {
+                        const maxDim = 860;
+                        let w = img.width;
+                        let h = img.height;
+                        if (w > maxDim || h > maxDim) {
+                            if (w >= h) {
+                                h = Math.round(h * (maxDim / w));
+                                w = maxDim;
+                            } else {
+                                w = Math.round(w * (maxDim / h));
+                                h = maxDim;
+                            }
+                        }
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        ctx.fillStyle = '#FFFFFF';
+                        ctx.fillRect(0, 0, w, h);
+                        ctx.drawImage(img, 0, 0, w, h);
+
+                        let quality = 0.78;
+                        let dataUrl = canvas.toDataURL('image/jpeg', quality);
+                        while (dataUrl.length > 36000 && quality > 0.40) {
+                            quality -= 0.12;
+                            dataUrl = canvas.toDataURL('image/jpeg', quality);
+                        }
+
+                        const curVal = ta.value || '';
+                        const pos = Math.max(0, Math.min(caret, curVal.length));
+                        const before = curVal.substring(0, pos);
+                        const after = curVal.substring(pos);
+                        const leadNl = (before.length > 0 && !before.endsWith('\n')) ? '\n' : '';
+                        const trailNl = (after.length > 0 && !after.startsWith('\n')) ? '\n' : '';
+                        const imgMarkup = leadNl + '[img]' + dataUrl + '[/img]' + trailNl;
+                        const nextVal = before + imgMarkup + after;
+                        const nextPos = before.length + imgMarkup.length;
+
+                        commitToStreamlit(ta, nextVal, nextPos, nextPos);
+
+                        if (statusBadge) {
+                            statusBadge.textContent = '✅ 截圖已貼上！(可於下方預覽區檢視，按儲存即同步雲端)';
+                            statusBadge.style.background = '#d3f9d8';
+                            statusBadge.style.color = '#2b8a3e';
+                            setTimeout(() => {
+                                statusBadge.textContent = '📋 截圖後在下方輸入框直接按 Ctrl+V 即可貼圖';
+                                statusBadge.style.background = '#e3fafc';
+                                statusBadge.style.color = '#0b7285';
+                            }, 3500);
+                        }
+                    };
+                    img.src = ev.target.result;
+                };
+                reader.readAsDataURL(blob);
+            }
+
+            function handleClipboardPasteEvent(e) {
+                const dlg = pDoc.querySelector('div[role="dialog"]') || pDoc.querySelector('[data-testid="stDialog"]');
+                if (!dlg) return;
+                const ta = getDialogTextarea();
+                if (!ta) return;
+                const cd = e.clipboardData || (e.originalEvent && e.originalEvent.clipboardData);
+                if (!cd || !cd.items) return;
+                for (let i = 0; i < cd.items.length; i++) {
+                    const item = cd.items[i];
+                    if (item.type && item.type.indexOf('image') !== -1) {
+                        const blob = item.getAsFile();
+                        if (blob) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            insertPastedImageInline(blob, ta);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            function attachTrackerAndPaste() {
+                const ta = getDialogTextarea();
+                if (ta && !ta.__ccSelTracked) {
+                    ta.__ccSelTracked = true;
+                    ['keyup', 'mouseup', 'select', 'click', 'input', 'focus'].forEach(ev => {
+                        ta.addEventListener(ev, recordSel);
+                    });
+                    ta.addEventListener('paste', handleClipboardPasteEvent);
+                    recordSel();
+                }
+            }
+            attachTrackerAndPaste();
+            setInterval(attachTrackerAndPaste, 200);
 
             function stripMarkup(seg) {
                 let out = seg;
@@ -4385,17 +4370,33 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                     const ta = getDialogTextarea();
                     if (!ta) return;
 
+                    const act = btn.getAttribute('data-action');
+                    const val = ta.value || '';
+
+                    if (act === 'del-img') {
+                        const low = val.toLowerCase();
+                        const lastOpen = low.lastIndexOf('[img]');
+                        const lastClose = low.indexOf('[/img]', lastOpen + 5);
+                        if (lastOpen !== -1 && lastClose !== -1) {
+                            let cutStart = lastOpen;
+                            let cutEnd = lastClose + 6;
+                            if (cutStart > 0 && val[cutStart - 1] === '\n') cutStart -= 1;
+                            const nextVal = val.substring(0, cutStart) + val.substring(cutEnd);
+                            commitToStreamlit(ta, nextVal, cutStart, cutStart);
+                        }
+                        return;
+                    }
+
                     let start = (typeof ta.selectionStart === 'number') ? ta.selectionStart : savedRange.start;
                     let end = (typeof ta.selectionEnd === 'number') ? ta.selectionEnd : savedRange.end;
                     if (start === end && savedRange.end > savedRange.start) {
                         start = savedRange.start;
                         end = savedRange.end;
                     }
-                    const val = ta.value || '';
                     start = Math.max(0, Math.min(start, val.length));
                     end = Math.max(start, Math.min(end, val.length));
 
-                    if (btn.getAttribute('data-action') === 'clear') {
+                    if (act === 'clear') {
                         if (end > start) {
                             const cleaned = stripMarkup(val.substring(start, end));
                             const nextVal = val.substring(0, start) + cleaned + val.substring(end);
@@ -4419,7 +4420,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
         })();
         </script>
         """,
-        height=76,
+        height=78,
     )
 
     tw_tz_np = datetime.timezone(datetime.timedelta(hours=8))
@@ -4432,7 +4433,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
     )
     rec_input = st.text_area(
         "機台紀錄內容",
-        height=210,
+        height=195,
         placeholder=placeholder_txt,
         label_visibility="collapsed",
         key=txt_key,
@@ -4441,8 +4442,8 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
     components.html(
         r"""
         <div style="font-family:'Microsoft JhengHei',sans-serif;">
-            <div style="font-size:13px; font-weight:bold; color:#495057; margin-bottom:5px;">👁️ 表格顯示即時預覽（含換行、顏色、粗體與貼上的截圖效果；若要刪除某張貼圖，只需在上方輸入框刪掉該行 `[img]...[/img]` 即可）：</div>
-            <div id="cc_live_preview_box" style="border:1px solid #dee2e6; border-radius:6px; padding:12px 14px; background:#ffffff; line-height:1.8; font-size:14px; min-height:84px; max-height:210px; overflow-y:auto; color:#212529; word-break:break-word;"></div>
+            <div style="font-size:13px; font-weight:bold; color:#495057; margin-bottom:5px;">👁️ 表格顯示即時預覽（含換行、顏色、粗體與貼上的截圖效果；點選上方「🖼️ 移除最後貼圖」可一鍵撤銷貼圖）：</div>
+            <div id="cc_live_preview_box" style="border:1px solid #dee2e6; border-radius:6px; padding:12px 14px; background:#ffffff; line-height:1.8; font-size:14px; min-height:95px; max-height:230px; overflow-y:auto; color:#212529; word-break:break-word;"></div>
         </div>
         <script>
         (function() {
@@ -4472,7 +4473,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                     const lowUrl = urlStr.toLowerCase();
                     let repHtml = urlStr;
                     if (lowUrl.startsWith('https://') || lowUrl.startsWith('http://') || lowUrl.startsWith('data:image/')) {
-                        repHtml = "<div style='margin:6px 0;'><img src='" + urlStr + "' style='max-width:300px; max-height:175px; border-radius:6px; border:1px solid #ced4da; box-shadow:0 2px 5px rgba(0,0,0,0.08); display:inline-block;' /></div>";
+                        repHtml = "<div style='margin:6px 0;'><img src='" + urlStr + "' style='max-width:320px; max-height:190px; border-radius:6px; border:1px solid #ced4da; box-shadow:0 2px 5px rgba(0,0,0,0.08); display:inline-block;' /></div>";
                     }
                     res = res.substring(0, i1) + repHtml + res.substring(i2 + 6);
                 }
@@ -4533,7 +4534,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
         })();
         </script>
         """,
-        height=245,
+        height=265,
     )
 
     b_col1, b_col2 = st.columns([3, 1])
@@ -4989,32 +4990,31 @@ def render_tool_history_fragment(history_records):
     )
 
 # =========================================================================
-# 2.95 Upload New Wafer 步驟重新編號與「滑鼠拖曳移動 + 插入步驟」互動工具
+# 2.95 Upload New Wafer 直接內嵌式「拖曳排序 + 插入步驟 + 全欄位編輯器」
 # =========================================================================
 def _renumber_upload_route_df(df_in, auto_renumber=True):
     df = df_in.fillna("").copy().reset_index(drop=True)
-    if df.empty or not auto_renumber:
+    if df.empty:
         return df
     step_col = next((c for c in df.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
     wafer_col = next((c for c in df.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
     fco_col = next((c for c in df.columns if "check out" in str(c).lower()), "Check out Time")
 
-    if step_col not in df.columns:
-        return df
-
     has_multi_wids = (wafer_col in df.columns) and any(str(x).strip() != "" for x in df[wafer_col])
     if has_multi_wids:
         for _, grp in df.groupby(wafer_col, sort=False):
-            for seq_no, r_idx in enumerate(grp.index, start=1):
-                df.at[r_idx, step_col] = str(seq_no)
+            if auto_renumber and step_col in df.columns:
+                for seq_no, r_idx in enumerate(grp.index, start=1):
+                    df.at[r_idx, step_col] = str(seq_no)
             if fco_col in df.columns:
                 vals = [str(df.at[ri, fco_col]).strip().upper() for ri in grp.index]
                 if all(v in ["", "BANK"] for v in vals):
                     for pos_i, ri in enumerate(grp.index):
                         df.at[ri, fco_col] = "BANK" if pos_i == 0 else ""
     else:
-        for r_idx in range(len(df)):
-            df.at[r_idx, step_col] = str(r_idx + 1)
+        if auto_renumber and step_col in df.columns:
+            for r_idx in range(len(df)):
+                df.at[r_idx, step_col] = str(r_idx + 1)
         if fco_col in df.columns:
             vals = [str(df.at[ri, fco_col]).strip().upper() for ri in range(len(df))]
             if all(v in ["", "BANK"] for v in vals):
@@ -5022,12 +5022,8 @@ def _renumber_upload_route_df(df_in, auto_renumber=True):
                     df.at[ri, fco_col] = "BANK" if ri == 0 else ""
     return df
 
-@st.dialog("🖐️ 拖曳排序與插入製程步驟 (Drag & Drop + Insert Steps)", width="large")
-def show_upload_drag_insert_dialog(base_df):
-    st.caption(
-        "💡 **操作方式**：按住每列最左側 **`⠿` 把手即可上下拖曳移動步驟**；點擊任一列右側 **`+上`**、**`+下`**、**`⧉`** 或 **`✕`** 可即時在指定位置插入、複製或刪除步驟，也可直接點擊格子修改內容。完成後點擊右下角 **「✅ 套用順序與步驟至編輯表」** 即可同步！"
-    )
-
+def render_inline_upload_route_editor(base_df):
+    """直接在 Upload New Wafer 頁面渲染左圖風格之拖曳排序、插入/複製/刪除與一鍵上傳互動表格"""
     cols_all = list(base_df.columns)
     records_json = json.dumps(base_df.fillna("").to_dict(orient="records"), ensure_ascii=False)
     cols_json = json.dumps(cols_all, ensure_ascii=False)
@@ -5036,7 +5032,7 @@ def show_upload_drag_insert_dialog(base_df):
     st.markdown(
         """
         <style>
-        div[data-testid="stTextInput"]:has(input[aria-label="__upload_dnd_bridge__"]) {
+        div[data-testid="stTextInput"]:has(input[aria-label="__upload_inline_bridge__"]) {
             position: absolute !important;
             width: 1px !important;
             height: 1px !important;
@@ -5050,9 +5046,9 @@ def show_upload_drag_insert_dialog(base_df):
         unsafe_allow_html=True,
     )
     bridge_payload = st.text_input(
-        "__upload_dnd_bridge__",
+        "__upload_inline_bridge__",
         value="",
-        key=f"__upload_dnd_bridge_in_{st.session_state.upload_editor_ver}",
+        key=f"__upload_inline_bridge_in_{st.session_state.upload_editor_ver}",
         label_visibility="collapsed",
     )
 
@@ -5062,44 +5058,57 @@ def show_upload_drag_insert_dialog(base_df):
             token = str(parsed.get("token", ""))
             if token and token != st.session_state.get("upload_route_sync_token", ""):
                 st.session_state.upload_route_sync_token = token
+                act_mode = str(parsed.get("mode", "sync"))
                 new_rows = parsed.get("rows", [])
                 auto_renum = bool(parsed.get("auto_renumber", True))
                 new_df = pd.DataFrame(new_rows)
                 for c in cols_all:
                     if c not in new_df.columns:
                         new_df[c] = ""
-                new_df = new_df[cols_all].fillna("")
-                new_df = _renumber_upload_route_df(new_df, auto_renumber=auto_renum)
+                new_df = _renumber_upload_route_df(new_df[cols_all].fillna(""), auto_renumber=auto_renum)
                 st.session_state.upload_working_df = new_df
                 st.session_state.upload_editor_ver += 1
+
+                if act_mode == "submit":
+                    st.session_state.upload_direct_submit_pending = True
                 st.rerun()
         except Exception as e:
-            st.error(f"套用步驟順序失敗：{e}")
+            st.error(f"處理編輯表資料失敗：{e}")
 
-    html_dnd = f"""
+    html_editor = f"""
     <!DOCTYPE html>
     <html>
     <head>
     <meta charset="utf-8">
     <style>
         * {{ box-sizing: border-box; font-family: 'Microsoft JhengHei', sans-serif; }}
-        body {{ margin: 0; padding: 2px; background: transparent; color: #212529; }}
+        body {{ margin: 0; padding: 2px 0; background: transparent; color: #212529; }}
         .top-bar {{
             display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-            gap: 8px; padding: 8px 10px; background: #f8f9fa; border: 1px solid #dee2e6;
-            border-radius: 6px; margin-bottom: 8px;
+            gap: 8px; padding: 10px 12px; background: #f8f9fa; border: 1px solid #dee2e6;
+            border-radius: 8px; margin-bottom: 8px;
+        }}
+        .batch-bar {{
+            display: none; flex-wrap: wrap; gap: 8px; align-items: center;
+            padding: 10px 12px; background: #f1f3f5; border: 1px solid #dee2e6;
+            border-radius: 8px; margin-bottom: 8px;
+        }}
+        .batch-bar.open {{ display: flex; }}
+        .batch-in {{
+            padding: 5px 9px; border: 1px solid #ced4da; border-radius: 5px; font-size: 13px; background: #fff; width: 155px;
         }}
         .btn {{
             cursor: pointer; border: 1px solid #ced4da; background: #ffffff; color: #212529;
-            border-radius: 5px; padding: 5px 10px; font-size: 12.5px; font-weight: 600;
-            transition: all 0.12s ease;
+            border-radius: 6px; padding: 5px 11px; font-size: 12.5px; font-weight: 600;
+            transition: all 0.12s ease; white-space: nowrap;
         }}
         .btn:hover {{ background: #e9ecef; }}
-        .btn-primary {{
-            background: #0d6efd; border-color: #0d6efd; color: #ffffff;
-            padding: 8px 18px; font-size: 14px; font-weight: bold;
+        .btn-submit {{
+            width: 100%; background: #ff4b4b; border: 1px solid #ff4b4b; color: #ffffff;
+            padding: 11px 20px; font-size: 15px; font-weight: bold; border-radius: 8px;
+            cursor: pointer; margin-top: 12px; transition: background 0.15s ease;
         }}
-        .btn-primary:hover {{ background: #0b5ed7; }}
+        .btn-submit:hover {{ background: #e03131; border-color: #e03131; }}
         .btn-ins {{ background: #e7f5ff; border-color: #a5d8ff; color: #1864ab; padding: 3px 7px; font-size: 12px; }}
         .btn-ins:hover {{ background: #d0ebff; }}
         .btn-dup {{ background: #f3f0ff; border-color: #d0bfff; color: #5f3dc4; padding: 3px 7px; font-size: 12px; }}
@@ -5107,15 +5116,15 @@ def show_upload_drag_insert_dialog(base_df):
         .btn-del {{ background: #fff5f5; border-color: #ffc9c9; color: #c92a2a; padding: 3px 7px; font-size: 12px; }}
         .btn-del:hover {{ background: #ffe3e3; }}
         .tbl-scroll {{
-            max-height: 430px; overflow-y: auto; overflow-x: auto;
-            border: 1px solid #dee2e6; border-radius: 6px; background: #ffffff;
+            max-height: 520px; overflow-y: auto; overflow-x: auto;
+            border: 1px solid #dee2e6; border-radius: 8px; background: #ffffff;
         }}
-        table {{ width: 100%; min-width: 920px; border-collapse: collapse; font-size: 13px; }}
+        table {{ width: 100%; min-width: 1100px; border-collapse: collapse; font-size: 13px; }}
         thead th {{
             position: sticky; top: 0; z-index: 5; background: #f1f3f5; color: #495057;
-            padding: 8px 6px; border-bottom: 2px solid #dee2e6; text-align: left; white-space: nowrap;
+            padding: 9px 6px; border-bottom: 2px solid #dee2e6; text-align: left; white-space: nowrap;
         }}
-        tbody tr {{ border-bottom: 1px solid #e9ecef; background: #ffffff; transition: background 0.1s; }}
+        tbody tr {{ border-bottom: 1px solid #e9ecef; background: #ffffff; transition: background 0.08s; }}
         tbody tr:hover {{ background: #f8fbff; }}
         tbody tr.dragging {{ opacity: 0.45; background: #fff3bf !important; }}
         tbody tr.drop-above {{ border-top: 3px solid #0d6efd !important; }}
@@ -5123,54 +5132,74 @@ def show_upload_drag_insert_dialog(base_df):
         td {{ padding: 4px 5px; vertical-align: middle; }}
         .drag-handle {{
             cursor: grab; text-align: center; font-size: 18px; color: #868e96;
-            user-select: none; width: 34px; font-weight: bold;
+            user-select: none; width: 36px; font-weight: bold;
         }}
         .drag-handle:active {{ cursor: grabbing; color: #0d6efd; }}
         .step-badge {{
             display: inline-block; min-width: 34px; text-align: center; font-weight: bold;
-            background: #e9ecef; color: #343a40; border-radius: 4px; padding: 3px 6px; font-size: 12.5px;
+            background: #e9ecef; color: #343a40; border-radius: 5px; padding: 3px 7px; font-size: 12.5px;
         }}
         input.cell-in, select.cell-in {{
             width: 100%; border: 1px solid transparent; background: transparent;
-            padding: 4px 5px; border-radius: 4px; font-size: 13px; color: #212529;
+            padding: 5px 6px; border-radius: 4px; font-size: 13px; color: #212529;
         }}
         input.cell-in:hover, select.cell-in:hover {{ border-color: #dee2e6; background: #ffffff; }}
         input.cell-in:focus, select.cell-in:focus {{
-            outline: none; border-color: #0d6efd; background: #ffffff; box-shadow: 0 0 0 2px rgba(13,110,253,0.15);
+            outline: none; border-color: #0d6efd; background: #ffffff; box-shadow: 0 0 0 2px rgba(13,110,253,0.14);
         }}
-        .footer-bar {{
-            display: flex; justify-content: space-between; align-items: center;
-            margin-top: 10px; padding-top: 6px;
-        }}
+        .extra-col {{ display: none; }}
+        table.show-extra .extra-col {{ display: table-cell; }}
     </style>
     </head>
     <body>
         <div class="top-bar">
-            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <div style="display:flex; gap:7px; align-items:center; flex-wrap:wrap;">
                 <button type="button" class="btn" onclick="insertAt(0)">➕ 在最頂端插入第 1 站</button>
                 <button type="button" class="btn" onclick="insertAt(rowsData.length)">➕ 在最底部新增一站</button>
-                <label style="font-size:13px; display:flex; align-items:center; gap:5px; margin-left:8px; cursor:pointer; font-weight:600; color:#1864ab;">
+                <button type="button" class="btn" onclick="toggleBatchBar()">⚡ 批次填入 Wafer ID / Shuttle / 團隊</button>
+                <label style="font-size:13px; display:flex; align-items:center; gap:5px; margin-left:6px; cursor:pointer; font-weight:600; color:#1864ab;">
                     <input type="checkbox" id="auto_renum_chk" checked onchange="renderTable()">
                     自動依順序重新編號 Step (1, 2, 3...)
                 </label>
+                <label style="font-size:12.5px; display:flex; align-items:center; gap:4px; margin-left:6px; cursor:pointer; color:#495057;">
+                    <input type="checkbox" id="show_extra_chk" onchange="toggleExtraCols()">
+                    顯示進階欄位 (Shuttle / 團隊 / Target / UCL / LCL / Tech.)
+                </label>
             </div>
-            <div id="row_cnt_lbl" style="font-size:12.5px; color:#495057; font-weight:bold;"></div>
+            <div id="row_cnt_lbl" style="font-size:13px; color:#495057; font-weight:bold;"></div>
         </div>
 
-        <div class="tbl-scroll" id="scroll_box">
-            <table>
+        <div class="batch-bar" id="batch_bar">
+            <span style="font-size:12.5px; font-weight:bold; color:#495057;">整表套用：</span>
+            <input type="text" id="bf_wid" class="batch-in" placeholder="單一 Wafer ID (如 Lot11-01)">
+            <input type="text" id="bf_sh" class="batch-in" placeholder="Shuttle Name">
+            <input type="text" id="bf_pt" class="batch-in" placeholder="Product Type (Lot)">
+            <input type="text" id="bf_cu" class="batch-in" placeholder="團隊 (Customer)">
+            <input type="text" id="bf_tc" class="batch-in" style="width:95px;" placeholder="Tech.">
+            <button type="button" class="btn" style="background:#0d6efd; color:#fff; border-color:#0d6efd;" onclick="applyBatchFill()">套用至全表</button>
+        </div>
+
+        <div class="tbl-scroll">
+            <table id="main_route_tbl">
                 <thead>
                     <tr>
                         <th style="width:36px; text-align:center;">拖曳</th>
-                        <th style="width:92px;">Wafer ID</th>
-                        <th style="width:62px; text-align:center;">Step</th>
-                        <th style="width:88px;">Module</th>
-                        <th style="min-width:190px;">Step description</th>
-                        <th style="width:115px;">Process Tool</th>
-                        <th style="width:130px;">Recipe</th>
-                        <th style="width:120px;">Check point</th>
-                        <th style="width:86px;">Owner</th>
-                        <th style="width:68px;">Q Time</th>
+                        <th style="width:105px;">Wafer ID</th>
+                        <th style="width:58px; text-align:center;">Step</th>
+                        <th style="width:90px;">Module</th>
+                        <th style="min-width:210px;">Step description</th>
+                        <th style="width:120px;">Process Tool</th>
+                        <th style="width:145px;">Recipe</th>
+                        <th style="width:130px;">Check point</th>
+                        <th style="width:90px;">Owner</th>
+                        <th style="width:72px;">Q Time</th>
+                        <th class="extra-col" style="width:105px;">Shuttle</th>
+                        <th class="extra-col" style="width:105px;">團隊</th>
+                        <th class="extra-col" style="width:110px;">Product Type</th>
+                        <th class="extra-col" style="width:68px;">Target</th>
+                        <th class="extra-col" style="width:62px;">UCL</th>
+                        <th class="extra-col" style="width:62px;">LCL</th>
+                        <th class="extra-col" style="width:72px;">Tech.</th>
                         <th style="width:205px; text-align:center;">插入 / 移動 / 刪除</th>
                     </tr>
                 </thead>
@@ -5178,10 +5207,11 @@ def show_upload_drag_insert_dialog(base_df):
             </table>
         </div>
 
-        <div class="footer-bar">
-            <span style="font-size:12px; color:#6c757d;">提示：也可使用每列右側 ↑ ↓ 微調順序，或按住左側 ⠿ 直接跨多列快速拖曳。</span>
-            <button type="button" class="btn btn-primary" onclick="applyToStreamlit()">✅ 套用順序與步驟至編輯表</button>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
+            <span style="font-size:12px; color:#6c757d;">💡 按住每列最左側 <b>⠿</b> 即可跨多列上下拖曳步驟；點擊右側 <b>+上 / +下</b> 可在任意位置插入步驟，點擊格子可直接編輯文字。</span>
         </div>
+
+        <button type="button" class="btn-submit" onclick="sendToBackend('submit')">🚀 Check Upload to System (確認上傳至雲端母表)</button>
 
     <script>
     const ALL_COLS = {cols_json};
@@ -5206,16 +5236,47 @@ def show_upload_drag_insert_dialog(base_df):
     const COL_OWN = findCol(['stage owner', 'owner'], 'Stage Owner');
     const COL_QT = findCol(['q time', 'q-time'], 'Q Time');
     const COL_FCO = findCol(['check out time'], 'Check out Time');
+    const COL_SH = findCol(['shuttle name', 'shuttle'], 'Shuttle Name');
+    const COL_CU = findCol(['customer', '團隊'], 'Customer');
+    const COL_PT = findCol(['product type'], 'Product Type');
+    const COL_TGT = findCol(['target'], 'Target');
+    const COL_UCL = findCol(['ucl'], 'UCL');
+    const COL_LCL = findCol(['lcl'], 'LCL');
+    const COL_TECH = findCol(['tech.', 'tech'], 'Tech.');
+
+    window.toggleBatchBar = function() {{
+        document.getElementById('batch_bar').classList.toggle('open');
+    }};
+
+    window.toggleExtraCols = function() {{
+        const show = document.getElementById('show_extra_chk').checked;
+        document.getElementById('main_route_tbl').classList.toggle('show-extra', show);
+    }};
+
+    window.applyBatchFill = function() {{
+        const vWid = document.getElementById('bf_wid').value.trim();
+        const vSh = document.getElementById('bf_sh').value.trim();
+        const vPt = document.getElementById('bf_pt').value.trim();
+        const vCu = document.getElementById('bf_cu').value.trim();
+        const vTc = document.getElementById('bf_tc').value.trim();
+        rowsData.forEach(r => {{
+            if (vWid && COL_WID) r[COL_WID] = vWid;
+            if (vSh && COL_SH) r[COL_SH] = vSh;
+            if (vPt && COL_PT) r[COL_PT] = vPt;
+            if (vCu && COL_CU) r[COL_CU] = vCu;
+            if (vTc && COL_TECH) r[COL_TECH] = vTc;
+        }});
+        renderTable();
+    }};
 
     function makeBlankTemplateFromNeighbor(refIdx) {{
         const obj = {{}};
         ALL_COLS.forEach(c => obj[c] = '');
         const ref = rowsData[Math.max(0, Math.min(refIdx, rowsData.length - 1))];
         if (ref) {{
-            ['Wafer ID', 'Shuttle Name', 'Product Type', 'Customer', 'Tech.'].forEach(k => {{
-                if (ALL_COLS.includes(k)) obj[k] = ref[k] || '';
+            [COL_WID, COL_SH, COL_PT, COL_CU, COL_TECH].forEach(k => {{
+                if (k && ALL_COLS.includes(k)) obj[k] = ref[k] || '';
             }});
-            if (COL_WID && ref[COL_WID]) obj[COL_WID] = ref[COL_WID];
         }}
         if (COL_MOD) obj[COL_MOD] = 'ME';
         return obj;
@@ -5266,7 +5327,7 @@ def show_upload_drag_insert_dialog(base_df):
             return `
             <tr draggable="true" data-idx="${{idx}}">
                 <td class="drag-handle" title="按住上下拖曳此步驟">⠿</td>
-                <td><input class="cell-in" value="${{escAttr(r[COL_WID])}}" placeholder="(共用)" oninput="rowsData[${{idx}}][COL_WID]=this.value"></td>
+                <td><input class="cell-in" value="${{escAttr(r[COL_WID])}}" placeholder="必填 Wafer ID" oninput="rowsData[${{idx}}][COL_WID]=this.value"></td>
                 <td style="text-align:center;">${{stepCell}}</td>
                 <td><select class="cell-in" onchange="rowsData[${{idx}}][COL_MOD]=this.value">${{modOptsHtml}}</select></td>
                 <td><input class="cell-in" value="${{escAttr(r[COL_DESC])}}" placeholder="輸入站點描述..." oninput="rowsData[${{idx}}][COL_DESC]=this.value"></td>
@@ -5275,6 +5336,13 @@ def show_upload_drag_insert_dialog(base_df):
                 <td><input class="cell-in" value="${{escAttr(r[COL_CP])}}" oninput="rowsData[${{idx}}][COL_CP]=this.value"></td>
                 <td><input class="cell-in" value="${{escAttr(r[COL_OWN])}}" oninput="rowsData[${{idx}}][COL_OWN]=this.value"></td>
                 <td><input class="cell-in" value="${{escAttr(r[COL_QT])}}" oninput="rowsData[${{idx}}][COL_QT]=this.value"></td>
+                <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_SH])}}" oninput="rowsData[${{idx}}][COL_SH]=this.value"></td>
+                <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_CU])}}" oninput="rowsData[${{idx}}][COL_CU]=this.value"></td>
+                <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_PT])}}" oninput="rowsData[${{idx}}][COL_PT]=this.value"></td>
+                <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_TGT])}}" oninput="rowsData[${{idx}}][COL_TGT]=this.value"></td>
+                <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_UCL])}}" oninput="rowsData[${{idx}}][COL_UCL]=this.value"></td>
+                <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_LCL])}}" oninput="rowsData[${{idx}}][COL_LCL]=this.value"></td>
+                <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_TECH])}}" oninput="rowsData[${{idx}}][COL_TECH]=this.value"></td>
                 <td style="white-space:nowrap; text-align:center;">
                     <button type="button" class="btn btn-ins" title="在此列上方插入新步驟" onclick="insertAt(${{idx}})">+上</button>
                     <button type="button" class="btn btn-ins" title="在此列下方插入新步驟" onclick="insertAt(${{idx + 1}})">+下</button>
@@ -5376,28 +5444,34 @@ def show_upload_drag_insert_dialog(base_df):
         renderTable();
     }};
 
-    window.applyToStreamlit = function() {{
+    window.sendToBackend = function(modeStr) {{
         const autoRenum = document.getElementById('auto_renum_chk').checked;
         const previewSteps = computePreviewSteps();
         if (autoRenum) {{
             rowsData.forEach((r, i) => {{ r[COL_STEP] = previewSteps[i]; }});
         }}
+        if (modeStr === 'submit') {{
+            const hasEmptyWid = rowsData.some(r => String(r[COL_WID] || '').trim() === '');
+            if (hasEmptyWid) {{
+                alert('⚠️ 偵測到尚有空白的 Wafer ID！請先在上方「⚡ 批次填入」或表格第一欄填妥 Wafer ID 後再上傳。');
+                document.getElementById('batch_bar').classList.add('open');
+                document.getElementById('bf_wid').focus();
+                return;
+            }}
+        }}
         const payloadStr = JSON.stringify({{
-            token: 'sync_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+            token: 'inline_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+            mode: modeStr,
             auto_renumber: autoRenum,
             rows: rowsData
         }});
         const pWin = window.parent;
         const pDoc = pWin.document;
-        const bridgeIn = pDoc.querySelector('input[aria-label="__upload_dnd_bridge__"]');
-        if (!bridgeIn) {{
-            alert('找不到同步橋接元件，請關閉視窗後再試一次。');
-            return;
-        }}
+        const bridgeIn = pDoc.querySelector('input[aria-label="__upload_inline_bridge__"]');
+        if (!bridgeIn) return;
         const prev = bridgeIn.value;
         const proto = pWin.HTMLInputElement ? pWin.HTMLInputElement.prototype : HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-        setter.call(bridgeIn, payloadStr);
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(bridgeIn, payloadStr);
         if (bridgeIn._valueTracker) {{
             bridgeIn._valueTracker.setValue(prev);
         }}
@@ -5415,7 +5489,7 @@ def show_upload_drag_insert_dialog(base_df):
     </body>
     </html>
     """
-    components.html(html_dnd, height=540, scrolling=False)
+    components.html(html_editor, height=690, scrolling=False)
 
 # =========================================================================
 # 3. 八大分頁籤主畫面
@@ -6004,157 +6078,40 @@ with all_tabs[2]:
                 except Exception as e:
                     st.error(f"Failed to parse file: {str(e)}")
 
+    if st.session_state.get("upload_direct_submit_pending") and st.session_state.upload_working_df is not None:
+        st.session_state.upload_direct_submit_pending = False
+        final_submit_df = st.session_state.upload_working_df.fillna("").copy()
+        upload_wafer_col = next((c for c in final_submit_df.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+        if upload_wafer_col in final_submit_df.columns and any(str(w).strip() == "" for w in final_submit_df[upload_wafer_col]):
+            st.error("⚠️ 偵測到尚有空白的 `Wafer ID`！請先填妥 Wafer ID 後再上傳。")
+        else:
+            upload_fco_col = next((c for c in final_submit_df.columns if "check out" in str(c).lower()), "Check out Time")
+            if upload_wafer_col in final_submit_df.columns and upload_fco_col in final_submit_df.columns:
+                for _, grp in final_submit_df.groupby(upload_wafer_col, sort=False):
+                    if not grp.empty and str(final_submit_df.at[grp.index[0], upload_fco_col]).strip() == "":
+                        final_submit_df.at[grp.index[0], upload_fco_col] = "BANK"
+
+            with st.spinner("Uploading to Cloud Route Template..."):
+                payload = {"action": "bulk_upload", "data": final_submit_df.to_dict(orient="records")}
+                try:
+                    res = requests.post(MY_ORGANIZATION_GAS_URL, json=payload, timeout=300)
+                    if res.status_code == 200 and "Success" in res.text:
+                        st.success("✅ Successfully uploaded to the system!")
+                        st.session_state.upload_working_df = None
+                        st.session_state.last_uploaded_file_sig = None
+                        st.session_state.upload_editor_ver += 1
+                        time.sleep(1.5)
+                        st.cache_data.clear()
+                        st.rerun()
+                    else:
+                        st.error(f"Upload failed: {res.text}")
+                except Exception as e:
+                    st.error(f"Network error: {e}")
+
     if st.session_state.upload_working_df is not None:
         st.markdown("---")
-        hd_u1, hd_u2, hd_u3 = st.columns([3.2, 1.5, 1.1], vertical_alignment="center")
-        with hd_u1:
-            st.markdown("**2. 預覽與編輯上傳內容（支援滑鼠拖曳排序、任意位置插入步驟與雙擊儲存格編輯）**")
-        curr_work_df = st.session_state.upload_working_df
-
-        with st.expander("⚡ 批次填入 / 覆寫欄位值 (Batch Fill Tool)", expanded=False):
-            bf1, bf2, bf3, bf4, bf5 = st.columns([1.4, 1.4, 1.4, 1.4, 1.0], vertical_alignment="bottom")
-            with bf1:
-                bf_wid = st.text_input("整表套用單一 Wafer ID", key="bf_wid_in")
-            with bf2:
-                bf_sh = st.text_input("整表套用 Shuttle Name", key="bf_sh_in")
-            with bf3:
-                bf_pt = st.text_input("整表套用 Product Type (Lot)", key="bf_pt_in")
-            with bf4:
-                bf_cu = st.text_input("整表套用 團隊 (Customer)", key="bf_cu_in")
-            with bf5:
-                if st.button("套用至下方表格", use_container_width=True):
-                    updated_df = curr_work_df.copy()
-                    if bf_wid.strip() and "Wafer ID" in updated_df.columns:
-                        updated_df["Wafer ID"] = bf_wid.strip()
-                    if bf_sh.strip() and "Shuttle Name" in updated_df.columns:
-                        updated_df["Shuttle Name"] = bf_sh.strip()
-                    if bf_pt.strip() and "Product Type" in updated_df.columns:
-                        updated_df["Product Type"] = bf_pt.strip()
-                    if bf_cu.strip() and "Customer" in updated_df.columns:
-                        updated_df["Customer"] = bf_cu.strip()
-                    st.session_state.upload_working_df = updated_df
-                    st.session_state.upload_editor_ver += 1
-                    st.rerun()
-
-        with st.expander("➕ 快速插入新步驟 (Quick Insert Step at Any Position)", expanded=False):
-            step_col_q = next((c for c in curr_work_df.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-            desc_col_q = next((c for c in curr_work_df.columns if "description" in str(c).lower()), "Step description")
-            mod_col_q = next((c for c in curr_work_df.columns if "module" in str(c).lower()), "Module")
-            tool_col_q = next((c for c in curr_work_df.columns if "tool" in str(c).lower()), "Process Tool")
-            rec_col_q = next((c for c in curr_work_df.columns if "recipe" in str(c).lower()), "Recipe")
-            cp_col_q = next((c for c in curr_work_df.columns if "check point" in str(c).lower()), "Check point")
-            own_col_q = next((c for c in curr_work_df.columns if "owner" in str(c).lower()), "Stage Owner")
-            wid_col_q = next((c for c in curr_work_df.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-
-            row_labels_q = [
-                f"第 {ri + 1} 列 ｜ {str(curr_work_df.iloc[ri].get(wid_col_q, '')).strip() or '(共用)'} - Step {curr_work_df.iloc[ri].get(step_col_q, '')}: {curr_work_df.iloc[ri].get(desc_col_q, '')}"
-                for ri in range(len(curr_work_df))
-            ]
-
-            qi_c1, qi_c2, qi_c3 = st.columns([2.4, 1.3, 1.3], vertical_alignment="bottom")
-            with qi_c1:
-                anchor_idx = st.selectbox(
-                    "基準步驟位置",
-                    options=list(range(len(row_labels_q))) if row_labels_q else [0],
-                    format_func=lambda i: row_labels_q[i] if i < len(row_labels_q) else "",
-                    key="qi_anchor_idx",
-                )
-            with qi_c2:
-                ins_pos_mode = st.selectbox("插入方向", ["在此步驟「下方」插入", "在此步驟「上方」插入"], key="qi_pos_mode")
-            with qi_c3:
-                ins_auto_renum = st.checkbox("插入後自動重編 Step", value=True, key="qi_auto_renum")
-
-            qi_f1, qi_f2, qi_f3, qi_f4, qi_f5, qi_f6 = st.columns([0.9, 1.8, 1.2, 1.2, 1.2, 1.0], vertical_alignment="bottom")
-            with qi_f1:
-                new_mod_v = st.selectbox("Module", options=CASE_CENTER_MODULES, index=8, key="qi_mod_v")
-            with qi_f2:
-                new_desc_v = st.text_input("Step description", placeholder="例如: Wafer Check", key="qi_desc_v")
-            with qi_f3:
-                new_tool_v = st.text_input("Process Tool", placeholder="例如: OM", key="qi_tool_v")
-            with qi_f4:
-                new_rec_v = st.text_input("Recipe", key="qi_rec_v")
-            with qi_f5:
-                new_cp_v = st.text_input("Check point", key="qi_cp_v")
-            with qi_f6:
-                new_own_v = st.text_input("Stage Owner", key="qi_own_v")
-
-            if st.button("➕ 插入此新步驟至表格", use_container_width=True, key="qi_do_insert_btn"):
-                work_cp = curr_work_df.copy().reset_index(drop=True)
-                ref_row = work_cp.iloc[anchor_idx] if len(work_cp) > 0 else pd.Series(dtype=str)
-                blank_dict = {c: "" for c in work_cp.columns}
-                for meta_k in ["Wafer ID", "Shuttle Name", "Product Type", "Customer", "Tech."]:
-                    if meta_k in blank_dict and meta_k in ref_row:
-                        blank_dict[meta_k] = str(ref_row.get(meta_k, ""))
-                if wid_col_q in blank_dict and wid_col_q in ref_row:
-                    blank_dict[wid_col_q] = str(ref_row.get(wid_col_q, ""))
-                if mod_col_q in blank_dict:
-                    blank_dict[mod_col_q] = new_mod_v
-                if desc_col_q in blank_dict:
-                    blank_dict[desc_col_q] = new_desc_v.strip()
-                if tool_col_q in blank_dict:
-                    blank_dict[tool_col_q] = new_tool_v.strip()
-                if rec_col_q in blank_dict:
-                    blank_dict[rec_col_q] = new_rec_v.strip()
-                if cp_col_q in blank_dict:
-                    blank_dict[cp_col_q] = new_cp_v.strip()
-                if own_col_q in blank_dict:
-                    blank_dict[own_col_q] = new_own_v.strip()
-
-                ins_at = anchor_idx if "上方" in ins_pos_mode else (anchor_idx + 1)
-                top_part = work_cp.iloc[:ins_at]
-                bot_part = work_cp.iloc[ins_at:]
-                merged_df = pd.concat([top_part, pd.DataFrame([blank_dict]), bot_part], ignore_index=True)
-                merged_df = _renumber_upload_route_df(merged_df, auto_renumber=ins_auto_renum)
-                st.session_state.upload_working_df = merged_df
-                st.session_state.upload_editor_ver += 1
-                st.rerun()
-
-        edited_df = st.data_editor(
-            curr_work_df,
-            use_container_width=True,
-            height=480,
-            num_rows="dynamic",
-            key=f"wafer_upload_editor_{st.session_state.upload_editor_ver}"
-        )
-
-        with hd_u2:
-            if st.button("🖐️ 拖曳移動 & 插入步驟", type="primary", use_container_width=True, key="open_upload_dnd_btn"):
-                st.session_state.upload_working_df = edited_df.fillna("").copy().reset_index(drop=True)
-                show_upload_drag_insert_dialog(st.session_state.upload_working_df)
-        with hd_u3:
-            if st.button("🔢 重新編號 Step", use_container_width=True, key="renum_upload_steps_btn"):
-                st.session_state.upload_working_df = _renumber_upload_route_df(edited_df, auto_renumber=True)
-                st.session_state.upload_editor_ver += 1
-                st.rerun()
-
-        if st.button("Check Upload to System", type="primary", use_container_width=True):
-            upload_wafer_col = next((c for c in edited_df.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-            if upload_wafer_col in edited_df.columns and any(str(w).strip() == "" for w in edited_df[upload_wafer_col]):
-                st.error("⚠️ 偵測到尚有空白的 `Wafer ID`！請先於表格（或上方批次填入工具）填妥 Wafer ID 後再上傳。")
-            else:
-                final_submit_df = edited_df.fillna("").copy()
-                upload_fco_col = next((c for c in final_submit_df.columns if "check out" in str(c).lower()), "Check out Time")
-                if upload_wafer_col in final_submit_df.columns and upload_fco_col in final_submit_df.columns:
-                    for _, grp in final_submit_df.groupby(upload_wafer_col, sort=False):
-                        if not grp.empty and str(final_submit_df.at[grp.index[0], upload_fco_col]).strip() == "":
-                            final_submit_df.at[grp.index[0], upload_fco_col] = "BANK"
-
-                with st.spinner("Uploading..."):
-                    payload = {"action": "bulk_upload", "data": final_submit_df.to_dict(orient="records")}
-                    try:
-                        res = requests.post(MY_ORGANIZATION_GAS_URL, json=payload, timeout=300)
-                        if res.status_code == 200 and "Success" in res.text:
-                            st.success("Successfully uploaded to the system.")
-                            st.session_state.upload_working_df = None
-                            st.session_state.last_uploaded_file_sig = None
-                            st.session_state.upload_editor_ver += 1
-                            time.sleep(1.5)
-                            st.cache_data.clear()
-                            st.rerun()
-                        else:
-                            st.error(f"Upload failed: {res.text}")
-                    except Exception as e:
-                        st.error(f"Network error: {e}")
+        st.markdown("**2. 預覽與編輯上傳內容（直接按住左側 `⠿` 上下拖曳移動步驟、點擊右側 `+上` / `+下` 插入步驟，或直接點擊儲存格修改）**")
+        render_inline_upload_route_editor(st.session_state.upload_working_df)
 
 # =========================================================================
 # 📦 頁籤 4: Bank Wafers
@@ -6892,17 +6849,18 @@ with all_tabs[6]:
         tw_tz_cc = datetime.timezone(datetime.timedelta(hours=8))
         now_cc_str = datetime.datetime.now(tw_tz_cc).strftime("%Y-%m-%d %H:%M:%S")
 
-        payload_cc = {
-            "action": "update_tool_case",
-            "module": ca["module"],
-            "tool_id": ca["tool_id"],
-            "tool_name": ca["tool_name"],
-            "had_downtime": ca["had_downtime"],
-            "downtime_hours": ca["downtime_hours"],
-            "tool_record": ca["tool_record"],
-            "updated_at": now_cc_str,
-        }
-        with st.spinner(f"正在儲存 `{ca['tool_id']}` 機況至雲端試算表..."):
+        with st.spinner(f"正在處理 `{ca['tool_id']}` 機況與貼圖並儲存至雲端試算表..."):
+            resolved_record = _resolve_pasted_images_before_save(ca["tool_record"])
+            payload_cc = {
+                "action": "update_tool_case",
+                "module": ca["module"],
+                "tool_id": ca["tool_id"],
+                "tool_name": ca["tool_name"],
+                "had_downtime": ca["had_downtime"],
+                "downtime_hours": ca["downtime_hours"],
+                "tool_record": resolved_record,
+                "updated_at": now_cc_str,
+            }
             try:
                 res_cc = requests.post(MY_ORGANIZATION_GAS_URL, json=payload_cc, timeout=30)
                 if res_cc.status_code == 200 and "Success" in res_cc.text:
