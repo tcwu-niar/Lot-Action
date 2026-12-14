@@ -2369,7 +2369,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             if not tk:
                 continue
             hd = str(cr.get(down_c, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
-            rc_txt = " / ".join([ln.strip() for ln in str(cr.get(rec_c, "")).splitlines() if ln.strip()])
+            clean_rc = strip_case_rich_tags(cr.get(rec_c, ""))
+            rc_txt = " / ".join([ln.strip() for ln in clean_rc.splitlines() if ln.strip()])
             case_down_map[tk] = {"had_downtime": hd, "note": rc_txt}
 
     log_hold_map = build_log_hold_note_map(df_logs) if (df_logs is not None and not df_logs.empty) else {}
@@ -4022,6 +4023,53 @@ def _format_hours_str(val):
     except Exception:
         return s
 
+CASE_COLOR_MAP = {
+    "red": ("🔴 紅字", "#d93025"),
+    "blue": ("🔵 藍字", "#0d6efd"),
+    "green": ("🟢 綠字", "#198754"),
+    "orange": ("🟠 橘字", "#e65100"),
+    "purple": ("🟣 紫字", "#8e24aa"),
+    "bg-yellow": ("🟨 黃底高亮", "BG:#fff3cd;FG:#664d03"),
+    "bg-red": ("🟥 紅底警示", "BG:#ffe3e3;FG:#c92a2a"),
+}
+
+def strip_case_rich_tags(raw_text):
+    """供 PPT 週報匯出或純文字摘要使用：自動移除顏色與粗體標記，保留乾淨純文字"""
+    s = str(raw_text or "")
+    for _ in range(3):
+        s = re.sub(r"\*\*(.+?)\*\*", r"\1", s, flags=re.DOTALL)
+        s = re.sub(r"\[b\](.+?)\[/b\]", r"\1", s, flags=re.DOTALL | re.IGNORECASE)
+        s = re.sub(
+            r"\[(red|blue|green|orange|purple|bg-yellow|bg-red)\](.+?)\[/\1\]",
+            r"\2",
+            s,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+    return s
+
+def render_case_rich_html(raw_text):
+    """將機台紀錄中的換行、**粗體** 與 [red]...[/red] 等顏色標記安全轉為多行 HTML"""
+    s = html_lib.escape(str(raw_text or "").strip())
+    if not s:
+        return "<span style='color:#adb5bd;'>—</span>"
+
+    for _ in range(3):
+        s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s, flags=re.DOTALL)
+        s = re.sub(r"\[b\](.+?)\[/b\]", r"<b>\1</b>", s, flags=re.DOTALL | re.IGNORECASE)
+        for tag_k, (_, style_v) in CASE_COLOR_MAP.items():
+            if style_v.startswith("BG:"):
+                parts = dict(item.split(":") for item in style_v.split(";"))
+                css_str = (
+                    f"background-color:{parts['BG']}; color:{parts['FG']}; "
+                    f"padding:1px 6px; border-radius:4px; font-weight:600;"
+                )
+            else:
+                css_str = f"color:{style_v};"
+            pattern = rf"\[{re.escape(tag_k)}\](.+?)\[/{re.escape(tag_k)}\]"
+            s = re.sub(pattern, rf"<span style='{css_str}'>\1</span>", s, flags=re.DOTALL | re.IGNORECASE)
+
+    return s.replace("\n", "<br>")
+
 @make_auto_dismiss_dialog("📝 機台紀錄 NotePad (Tool Status & Log)", width="large")
 def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr_case_info):
     st.markdown(
@@ -4066,24 +4114,150 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
             key=f"cc_down_hrs_{tool_id}",
         )
 
-    st.markdown("**📋 機台紀錄 NotePad (可隨時新增、修改機況與維修進度，資料永久儲存於雲端後台)**")
+    st.markdown("**📋 機台紀錄 NotePad（Enter 換行即獨立成行；可反白下方文字後點選按鈕套用顏色與粗體）**")
+    txt_key = f"cc_notepad_txt_{tool_id}"
+    if txt_key not in st.session_state:
+        st.session_state[txt_key] = str(curr_case_info.get("tool_record", "")).strip()
+
+    components.html(
+        """
+        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-family:'Microsoft JhengHei',sans-serif; padding:2px 0;">
+            <span style="font-size:12.5px; color:#495057; font-weight:bold;">標示樣式：</span>
+            <button type="button" onclick="wrapSel('**','**','粗體文字')" style="cursor:pointer; padding:4px 11px; border:1px solid #adb5bd; border-radius:5px; background:#f8f9fa; color:#212529; font-weight:900; font-size:13px;">B 粗體</button>
+            <button type="button" onclick="wrapSel('[red]','[/red]','紅字重點')" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#fff5f5; color:#d93025; font-weight:bold; font-size:13px;">🔴 紅字</button>
+            <button type="button" onclick="wrapSel('[blue]','[/blue]','藍字進度')" style="cursor:pointer; padding:4px 10px; border:1px solid #b6d4fe; border-radius:5px; background:#e7f1ff; color:#0d6efd; font-weight:bold; font-size:13px;">🔵 藍字</button>
+            <button type="button" onclick="wrapSel('[green]','[/green]','綠字復歸')" style="cursor:pointer; padding:4px 10px; border:1px solid #badbcc; border-radius:5px; background:#d1e7dd; color:#198754; font-weight:bold; font-size:13px;">🟢 綠字</button>
+            <button type="button" onclick="wrapSel('[orange]','[/orange]','橘字注意')" style="cursor:pointer; padding:4px 10px; border:1px solid #ffe69c; border-radius:5px; background:#fff3cd; color:#e65100; font-weight:bold; font-size:13px;">🟠 橘字</button>
+            <button type="button" onclick="wrapSel('[purple]','[/purple]','紫字標記')" style="cursor:pointer; padding:4px 10px; border:1px solid #e2d9f3; border-radius:5px; background:#f3f0ff; color:#8e24aa; font-weight:bold; font-size:13px;">🟣 紫字</button>
+            <button type="button" onclick="wrapSel('[bg-yellow]','[/bg-yellow]','黃底高亮')" style="cursor:pointer; padding:4px 10px; border:1px solid #ffecb5; border-radius:5px; background:#fff3cd; color:#664d03; font-weight:bold; font-size:13px;">🟨 黃底</button>
+            <button type="button" onclick="wrapSel('[bg-red]','[/bg-red]','紅底警示')" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#ffe3e3; color:#c92a2a; font-weight:bold; font-size:13px;">🟥 紅底</button>
+            <button type="button" onclick="clearTags()" style="cursor:pointer; padding:4px 10px; border:1px solid #dee2e6; border-radius:5px; background:#ffffff; color:#6c757d; font-size:12.5px;">🧹 清除選取樣式</button>
+        </div>
+        <script>
+        (function() {
+            function getDialogTextarea() {
+                const pDoc = window.parent.document;
+                const dlg = pDoc.querySelector('div[role="dialog"]');
+                return dlg ? dlg.querySelector('textarea') : null;
+            }
+            function commitToStreamlitTextarea(ta, nextVal, selStart, selEnd) {
+                const lastVal = ta.value;
+                const nativeSetter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
+                nativeSetter.call(ta, nextVal);
+                if (ta._valueTracker) {
+                    ta._valueTracker.setValue(lastVal);
+                }
+                ta.dispatchEvent(new Event('input', { bubbles: true }));
+                ta.dispatchEvent(new Event('change', { bubbles: true }));
+                ta.focus();
+                ta.setSelectionRange(selStart, selEnd);
+                if (window.__updateCcLivePreview) {
+                    window.__updateCcLivePreview(nextVal);
+                }
+            }
+            window.wrapSel = function(openTag, closeTag, sampleTxt) {
+                const ta = getDialogTextarea();
+                if (!ta) return;
+                const start = ta.selectionStart;
+                const end = ta.selectionEnd;
+                const val = ta.value;
+                const selected = (end > start) ? val.substring(start, end) : sampleTxt;
+                const rep = openTag + selected + closeTag;
+                const nextVal = val.substring(0, start) + rep + val.substring(end);
+                commitToStreamlitTextarea(ta, nextVal, start + openTag.length, start + openTag.length + selected.length);
+            };
+            window.clearTags = function() {
+                const ta = getDialogTextarea();
+                if (!ta) return;
+                const start = ta.selectionStart;
+                const end = ta.selectionEnd;
+                if (end <= start) return;
+                const val = ta.value;
+                let seg = val.substring(start, end);
+                for (let i = 0; i < 3; i++) {
+                    seg = seg.replace(/\*\*(.+?)\*\*/gs, '$1')
+                             .replace(/\[b\](.+?)\[\/b\]/gis, '$1')
+                             .replace(/\[(red|blue|green|orange|purple|bg-yellow|bg-red)\](.+?)\[\/\1\]/gis, '$2');
+                }
+                const nextVal = val.substring(0, start) + seg + val.substring(end);
+                commitToStreamlitTextarea(ta, nextVal, start, start + seg.length);
+            };
+        })();
+        </script>
+        """,
+        height=44,
+    )
+
     tw_tz_np = datetime.timezone(datetime.timedelta(hours=8))
     now_stamp = datetime.datetime.now(tw_tz_np).strftime("%m/%d %H:%M")
-
-    curr_rec_text = str(curr_case_info.get("tool_record", "")).strip()
     placeholder_txt = (
-        f"請在此輸入機況紀錄...\n"
+        f"每筆紀錄按 Enter 換行即會在表格獨立成行顯示...\n"
         f"範例：\n"
-        f"[{now_stamp}] Chamber clean 完成，恢復正常 Run 貨。\n"
-        f"[{now_stamp}] RF generator 異常報修廠商，預計停機 8hr。"
+        f"[{now_stamp}] **[green]Power Cycle done，機台復歸正常[/green]**\n"
+        f"[{now_stamp}] [red]**RF generator 異常報修廠商**[/red]，預計停機 8hr。"
     )
     rec_input = st.text_area(
         "機台紀錄內容",
-        value=curr_rec_text,
-        height=230,
+        height=240,
         placeholder=placeholder_txt,
         label_visibility="collapsed",
-        key=f"cc_notepad_txt_{tool_id}",
+        key=txt_key,
+    )
+
+    # 即時富文本預覽區 (打字或點選顏色/粗體按鈕皆可 0 延遲即時同步顯示效果)
+    components.html(
+        f"""
+        <div style="font-family:'Microsoft JhengHei',sans-serif;">
+            <div style="font-size:13px; font-weight:bold; color:#495057; margin-bottom:5px;">👁️ 表格顯示即時預覽（儲存後於表格呈現之換行、顏色與粗體效果）：</div>
+            <div id="cc_live_preview_box" style="border:1px solid #dee2e6; border-radius:6px; padding:12px 14px; background:#ffffff; line-height:1.8; font-size:14px; min-height:84px; max-height:165px; overflow-y:auto; color:#212529; word-break:break-word;"></div>
+        </div>
+        <script>
+        (function() {{
+            const colorMap = {{
+                'red': 'color:#d93025;',
+                'blue': 'color:#0d6efd;',
+                'green': 'color:#198754;',
+                'orange': 'color:#e65100;',
+                'purple': 'color:#8e24aa;',
+                'bg-yellow': 'background-color:#fff3cd; color:#664d03; padding:1px 6px; border-radius:4px; font-weight:600;',
+                'bg-red': 'background-color:#ffe3e3; color:#c92a2a; padding:1px 6px; border-radius:4px; font-weight:600;'
+            }};
+            function escHtml(str) {{
+                return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            }}
+            function renderRich(raw) {{
+                let s = escHtml((raw || '').trim());
+                if (!s) return "<span style='color:#adb5bd;'>—</span>";
+                for (let i = 0; i < 3; i++) {{
+                    s = s.replace(/\*\*(.+?)\*\*/gs, '<b>$1</b>');
+                    s = s.replace(/\[b\](.+?)\[\/b\]/gis, '<b>$1</b>');
+                    for (const [k, css] of Object.entries(colorMap)) {{
+                        const re = new RegExp('\\[' + k + '\\](.+?)\\[\\/' + k + '\\]', 'gis');
+                        s = s.replace(re, "<span style='" + css + "'>$1</span>");
+                    }}
+                }}
+                return s.replace(/\n/g, '<br>');
+            }}
+            const box = document.getElementById('cc_live_preview_box');
+            function syncFromTa() {{
+                const pDoc = window.parent.document;
+                const dlg = pDoc.querySelector('div[role="dialog"]');
+                const ta = dlg ? dlg.querySelector('textarea') : null;
+                if (ta && box) {{
+                    box.innerHTML = renderRich(ta.value);
+                    if (!ta.__ccPreviewBound) {{
+                        ta.__ccPreviewBound = true;
+                        ta.addEventListener('input', () => {{ box.innerHTML = renderRich(ta.value); }});
+                        ta.addEventListener('change', () => {{ box.innerHTML = renderRich(ta.value); }});
+                    }}
+                }}
+            }}
+            syncFromTa();
+            setInterval(syncFromTa, 250);
+        }})();
+        </script>
+        """,
+        height=205,
     )
 
     b_col1, b_col2 = st.columns([3, 1])
@@ -4098,6 +4272,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                 "downtime_hours": _format_hours_str(down_hrs if had_down else 0),
                 "tool_record": rec_input.strip(),
             }
+            st.session_state.pop(txt_key, None)
             st.rerun()
     with b_col2:
         if st.button("🧹 清空本週停機標記", use_container_width=True):
@@ -4110,6 +4285,7 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, wip_wafers_info, curr
                 "downtime_hours": "0",
                 "tool_record": rec_input.strip(),
             }
+            st.session_state.pop(txt_key, None)
             st.rerun()
 
 @optional_fragment
@@ -4184,57 +4360,195 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
     active_mod = st.session_state.case_selected_module
     st.markdown("---")
     st.markdown(
-        f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 6px;'>"
+        f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
         f"🛠️ <span style='color: #0d6efd;'>{html_lib.escape(active_mod)}</span> 機台明細與機況紀錄 "
         f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-        f"（點擊任一機台列即可彈出 NotePad 視窗更新停機時數與機台紀錄）</span></div>",
+        f"（點擊下方任一機台列或快速編輯按鈕，即可彈出 NotePad 視窗更新停機時數、換行紀錄與顏色粗體標示）</span></div>",
         unsafe_allow_html=True,
     )
 
     sub_tools = tool_detail_map.get(active_mod, [])
-    df_sub_tools = pd.DataFrame(sub_tools)
-    down_flags = [bool(x.get("_had_down", False)) for x in sub_tools]
 
-    display_tools_df = df_sub_tools[["Module", "Tool ID", "Tool Name", "WIP", "機台紀錄"]]
+    if sub_tools:
+        # 上方快速編輯機台按鈕列 (同時供表格列點擊自動連動觸發)
+        btn_cols = st.columns(len(sub_tools), gap="small")
+        clicked_tool_item = None
+        for b_idx, t_item in enumerate(sub_tools):
+            tid_b = t_item["Tool ID"]
+            tname_b = t_item["Tool Name"]
+            btn_lbl = f"📝 {tid_b} ({tname_b})"
+            with btn_cols[b_idx]:
+                if st.button(
+                    btn_lbl,
+                    key=f"cc_open_np_{active_mod}_{tid_b}_{st.session_state.case_tool_table_ver}",
+                    use_container_width=True,
+                ):
+                    clicked_tool_item = t_item
 
-    def _style_tool_rows(row):
-        if down_flags[row.name]:
-            return ["background-color: #fff5f5; color: #c92a2a; font-weight: bold;"] * len(row)
-        return [""] * len(row)
+        # 組裝高列高、支援自動換行、顏色與粗體渲染之原生 HTML 機台明細表格
+        table_parts = [
+            """
+            <style>
+            .cc-detail-wrap {
+                width: 100%;
+                overflow-x: auto;
+                margin-top: 6px;
+                border-radius: 8px;
+                border: 1px solid #dee2e6;
+                background: #ffffff;
+            }
+            table.cc-detail-table {
+                width: 100%;
+                min-width: 820px;
+                border-collapse: collapse;
+                font-family: 'Microsoft JhengHei', sans-serif;
+                font-size: 14px;
+                color: #212529;
+            }
+            table.cc-detail-table thead th {
+                background-color: #f8f9fa;
+                color: #495057;
+                font-weight: bold;
+                font-size: 13.5px;
+                padding: 11px 14px;
+                border-bottom: 1px solid #dee2e6;
+                border-right: 1px solid #eef0f2;
+                text-align: left;
+                white-space: nowrap;
+            }
+            table.cc-detail-table thead th:last-child {
+                border-right: none;
+            }
+            table.cc-detail-table tbody tr {
+                border-bottom: 1px solid #dee2e6;
+                cursor: pointer;
+                transition: background-color 0.12s ease;
+            }
+            table.cc-detail-table tbody tr:last-child {
+                border-bottom: none;
+            }
+            table.cc-detail-table tbody tr:hover {
+                background-color: #f1f7ff !important;
+            }
+            table.cc-detail-table tbody tr.cc-tr-down {
+                background-color: #fff8f8;
+            }
+            table.cc-detail-table tbody tr.cc-tr-down:hover {
+                background-color: #ffecec !important;
+            }
+            table.cc-detail-table tbody td {
+                padding: 16px 14px;
+                height: 150px;
+                vertical-align: top;
+                border-right: 1px solid #eef0f2;
+                line-height: 1.8;
+            }
+            table.cc-detail-table tbody td:last-child {
+                border-right: none;
+            }
+            .cc-td-box {
+                min-height: 120px;
+                word-break: break-word;
+            }
+            </style>
+            <div class="cc-detail-wrap">
+            <table class="cc-detail-table">
+                <thead>
+                    <tr>
+                        <th style="width: 8%; text-align: center;">Module</th>
+                        <th style="width: 12%;">Tool ID</th>
+                        <th style="width: 15%;">Tool Name</th>
+                        <th style="width: 7%; text-align: center;">WIP</th>
+                        <th style="width: 58%;">機台紀錄</th>
+                    </tr>
+                </thead>
+                <tbody>
+            """
+        ]
 
-    styled_tools_df = display_tools_df.style.apply(_style_tool_rows, axis=1)
-    tool_table_key = f"case_tool_df_{active_mod}_{st.session_state.case_tool_table_ver}"
-    tool_h = max(len(display_tools_df) * 38 + 42, 150)
+        for t_item in sub_tools:
+            tid_c = t_item["Tool ID"]
+            tname_c = t_item["Tool Name"]
+            wip_c = int(t_item.get("WIP", 0))
+            had_d = bool(t_item.get("_had_down", False))
+            hrs_s = str(t_item.get("_down_hrs", "0"))
+            raw_rec = str(t_item.get("_raw_record", ""))
 
-    tool_sel = st.dataframe(
-        styled_tools_df,
-        use_container_width=True,
-        hide_index=True,
-        height=tool_h,
-        on_select="rerun",
-        selection_mode="single-row",
-        key=tool_table_key,
-        column_config={
-            "Module": st.column_config.TextColumn("Module", width="small"),
-            "Tool ID": st.column_config.TextColumn("Tool ID", width="medium"),
-            "Tool Name": st.column_config.TextColumn("Tool Name", width="medium"),
-            "WIP": st.column_config.NumberColumn("WIP", format="%d", width="small"),
-            "機台紀錄": st.column_config.TextColumn("機台紀錄", width="large"),
-        },
-    )
+            tr_cls = "cc-clickable-tr cc-tr-down" if had_d else "cc-clickable-tr"
+            main_txt_style = "color:#c92a2a; font-weight:bold;" if had_d else "color:#212529;"
+            wip_style = "color:#0d6efd; font-weight:bold; font-size:15px;" if wip_c > 0 else "color:#6c757d;"
 
-    picked_tool_rows = tool_sel.get("selection", {}).get("rows", [])
-    if picked_tool_rows:
-        t_item = sub_tools[picked_tool_rows[0]]
-        tid_sel = t_item["Tool ID"]
-        st.session_state.case_notepad_open = True
-        show_case_notepad_dialog(
-            active_mod,
-            tid_sel,
-            t_item["Tool Name"],
-            tool_wip_wafers_map.get((active_mod, tid_sel), []),
-            case_db_map.get(tid_sel.upper(), {}),
+            down_badge_html = ""
+            if had_d:
+                down_badge_html = (
+                    f"<div style='margin-bottom:8px;'>"
+                    f"<span style='background:#ffe3e3; color:#c92a2a; font-weight:bold; "
+                    f"padding:3px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
+                    f"🔴 本週停機 {html_lib.escape(hrs_s)}h"
+                    f"</span></div>"
+                )
+            rec_html = down_badge_html + render_case_rich_html(raw_rec)
+            if had_d and not raw_rec.strip():
+                rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充停機原因與維修進度)</span>"
+
+            btn_match_prefix = html_lib.escape(f"📝 {tid_c} (")
+            table_parts.append(
+                f"<tr class='{tr_cls}' data-cc-btn='{btn_match_prefix}' title='點擊此列編輯 {html_lib.escape(tid_c)} 機台紀錄'>"
+                f"<td style='text-align:center; {main_txt_style}'>{html_lib.escape(active_mod)}</td>"
+                f"<td style='font-weight:bold; {main_txt_style}'>{html_lib.escape(tid_c)}</td>"
+                f"<td style='{main_txt_style}'>{html_lib.escape(tname_c)}</td>"
+                f"<td style='text-align:center; {wip_style}'>{wip_c}</td>"
+                f"<td><div class='cc-td-box'>{rec_html}</div></td>"
+                f"</tr>"
+            )
+
+        table_parts.append("</tbody></table></div>")
+        st.markdown("".join(table_parts), unsafe_allow_html=True)
+
+        # 綁定列點擊事件：點擊表格任一列直接觸發對應機台的 Streamlit 編輯按鈕 (反白選取複製文字時則不誤觸)
+        components.html(
+            """
+            <script>
+            (function() {
+                try {
+                    const pWin = window.parent;
+                    const pDoc = pWin.document;
+                    if (pWin.__ccRowClickInstalled) return;
+                    pWin.__ccRowClickInstalled = true;
+                    pDoc.addEventListener('click', function(e) {
+                        const tr = e.target && e.target.closest ? e.target.closest('tr.cc-clickable-tr') : null;
+                        if (!tr) return;
+                        const sel = pWin.getSelection ? pWin.getSelection().toString() : '';
+                        if (sel && sel.length > 0) return;
+                        const targetPrefix = tr.getAttribute('data-cc-btn');
+                        if (!targetPrefix) return;
+                        const btns = pDoc.querySelectorAll('button');
+                        for (const b of btns) {
+                            const txt = (b.innerText || b.textContent || '').trim();
+                            if (txt.startsWith(targetPrefix)) {
+                                b.click();
+                                break;
+                            }
+                        }
+                    });
+                } catch (err) {}
+            })();
+            </script>
+            """,
+            height=0,
         )
+
+        if clicked_tool_item is not None:
+            tid_sel = clicked_tool_item["Tool ID"]
+            st.session_state.pop(f"cc_notepad_txt_{tid_sel}", None)
+            st.session_state.case_notepad_open = True
+            show_case_notepad_dialog(
+                active_mod,
+                tid_sel,
+                clicked_tool_item["Tool Name"],
+                tool_wip_wafers_map.get((active_mod, tid_sel), []),
+                case_db_map.get(tid_sel.upper(), {}),
+            )
 
 
 # =========================================================================
@@ -5923,19 +6237,15 @@ with all_tabs[6]:
             if had_d:
                 down_badges.append(f"{tid} ({hrs_s}h)")
 
-            note_preview = " / ".join([ln.strip() for ln in raw_note.splitlines() if ln.strip()])
-            if had_d:
-                prefix_badge = f"🔴 [本週停機 {hrs_s}h] "
-                disp_note = prefix_badge + (note_preview if note_preview else "(點擊補充停機原因)")
-            else:
-                disp_note = note_preview
-
+            # 保留完整多行換行與顏色/粗體標記供富文本高列高表格直接渲染
             tool_detail_map[m_name].append({
                 "Module": m_name,
                 "Tool ID": tid,
                 "Tool Name": tname,
                 "WIP": tool_wip_counts.get((m_name, tid), 0),
-                "機台紀錄": disp_note,
+                "機台紀錄": raw_note,
+                "_raw_record": raw_note,
+                "_down_hrs": hrs_s,
                 "_had_down": had_d,
             })
 
