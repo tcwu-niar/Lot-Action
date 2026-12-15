@@ -2534,7 +2534,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     else:
         cutoff_dt = datetime.datetime.combine(cutoff_date, datetime.time(23, 59, 59))
 
-    # 解析 Case Center 機況紀錄 (判定 UP / DACT / PM，並自動合併共用機台編號如 SE-003 Ti/Al 與 Cu 雙腔體機況)
+    # 解析 Case Center 機況紀錄 (共用機台編號如 SE-003 Ti/Al 與 Cu 共用同一機況，以最新更新時間為準，並彙整有效最後一行紀錄)
     case_down_map = {}
     if df_case is not None and not df_case.empty:
         tid_c = next((c for c in df_case.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
@@ -2542,7 +2542,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         down_c = next((c for c in df_case.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
         rec_c = next((c for c in df_case.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
         st_c = next((c for c in df_case.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
-        st_sev = {"DACT": 0, "PM": 1, "UP": 2}
+        upd_c = next((c for c in df_case.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
         grouped_case_entries = {}
         for _, cr in df_case.iterrows():
             raw_tk = str(cr.get(tid_c, "")).strip().upper()
@@ -2552,6 +2552,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             tname_v = str(cr.get(tname_c_col, "")).strip()
             hd = str(cr.get(down_c, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
             exp_st = str(cr.get(st_c, "")).strip() if st_c else ""
+            upd_v = str(cr.get(upd_c, "")).strip()
             t_state_p, raw_no_prefix = extract_tool_state_and_record(cr.get(rec_c, ""), exp_st, hd)
             last_ln_txt = extract_case_last_line(raw_no_prefix)
             grouped_case_entries.setdefault(phys_tk, []).append({
@@ -2560,33 +2561,36 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                 "state": t_state_p,
                 "had_downtime": hd,
                 "note": last_ln_txt,
+                "updated_at": upd_v,
             })
 
         for phys_tk, entries in grouped_case_entries.items():
-            worst_state = min((e["state"] for e in entries), key=lambda s: st_sev.get(s, 9))
-            any_hd = any(e["had_downtime"] for e in entries)
-            if len(entries) == 1 and phys_tk != "SE-003":
+            latest_entry = max(entries, key=lambda e: e["updated_at"])
+            shared_st = latest_entry["state"]
+            shared_hd = latest_entry["had_downtime"]
+            if len(entries) == 1:
                 agg_note = entries[0]["note"]
             else:
-                active_notes = []
-                non_up_entries = [e for e in entries if e["state"] in ("DACT", "PM")]
-                target_entries = non_up_entries if non_up_entries else entries
-                for e in target_entries:
-                    nt_s = e["note"]
-                    if not nt_s:
-                        continue
-                    if phys_tk == "SE-003":
-                        tn_u = e["tname"].upper()
-                        if e["raw_tk"] == "SE-003-CU" or ("CU" in tn_u and "TI" not in tn_u):
-                            if "cu" not in nt_s.lower():
-                                nt_s = f"[Cu] {nt_s}"
-                        elif "TI" in tn_u or len(entries) > 1:
-                            if "ti" not in nt_s.lower() and "al" not in nt_s.lower():
-                                nt_s = f"[Ti/Al] {nt_s}"
-                    if nt_s not in active_notes:
-                        active_notes.append(nt_s)
-                agg_note = " / ".join(active_notes)
-            case_down_map[phys_tk] = {"state": worst_state, "had_downtime": any_hd, "note": agg_note}
+                # 若只有其中一個腔體有填寫紀錄則直接使用，若兩個腔體皆有填寫紀錄則一併呈現最後一行
+                non_empty_entries = [e for e in entries if e["note"]]
+                if len(non_empty_entries) == 1:
+                    agg_note = non_empty_entries[0]["note"]
+                else:
+                    active_notes = []
+                    for e in non_empty_entries:
+                        nt_s = e["note"]
+                        if phys_tk == "SE-003":
+                            tn_u = e["tname"].upper()
+                            if e["raw_tk"] == "SE-003-CU" or ("CU" in tn_u and "TI" not in tn_u):
+                                if "cu" not in nt_s.lower():
+                                    nt_s = f"[Cu] {nt_s}"
+                            elif "TI" in tn_u:
+                                if "ti" not in nt_s.lower() and "al" not in nt_s.lower():
+                                    nt_s = f"[Ti/Al] {nt_s}"
+                        if nt_s not in active_notes:
+                            active_notes.append(nt_s)
+                    agg_note = " / ".join(active_notes)
+            case_down_map[phys_tk] = {"state": shared_st, "had_downtime": shared_hd, "note": agg_note}
 
     log_hold_map = build_log_hold_note_map(df_logs) if (df_logs is not None and not df_logs.empty) else {}
 
@@ -5437,7 +5441,7 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
             "PM": "background-color:#ffc107; color:#212529; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
         }
 
-        # 將連續相同 Tool ID 的機台列分組 (例如 SE-003 之 Sputter-Ti/Al 與 Sputter-Cu 共用機台編號與 WIP)
+        # 將連續相同 Tool ID 的機台列分組 (例如 SE-003 之 Sputter-Ti/Al 與 Sputter-Cu 共用機台編號、機況與 WIP)
         idx_t = 0
         total_sub = len(sub_tools)
         while idx_t < total_sub:
@@ -5447,42 +5451,43 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                 grp_end += 1
             grp_span = grp_end - idx_t
             grp_slice = sub_tools[idx_t:grp_end]
-            grp_any_down = any(
-                bool(it.get("_had_down", False)) or str(it.get("機況", "UP")).strip().upper() == "DACT"
-                for it in grp_slice
-            )
+
+            grp_state = str(grp_slice[0].get("機況", "UP")).strip().upper()
+            if grp_state not in ("UP", "DACT", "PM"):
+                grp_state = "UP"
+            grp_had_down = bool(grp_slice[0].get("_had_down", False))
+            grp_hrs_s = str(grp_slice[0].get("_down_hrs", "0"))
+            grp_any_down = (grp_had_down or grp_state == "DACT")
+            grp_has_any_rec = any(str(it.get("_raw_record", "")).strip() != "" for it in grp_slice)
 
             for offset_i, t_item in enumerate(grp_slice):
                 tid_c = t_item["Tool ID"]
                 tname_c = t_item["Tool Name"]
-                t_state = str(t_item.get("機況", "UP")).strip().upper()
-                if t_state not in ("UP", "DACT", "PM"):
-                    t_state = "UP"
                 wip_c = int(t_item.get("WIP", 0))
-                had_d = bool(t_item.get("_had_down", False))
-                hrs_s = str(t_item.get("_down_hrs", "0"))
                 raw_rec = str(t_item.get("_raw_record", ""))
                 raw_oth = str(t_item.get("_raw_others", ""))
 
-                is_row_down = (had_d or t_state == "DACT")
-                tr_cls = "cc-clickable-tr cc-tr-down" if is_row_down else "cc-clickable-tr"
-                row_txt_style = "color:#c92a2a; font-weight:bold;" if is_row_down else "color:#212529;"
+                tr_cls = "cc-clickable-tr cc-tr-down" if grp_any_down else "cc-clickable-tr"
+                row_txt_style = "color:#c92a2a; font-weight:bold;" if grp_any_down else "color:#212529;"
                 shared_txt_style = "color:#c92a2a; font-weight:bold;" if grp_any_down else "color:#212529;"
-                shared_bg_style = "background-color:#fff8f8;" if (grp_any_down and grp_span == 1) else "background-color:#ffffff;"
+                shared_bg_style = "background-color:#fff8f8;" if grp_any_down else "background-color:#ffffff;"
                 wip_style = "color:#0d6efd; font-weight:bold; font-size:15px;" if wip_c > 0 else "color:#6c757d;"
-                st_cell_css = state_cell_styles.get(t_state, state_cell_styles["UP"])
+                st_cell_css = state_cell_styles.get(grp_state, state_cell_styles["UP"])
 
+                show_down_badge_here = grp_had_down and (
+                    grp_span == 1 or bool(raw_rec.strip()) or (not grp_has_any_rec and offset_i == 0)
+                )
                 down_badge_html = ""
-                if had_d:
+                if show_down_badge_here:
                     down_badge_html = (
                         f"<div style='margin-bottom:8px;'>"
                         f"<span style='background:#ffe3e3; color:#c92a2a; font-weight:bold; "
                         f"padding:3px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
-                        f"🔴 本週停機 {html_lib.escape(hrs_s)}h"
+                        f"🔴 本週停機 {html_lib.escape(grp_hrs_s)}h"
                         f"</span></div>"
                     )
                 rec_html = down_badge_html + render_case_rich_html(raw_rec)
-                if (had_d or t_state in ("DACT", "PM")) and not raw_rec.strip():
+                if (grp_had_down or grp_state in ("DACT", "PM")) and not grp_has_any_rec and offset_i == 0:
                     rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充機況與維修/保養進度)</span>"
 
                 others_html = render_case_rich_html(raw_oth)
@@ -5500,9 +5505,11 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                     )
 
                 row_cells.append(f"<td style='vertical-align:middle; {row_txt_style}'>{html_lib.escape(tname_c)}</td>")
-                row_cells.append(f"<td class='cc-state-td' style='text-align:center; vertical-align:middle; {st_cell_css}'>{html_lib.escape(t_state)}</td>")
 
                 if offset_i == 0:
+                    row_cells.append(
+                        f"<td class='cc-state-td'{span_attr} style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_cell_css}'>{html_lib.escape(grp_state)}</td>"
+                    )
                     row_cells.append(
                         f"<td{shared_cls}{span_attr} style='text-align:center; vertical-align:middle; {shared_bg_style} {wip_style}'>{wip_c}</td>"
                     )
@@ -7474,26 +7481,33 @@ with all_tabs[5]:
             else:
                 return "Dicing Process"
 
-    # 解析 Case Center 中目前處於 DACT 或 PM 之機台清單 (自動合併共用機台編號如 SE-003 Ti/Al 與 Cu，優先權 DACT > PM)
+    # 解析 Case Center 中目前處於 DACT 或 PM 之機台清單 (共用機台如 SE-003 以最新更新之共用機況為準)
     ksr_tool_state_map = {}
     if df_ksr_case is not None and not df_ksr_case.empty:
         tid_kc = next((c for c in df_ksr_case.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
         down_kc = next((c for c in df_ksr_case.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
         rec_kc = next((c for c in df_ksr_case.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
         st_kc = next((c for c in df_ksr_case.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
-        ksr_sev = {"DACT": 0, "PM": 1}
+        upd_kc = next((c for c in df_ksr_case.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
+        latest_upd_per_tk = {}
         for _, cr_k in df_ksr_case.iterrows():
             raw_tk_u = str(cr_k.get(tid_kc, "")).strip().upper()
             if not raw_tk_u:
                 continue
             tk_u = map_case_db_key_to_physical_tid(raw_tk_u).upper()
+            if tk_u in ME_TOOLS_UPPER_SET:
+                continue
+            upd_str = str(cr_k.get(upd_kc, "")).strip()
+            if tk_u in latest_upd_per_tk and upd_str < latest_upd_per_tk[tk_u]:
+                continue
+            latest_upd_per_tk[tk_u] = upd_str
             hd_k = str(cr_k.get(down_kc, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
             exp_sk = str(cr_k.get(st_kc, "")).strip() if st_kc else ""
             st_parsed, _ = extract_tool_state_and_record(cr_k.get(rec_kc, ""), exp_sk, hd_k)
-            if st_parsed in ("DACT", "PM") and tk_u not in ME_TOOLS_UPPER_SET:
-                prev_st = ksr_tool_state_map.get(tk_u)
-                if prev_st is None or ksr_sev[st_parsed] < ksr_sev.get(prev_st, 9):
-                    ksr_tool_state_map[tk_u] = st_parsed
+            if st_parsed in ("DACT", "PM"):
+                ksr_tool_state_map[tk_u] = st_parsed
+            else:
+                ksr_tool_state_map.pop(tk_u, None)
 
     if not df_ksr.empty:
         wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
@@ -7644,64 +7658,23 @@ with all_tabs[6]:
             st.session_state.case_tool_table_ver += 1
             st.rerun()
 
-    if "case_center_save_action" in st.session_state:
-        ca = st.session_state.case_center_save_action
-        del st.session_state["case_center_save_action"]
-        st.session_state.case_notepad_open = False
-
-        tw_tz_cc = datetime.timezone(datetime.timedelta(hours=8))
-        now_cc_str = datetime.datetime.now(tw_tz_cc).strftime("%Y-%m-%d %H:%M:%S")
-        save_db_key = str(ca.get("db_key") or get_case_tool_db_key(ca["tool_id"], ca["tool_name"])).strip()
-
-        with st.spinner(f"正在處理 `{ca['tool_id']} ({ca['tool_name']})` 機況與貼圖並儲存至雲端試算表..."):
-            resolved_record = _resolve_pasted_images_before_save(ca.get("tool_record", ""))
-            resolved_others = _resolve_pasted_images_before_save(ca.get("others_record", ""))
-            chosen_state = str(ca.get("tool_state", "UP")).strip().upper()
-            packed_record = pack_tool_state_and_record(chosen_state, resolved_record, resolved_others)
-            payload_cc = {
-                "action": "update_tool_case",
-                "module": ca["module"],
-                "tool_id": save_db_key,
-                "tool_name": ca["tool_name"],
-                "tool_status": chosen_state,
-                "had_downtime": ca["had_downtime"],
-                "downtime_hours": ca["downtime_hours"],
-                "tool_record": packed_record,
-                "others": resolved_others,
-                "updated_at": now_cc_str,
-            }
-            try:
-                res_cc = requests.post(MY_ORGANIZATION_GAS_URL, json=payload_cc, timeout=30)
-                if res_cc.status_code == 200 and "Success" in res_cc.text:
-                    st.success(f"✅ `{ca['tool_id']} ({ca['tool_name']})` 機況 ({chosen_state})、紀錄與 Others 已成功儲存至雲端後台！")
-                    time.sleep(1.0)
-                    _download_sheet_from_google.clear()
-                    _discover_sheet_gid_map.clear()
-                    st.session_state.case_tool_table_ver += 1
-                    st.rerun()
-                else:
-                    st.error(
-                        f"⚠️ 雲端回應失敗：{res_cc.text}\n\n"
-                        "💡 請確認您已將最新提供的 GAS 程式碼覆蓋至 Google Apps Script 並執行「管理部署作業 ➔ 編輯 ➔ 建立新版本 ➔ 部署」！"
-                    )
-            except Exception as e:
-                st.error(f"網路連線錯誤: {e}")
-
     df_route_cc, cc_route_status = fetch_route_data_via_csv("route_template")
     df_case_db, _ = fetch_route_data_via_csv("case_center")
 
-    case_db_map = {}
-    if not df_case_db.empty:
-        tid_col_cc = next((c for c in df_case_db.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
-        tname_col_cc = next((c for c in df_case_db.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
-        down_col_cc = next((c for c in df_case_db.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
-        hrs_col_cc = next((c for c in df_case_db.columns if "hours" in str(c).lower() or "時數" in str(c)), "Downtime Hours")
-        rec_col_cc = next((c for c in df_case_db.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
-        upd_col_cc = next((c for c in df_case_db.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
-        st_col_cc = next((c for c in df_case_db.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
-        oth_col_cc = next((c for c in df_case_db.columns if "other" in str(c).lower() or "其他" in str(c)), "")
+    def _parse_case_db_to_map(df_c_in):
+        db_m = {}
+        if df_c_in is None or df_c_in.empty:
+            return db_m
+        tid_col_cc = next((c for c in df_c_in.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        tname_col_cc = next((c for c in df_c_in.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
+        down_col_cc = next((c for c in df_c_in.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+        hrs_col_cc = next((c for c in df_c_in.columns if "hours" in str(c).lower() or "時數" in str(c)), "Downtime Hours")
+        rec_col_cc = next((c for c in df_c_in.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        upd_col_cc = next((c for c in df_c_in.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
+        st_col_cc = next((c for c in df_c_in.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
+        oth_col_cc = next((c for c in df_c_in.columns if "other" in str(c).lower() or "其他" in str(c)), "")
 
-        for _, crow in df_case_db.iterrows():
+        for _, crow in df_c_in.iterrows():
             raw_tid_val = str(crow.get(tid_col_cc, "")).strip()
             if not raw_tid_val:
                 continue
@@ -7718,7 +7691,7 @@ with all_tabs[6]:
                 explicit_others=exp_oth,
                 had_downtime=had_d,
             )
-            case_db_map[t_key] = {
+            db_m[t_key] = {
                 "tool_state": t_state_parsed,
                 "had_downtime": had_d,
                 "downtime_hours": hrs_s,
@@ -7726,6 +7699,113 @@ with all_tabs[6]:
                 "others_record": clean_others_rec,
                 "updated_at": str(crow.get(upd_col_cc, "")).strip(),
             }
+
+        # 針對共用同一 Tool ID 之子項目 (如 SE-003 的 Sputter-Ti/Al 與 Sputter-Cu)，以最新更新時間同步共用「機況」與「本週停機時數」
+        shared_groups = {}
+        for m_s, tid_s, tname_s in CASE_CENTER_TOOLS:
+            shared_groups.setdefault((m_s, tid_s), []).append(get_case_tool_db_key(tid_s, tname_s).upper())
+        for (_, _), db_keys in shared_groups.items():
+            if len(db_keys) <= 1:
+                continue
+            existing_recs = [db_m[k] for k in db_keys if k in db_m]
+            if not existing_recs:
+                continue
+            latest_rec = max(existing_recs, key=lambda r: str(r.get("updated_at", "")))
+            sh_state = latest_rec["tool_state"]
+            sh_down = latest_rec["had_downtime"]
+            sh_hrs = latest_rec["downtime_hours"]
+            sh_upd = latest_rec["updated_at"]
+            for k in db_keys:
+                if k in db_m:
+                    db_m[k]["tool_state"] = sh_state
+                    db_m[k]["had_downtime"] = sh_down
+                    db_m[k]["downtime_hours"] = sh_hrs
+                else:
+                    db_m[k] = {
+                        "tool_state": sh_state,
+                        "had_downtime": sh_down,
+                        "downtime_hours": sh_hrs,
+                        "tool_record": "",
+                        "others_record": "",
+                        "updated_at": sh_upd,
+                    }
+        return db_m
+
+    case_db_map = _parse_case_db_to_map(df_case_db)
+
+    if "case_center_save_action" in st.session_state:
+        ca = st.session_state.case_center_save_action
+        del st.session_state["case_center_save_action"]
+        st.session_state.case_notepad_open = False
+
+        tw_tz_cc = datetime.timezone(datetime.timedelta(hours=8))
+        now_cc_str = datetime.datetime.now(tw_tz_cc).strftime("%Y-%m-%d %H:%M:%S")
+        save_db_key = str(ca.get("db_key") or get_case_tool_db_key(ca["tool_id"], ca["tool_name"])).strip()
+
+        with st.spinner(f"正在處理 `{ca['tool_id']} ({ca['tool_name']})` 機況與貼圖並儲存至雲端試算表..."):
+            resolved_record = _resolve_pasted_images_before_save(ca.get("tool_record", ""))
+            resolved_others = _resolve_pasted_images_before_save(ca.get("others_record", ""))
+            chosen_state = str(ca.get("tool_state", "UP")).strip().upper()
+            packed_record = pack_tool_state_and_record(chosen_state, resolved_record, resolved_others)
+
+            payloads_to_post = [{
+                "action": "update_tool_case",
+                "module": ca["module"],
+                "tool_id": save_db_key,
+                "tool_name": ca["tool_name"],
+                "tool_status": chosen_state,
+                "had_downtime": ca["had_downtime"],
+                "downtime_hours": ca["downtime_hours"],
+                "tool_record": packed_record,
+                "others": resolved_others,
+                "updated_at": now_cc_str,
+            }]
+
+            # 若此機台與其他腔體共用機台編號與機況 (如 SE-003)，同步更新共用腔體在雲端的機況與停機時數 (保留該腔體各自的機台紀錄與 Others)
+            for sib_mod, sib_tid, sib_tname in CASE_CENTER_TOOLS:
+                if sib_mod == ca["module"] and sib_tid == ca["tool_id"]:
+                    sib_db_key = get_case_tool_db_key(sib_tid, sib_tname)
+                    if sib_db_key.upper() != save_db_key.upper() and sib_db_key.upper() in case_db_map:
+                        sib_prev = case_db_map[sib_db_key.upper()]
+                        sib_rec = sib_prev.get("tool_record", "")
+                        sib_oth = sib_prev.get("others_record", "")
+                        if sib_rec or sib_oth or sib_prev.get("tool_state") != chosen_state or sib_prev.get("had_downtime") != ca["had_downtime"]:
+                            payloads_to_post.append({
+                                "action": "update_tool_case",
+                                "module": sib_mod,
+                                "tool_id": sib_db_key,
+                                "tool_name": sib_tname,
+                                "tool_status": chosen_state,
+                                "had_downtime": ca["had_downtime"],
+                                "downtime_hours": ca["downtime_hours"],
+                                "tool_record": pack_tool_state_and_record(chosen_state, sib_rec, sib_oth),
+                                "others": sib_oth,
+                                "updated_at": now_cc_str,
+                            })
+
+            try:
+                all_ok = True
+                err_txt = ""
+                for pl_item in payloads_to_post:
+                    res_cc = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_item, timeout=30)
+                    if not (res_cc.status_code == 200 and "Success" in res_cc.text):
+                        all_ok = False
+                        err_txt = res_cc.text
+                        break
+                if all_ok:
+                    st.success(f"✅ `{ca['tool_id']} ({ca['tool_name']})` 共用機況 ({chosen_state})、紀錄與 Others 已成功儲存至雲端後台！")
+                    time.sleep(1.0)
+                    _download_sheet_from_google.clear()
+                    _discover_sheet_gid_map.clear()
+                    st.session_state.case_tool_table_ver += 1
+                    st.rerun()
+                else:
+                    st.error(
+                        f"⚠️ 雲端回應失敗：{err_txt}\n\n"
+                        "💡 請確認您已將最新提供的 GAS 程式碼覆蓋至 Google Apps Script 並執行「管理部署作業 ➔ 編輯 ➔ 建立新版本 ➔ 部署」！"
+                    )
+            except Exception as e:
+                st.error(f"網路連線錯誤: {e}")
 
     module_wip_counts = {m: 0 for m in CASE_CENTER_MODULES}
     tool_wip_counts = {}
@@ -7800,12 +7880,10 @@ with all_tabs[6]:
 
     module_summary_rows = []
     tool_detail_map = {m: [] for m in CASE_CENTER_MODULES}
-    tid_freq_per_mod = {}
-    for mk_c, tid_c, _ in CASE_CENTER_TOOLS:
-        tid_freq_per_mod[(mk_c, tid_c)] = tid_freq_per_mod.get((mk_c, tid_c), 0) + 1
 
     for m_name in CASE_CENTER_MODULES:
         down_badges = []
+        seen_badge_tids = set()
         for mod_k, tid, tname in CASE_CENTER_TOOLS:
             if mod_k != m_name:
                 continue
@@ -7817,14 +7895,13 @@ with all_tabs[6]:
             raw_note = str(db_rec.get("tool_record", "")).strip()
             raw_others = str(db_rec.get("others_record", "")).strip()
 
-            is_shared_tid = tid_freq_per_mod.get((m_name, tid), 1) > 1
-            short_sub = tname.split("-", 1)[1] if (is_shared_tid and "-" in tname) else tname
-            disp_badge_tid = f"{tid}[{short_sub}]" if is_shared_tid else tid
-
-            if had_d or t_state_cur == "DACT":
-                down_badges.append(f"{disp_badge_tid} ({hrs_s}h)")
-            elif t_state_cur == "PM":
-                down_badges.append(f"{disp_badge_tid} (PM)")
+            if tid not in seen_badge_tids:
+                if had_d or t_state_cur == "DACT":
+                    down_badges.append(f"{tid} ({hrs_s}h)")
+                    seen_badge_tids.add(tid)
+                elif t_state_cur == "PM":
+                    down_badges.append(f"{tid} (PM)")
+                    seen_badge_tids.add(tid)
 
             tool_detail_map[m_name].append({
                 "Module": m_name,
