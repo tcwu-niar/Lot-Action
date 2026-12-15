@@ -2280,7 +2280,7 @@ def _ppt_set_cell_text(cell, text, font_size=8.5, bold=False, color=(33, 37, 41)
         run.text = ln_txt
         _ppt_set_run_font(run, font_size=font_size, bold=bold, color=color)
 
-def _ppt_set_status_cell(cell, dot_rgb, status_text, bold=False):
+def _ppt_set_status_cell(cell, dot_rgb, status_text, bold=False, text_color=(33, 37, 41)):
     cell.vertical_anchor = MSO_ANCHOR.MIDDLE
     cell.margin_left = Inches(0.06)
     cell.margin_right = Inches(0.05)
@@ -2298,7 +2298,7 @@ def _ppt_set_status_cell(cell, dot_rgb, status_text, bold=False):
 
     r_txt = p.add_run()
     r_txt.text = str(status_text)
-    _ppt_set_run_font(r_txt, font_size=8.5, bold=bold, color=(33, 37, 41))
+    _ppt_set_run_font(r_txt, font_size=8.5, bold=bold, color=text_color)
 
 def _ppt_add_tsri_logo(slide):
     try:
@@ -2537,6 +2537,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     this_week_shipped_list = []
     this_week_kickoff_list = []
     stalled_wafers_list = []
+    overdue_wafers_list = []
     next_tool_watch = {}
 
     for wid, w_grp in df_work.groupby(wafer_col, sort=False):
@@ -2670,10 +2671,18 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             step_disp = f"{curr_num}/{denom}"
 
         is_due_soon = False
+        is_overdue = False
+        delay_days = 0
         if est_ship_str:
             est_dt_obj = _ppt_parse_dt(est_ship_str)
-            if est_dt_obj and (est_dt_obj.date() - today_date).days < 7:
-                is_due_soon = True
+            if est_dt_obj:
+                days_left_ppt = (est_dt_obj.date() - today_date).days
+                if days_left_ppt < 0:
+                    is_overdue = True
+                    is_due_soon = True
+                    delay_days = abs(days_left_ppt)
+                elif days_left_ppt < 7:
+                    is_due_soon = True
 
         delta_steps = max(0, curr_num - prev_num)
         hold_reason = str(act_row.get(hold_note_col, "")).strip()
@@ -2691,6 +2700,18 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             })
 
         is_15_eff = is_15 and (not has_sub_route)
+        curr_sec_name = _ppt_get_section_name(curr_step_str, is_15_eff)
+
+        # 逾期未出貨清單 (預計出貨日早於今日且尚未出貨、非報廢)
+        if not has_scrap and is_overdue:
+            overdue_wafers_list.append({
+                "wid": wid_s,
+                "delay_days": delay_days,
+                "section": curr_sec_name,
+                "reason": hold_reason if hold_reason else ("HOLD 待處理" if fco_state == "HOLD" else "原因自行填寫"),
+                "has_reason": bool(hold_reason),
+                "new_ship_date": "自行填寫",
+            })
         upcoming_flags_ppt = []
 
         # 擷取目前站點與下一站機台 (供 UP 機況列表)，並同步掃描 5 站內 (扣除量測站點與 SKIP) 之 DACT / PM 插旗與受影響 Wafer
@@ -2784,6 +2805,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             "dot_rgb": dot_rgb,
             "pct": pct,
             "is_due_soon": is_due_soon,
+            "is_overdue": is_overdue,
+            "delay_days": delay_days,
             "is_hold": (fco_state == "HOLD"),
             "is_scrap": (fco_state == "SCRP"),
             "is_15": is_15_eff,
@@ -2943,8 +2966,11 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                 for w_rec in tb["wafers"]:
                     rr = curr_r
                     is_due = w_rec.get("is_due_soon", False)
+                    is_ovd = w_rec.get("is_overdue", False)
                     is_hld = w_rec.get("is_hold", False)
-                    row_bg = (255, 243, 205) if is_due else ((248, 215, 218) if is_hld else (255, 255, 255))
+                    row_bg = (255, 243, 205) if (is_due or is_ovd) else ((248, 215, 218) if is_hld else (255, 255, 255))
+                    row_txt_col = (204, 0, 0) if is_ovd else (33, 37, 41)
+                    is_row_bold = bool(is_due or is_ovd)
 
                     for cc in range(n_cols):
                         c_cell = table.cell(rr, cc)
@@ -2955,12 +2981,18 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                             c_cell.fill.fore_color.rgb = RGBColor(*row_bg)
                         _ppt_set_cell_border(c_cell, "DEE2E6")
 
-                    _ppt_set_cell_text(table.cell(rr, 4), w_rec["wid"], font_size=8.2, bold=is_due)
-                    _ppt_set_cell_text(table.cell(rr, 5), w_rec["tech"], font_size=8.2, bold=is_due)
-                    _ppt_set_cell_text(table.cell(rr, 6), w_rec["kickoff_date"], font_size=8.2, bold=is_due)
-                    _ppt_set_cell_text(table.cell(rr, 7), w_rec["est_ship_date"], font_size=8.2, bold=is_due)
-                    _ppt_set_cell_text(table.cell(rr, 8), w_rec["step_disp"], font_size=8.2, bold=is_due)
-                    _ppt_set_status_cell(table.cell(rr, 9), w_rec["dot_rgb"], w_rec["status_disp"], bold=(is_due or is_hld))
+                    _ppt_set_cell_text(table.cell(rr, 4), w_rec["wid"], font_size=8.2, bold=is_row_bold, color=row_txt_col)
+                    _ppt_set_cell_text(table.cell(rr, 5), w_rec["tech"], font_size=8.2, bold=is_row_bold, color=row_txt_col)
+                    _ppt_set_cell_text(table.cell(rr, 6), w_rec["kickoff_date"], font_size=8.2, bold=is_row_bold, color=row_txt_col)
+                    _ppt_set_cell_text(table.cell(rr, 7), w_rec["est_ship_date"], font_size=8.2, bold=is_row_bold, color=row_txt_col)
+                    _ppt_set_cell_text(table.cell(rr, 8), w_rec["step_disp"], font_size=8.2, bold=is_row_bold, color=row_txt_col)
+                    _ppt_set_status_cell(
+                        table.cell(rr, 9),
+                        w_rec["dot_rgb"],
+                        w_rec["status_disp"],
+                        bold=(is_row_bold or is_hld),
+                        text_color=row_txt_col,
+                    )
                     _ppt_set_cell_text(
                         table.cell(rr, 10),
                         f"{w_rec['pct']}%",
@@ -3076,21 +3108,95 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     _ppt_add_bullet_header(tf_s1_l, False, "Next Week:")
     _ppt_add_sub_line(tf_s1_l, "自行填寫", color=(150, 150, 150))
 
-    # 右下文字框 (超過一週未前進)
-    tb_s1_right = s1.shapes.add_textbox(Inches(5.75), Inches(bottom_y_s1), Inches(7.35), Inches(7.35 - bottom_y_s1))
+    # 右下上方: 超過一週未前進
+    max_stalled_show = 4 if len(overdue_wafers_list) >= 4 else 5
+    stalled_show = stalled_wafers_list[:max_stalled_show]
+    n_stalled_ln = max(1, len(stalled_show))
+    stalled_f_sz = 12.0 if n_stalled_ln <= 3 else 10.8
+    stalled_ln_h = 0.24 if n_stalled_ln <= 3 else 0.20
+    stalled_box_h = 0.30 + n_stalled_ln * stalled_ln_h
+
+    tb_s1_right = s1.shapes.add_textbox(Inches(5.75), Inches(bottom_y_s1), Inches(7.48), Inches(stalled_box_h))
     tf_s1_r = tb_s1_right.text_frame
     tf_s1_r.word_wrap = True
     _ppt_add_bullet_header(tf_s1_r, True, "超過一週未前進:")
-    if stalled_wafers_list:
-        for st_w in stalled_wafers_list[:8]:
+    if stalled_show:
+        for st_w in stalled_show:
             c_rgb = (146, 39, 143) if st_w["has_reason"] else (80, 80, 80)
             _ppt_add_sub_line(
                 tf_s1_r,
                 f"{st_w['wid']} (Step {st_w['step']}) — {st_w['reason']}",
                 color=c_rgb,
+                font_size=stalled_f_sz,
             )
     else:
-        _ppt_add_sub_line(tf_s1_r, "NA", color=(150, 150, 150))
+        _ppt_add_sub_line(tf_s1_r, "NA", color=(150, 150, 150), font_size=stalled_f_sz)
+
+    # 右下下方: 逾期未出貨&原因 標題 + 5 欄原生表格 (Wafer ID / Delay天數 / 目前Section / 原因 / 新出貨日期)
+    ovd_hdr_y = bottom_y_s1 + stalled_box_h + 0.08
+    tb_s1_ovd = s1.shapes.add_textbox(Inches(5.75), Inches(ovd_hdr_y), Inches(7.48), Inches(0.30))
+    _ppt_add_bullet_header(tb_s1_ovd.text_frame, True, "逾期未出貨&原因:")
+
+    ovd_tbl_y = ovd_hdr_y + 0.32
+    avail_ovd_h = max(0.50, 7.36 - ovd_tbl_y)
+    ovd_show = overdue_wafers_list[:8]
+    n_ovd_r = 1 + max(len(ovd_show), 1)
+    ovd_col_ws = [1.16, 0.92, 1.70, 2.45, 1.25]
+    n_ovd_c = len(ovd_col_ws)
+    ovd_r_h = min(0.28, max(0.19, avail_ovd_h / float(n_ovd_r)))
+    ovd_f_sz = 8.5 if n_ovd_r <= 6 else 7.8
+
+    ovd_t_sh = s1.shapes.add_table(
+        n_ovd_r,
+        n_ovd_c,
+        Inches(5.75),
+        Inches(ovd_tbl_y),
+        Inches(sum(ovd_col_ws)),
+        Inches(ovd_r_h * n_ovd_r),
+    )
+    ovd_tbl = ovd_t_sh.table
+    ovd_pr = ovd_tbl._tbl.tblPr
+    ovd_st_el = ovd_pr.find(qn("a:tableStyleId"))
+    if ovd_st_el is not None:
+        ovd_pr.remove(ovd_st_el)
+
+    for ci, cw in enumerate(ovd_col_ws):
+        ovd_tbl.columns[ci].width = Inches(cw)
+    for ri in range(n_ovd_r):
+        ovd_tbl.rows[ri].height = Inches(ovd_r_h)
+
+    ovd_headers = ["Wafer ID", "Delay天數", "目前Section", "原因", "新出貨日期"]
+    for ci, h_str in enumerate(ovd_headers):
+        hc = ovd_tbl.cell(0, ci)
+        hc.fill.solid()
+        hc.fill.fore_color.rgb = RGBColor(242, 244, 246)
+        _ppt_set_cell_border(hc, "495057", border_width="9525")
+        _ppt_set_cell_text(hc, h_str, font_size=8.5, bold=True, color=(52, 58, 64), align=PP_ALIGN.CENTER)
+
+    if not ovd_show:
+        for ci in range(n_ovd_c):
+            ec = ovd_tbl.cell(1, ci)
+            ec.fill.solid()
+            ec.fill.fore_color.rgb = RGBColor(255, 255, 255)
+            _ppt_set_cell_border(ec, "495057", border_width="9525")
+        ovd_tbl.cell(1, 0).merge(ovd_tbl.cell(1, n_ovd_c - 1))
+        _ppt_set_cell_text(ovd_tbl.cell(1, 0), "NA", font_size=8.5, color=(150, 150, 150), align=PP_ALIGN.CENTER)
+    else:
+        for ri_d, ov_w in enumerate(ovd_show, start=1):
+            reason_col = (146, 39, 143) if ov_w["has_reason"] else (150, 150, 150)
+            ovd_cells_spec = [
+                (ov_w["wid"], True, (204, 0, 0), PP_ALIGN.CENTER),
+                (f"{ov_w['delay_days']} 天", True, (204, 0, 0), PP_ALIGN.CENTER),
+                (ov_w["section"], False, (33, 37, 41), PP_ALIGN.CENTER),
+                (ov_w["reason"], False, reason_col, PP_ALIGN.LEFT),
+                (ov_w["new_ship_date"], False, (150, 150, 150), PP_ALIGN.CENTER),
+            ]
+            for ci, (c_txt, c_bold, c_col, c_aln) in enumerate(ovd_cells_spec):
+                dc = ovd_tbl.cell(ri_d, ci)
+                dc.fill.solid()
+                dc.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                _ppt_set_cell_border(dc, "495057", border_width="9525")
+                _ppt_set_cell_text(dc, c_txt, font_size=ovd_f_sz, bold=c_bold, color=c_col, align=c_aln)
 
     # =====================================================================
     # Slide 2: Wafer in Process by Stage (智慧防重疊推進軌跡 + 下方雙欄原生表格)
@@ -6803,6 +6909,8 @@ with all_tabs[4]:
                 '.overview-table .merged-cell { text-align: center; vertical-align: middle; font-weight: bold; background-color: #ffffff; color: #0d6efd; white-space: nowrap; }'
                 '.overview-table .owner-team-cell { text-align: center; vertical-align: middle; background-color: #ffffff; }'
                 '.overview-table td.due-soon-cell { background-color: #fff3cd !important; font-weight: bold !important; }'
+                '.overview-table td.overdue-cell { background-color: #fff3cd !important; color: #cc0000 !important; font-weight: bold !important; }'
+                '.overview-table td.overdue-cell span:not(.status-dot) { color: #cc0000 !important; }'
                 '.prog-wrapper { display: flex; align-items: center; width: 100%; min-width: 180px; }'
                 '.prog-container { background-color: #e9ecef; border-radius: 4px; flex-grow: 1; height: 16px; overflow: hidden; }'
                 '.prog-bar { background-color: #28a745; height: 100%; border-radius: 4px; transition: width 0.4s ease; }'
@@ -6888,10 +6996,15 @@ with all_tabs[4]:
                         break
 
                 is_due_soon = False
+                is_overdue = False
                 if est_ship_str:
                     try:
                         est_dt_obj = pd.to_datetime(est_ship_str).date()
-                        if (est_dt_obj - today_tw).days < 7:
+                        days_diff_ov = (est_dt_obj - today_tw).days
+                        if days_diff_ov < 0:
+                            is_overdue = True
+                            is_due_soon = True
+                        elif days_diff_ov < 7:
                             is_due_soon = True
                     except Exception:
                         pass
@@ -6970,6 +7083,7 @@ with all_tabs[4]:
                     "kickoff_date": kickoff_date_str,
                     "est_ship_date": est_ship_str,
                     "is_due_soon": is_due_soon,
+                    "is_overdue": is_overdue,
                     "last_step": last_step_no,
                     "step": step_display, 
                     "status": status_html, 
@@ -7053,7 +7167,7 @@ with all_tabs[4]:
                         tech_disp = html_lib.escape(w_data.get("tech", ""))
                         ko_disp = html_lib.escape(w_data["kickoff_date"])
                         est_disp = html_lib.escape(w_data["est_ship_date"])
-                        due_cls = ' class="due-soon-cell"' if w_data.get("is_due_soon") else ""
+                        due_cls = ' class="overdue-cell"' if w_data.get("is_overdue") else (' class="due-soon-cell"' if w_data.get("is_due_soon") else "")
                         html_table += (
                             f"<td{due_cls} style='white-space: nowrap;'>{html_lib.escape(w_data['id'])}</td>"
                             f"<td{due_cls} style='white-space: nowrap;'>{tech_disp}</td>"
