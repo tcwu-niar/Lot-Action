@@ -1812,8 +1812,9 @@ def render_spc_5pt_expander(spc_group_val, tw_id, ts_no, key_prefix, target_data
 
         calc_res = compute_spc_5pt_metrics(pt_inputs)
         if calc_res is not None:
-            _, avg_s, unif_s = calc_res
-            st.info(f"📊 **5 點平均 (Avg)：`{avg_s}`** ｜ **Uniformity：`{unif_s}%`**（送出後自動更新 `SPC data` 並寫入 `SPC Viewer` 工作表）")
+            pts_f_pre, avg_s, unif_s = calc_res
+            rng_s = f"{(max(pts_f_pre) - min(pts_f_pre)):.2f}".rstrip("0").rstrip(".")
+            st.info(f"📊 **5 點平均 (Avg)：`{avg_s}`** ｜ **Range (Max-Min)：`{rng_s}`** ｜ **Uniformity：`{unif_s}%`**（送出後自動更新 `SPC data` 並寫入 `SPC Viewer` 工作表）")
 
         target_lbl_json = json.dumps(target_data_aria_label)
         components.html(
@@ -2875,6 +2876,13 @@ def build_spc_group_specs_and_records(df_route, df_spc):
                         else 0.0
                     )
 
+                if len(valid_pts) >= 2:
+                    range_v = max(valid_pts) - min(valid_pts)
+                elif unif_v > 0 and avg_v is not None:
+                    range_v = 2.0 * abs(avg_v) * (unif_v / 100.0)
+                else:
+                    range_v = 0.0
+
                 tm_raw = str(row.get(t_col_s, "")).strip()
                 dt_parsed = _ppt_parse_dt(tm_raw)
                 tm_fmt = dt_parsed.strftime("%Y/%m/%d %H:%M") if dt_parsed else tm_raw
@@ -2896,6 +2904,7 @@ def build_spc_group_specs_and_records(df_route, df_spc):
                     "pts": [round(p, 3) if p is not None else round(avg_v, 3) for p in pts_v],
                     "has_5pts": (len(valid_pts) == 5),
                     "avg": round(avg_v, 2),
+                    "range": round(range_v, 2),
                     "unif": round(unif_v, 2),
                     "recipe": rec_str,
                     "prev_tool": canon_prev_t or prev_t_w,
@@ -4597,7 +4606,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     )
 
     # =====================================================================
-    # Slide 3+: 自動帶出本週有新進點 (Time > cutoff_dt) 的 SPC Group 原生管制圖
+    # Slide 3+: 自動帶出本週有新進點 (Time > cutoff_dt) 的 SPC Group 專頁
+    #           左側上下擺放 Mean Chart 與 Range Chart (Max-Min, 無上下限)；右側放置 Comment
     # =====================================================================
     if df_spc is not None and not df_spc.empty:
         spc_specs_map, spc_recs_map = build_spc_group_specs_and_records(df_route, df_spc)
@@ -4611,7 +4621,24 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
             if new_indices:
                 active_spc_groups.append((g_name, spc_specs_map.get(g_name, {}), g_recs, new_indices))
 
-        def _add_native_spc_chart_block(slide_obj, box_l, box_t, box_w, box_h, g_name, g_spec, g_recs, new_idxs):
+        def _draw_single_spc_chart_card(
+            slide_obj,
+            box_l,
+            box_t,
+            box_w,
+            box_h,
+            chart_title,
+            title_rgb,
+            categories_list,
+            vals_tuple,
+            adj_new_set,
+            show_limits=False,
+            tgt_v=None,
+            ucl_v=None,
+            lcl_v=None,
+            clamp_zero=False,
+            line_rgb=(0, 0, 238),
+        ):
             card = slide_obj.shapes.add_shape(
                 MSO_SHAPE.ROUNDED_RECTANGLE,
                 Inches(box_l),
@@ -4627,82 +4654,37 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
 
             tb_hdr = slide_obj.shapes.add_textbox(
                 Inches(box_l + 0.14),
-                Inches(box_t + 0.06),
+                Inches(box_t + 0.05),
                 Inches(box_w - 0.28),
-                Inches(0.56),
+                Inches(0.28),
             )
             tf_h = tb_hdr.text_frame
             tf_h.word_wrap = True
             tf_h.margin_left = tf_h.margin_right = tf_h.margin_top = tf_h.margin_bottom = 0
+            p_h = tf_h.paragraphs[0]
+            r_ct = p_h.add_run()
+            r_ct.text = f"■ {chart_title}"
+            _ppt_set_run_font(r_ct, font_size=11.0, bold=True, color=title_rgb)
 
-            p_h1 = tf_h.paragraphs[0]
-            r_gn = p_h1.add_run()
-            r_gn.text = f"■ {g_name}"
-            _ppt_set_run_font(r_gn, font_size=12.0, bold=True, color=(192, 0, 0))
-
-            new_wids_str = "、".join([f"{g_recs[idx]['wafer_id']} ({g_recs[idx]['avg']:g})" for idx in new_idxs])
-            r_nw = p_h1.add_run()
-            r_nw.text = f"   ｜ 本週新進點 ({len(new_idxs)}): {new_wids_str}"
-            _ppt_set_run_font(r_nw, font_size=9.5, bold=True, color=(13, 110, 253))
-
-            p_h2 = tf_h.add_paragraph()
-            p_h2.space_before = Pt(2)
-            meta_segs = []
-            prev_t_s = g_spec.get("prev_tool", "")
-            prev_r_s = g_spec.get("prev_recipe", "")
-            if prev_t_s or prev_r_s:
-                pr_disp = f"{prev_t_s} ({prev_r_s})" if (prev_t_s and prev_r_s) else (prev_t_s or prev_r_s)
-                meta_segs.append((f"前一站製程: {pr_disp}", (11, 114, 133), True))
-            if g_spec.get("tool"):
-                me_disp = f"{g_spec['tool']}" + (f" ({g_spec['recipe']})" if g_spec.get("recipe") else "")
-                meta_segs.append((f"量測: {me_disp}", (73, 80, 87), False))
-            if g_spec.get("target") is not None:
-                meta_segs.append((f"Target: {g_spec['target']:g}", (25, 135, 84), True))
-            if g_spec.get("ucl") is not None:
-                meta_segs.append((f"UCL: {g_spec['ucl']:g}", (204, 0, 0), True))
-            if g_spec.get("lcl") is not None:
-                meta_segs.append((f"LCL: {g_spec['lcl']:g}", (204, 0, 0), True))
-
-            for s_idx, (seg_txt, seg_rgb, seg_b) in enumerate(meta_segs):
-                if s_idx > 0:
-                    r_sep = p_h2.add_run()
-                    r_sep.text = "  ｜  "
-                    _ppt_set_run_font(r_sep, font_size=8.5, bold=False, color=(173, 181, 189))
-                r_seg = p_h2.add_run()
-                r_seg.text = seg_txt
-                _ppt_set_run_font(r_seg, font_size=8.5, bold=seg_b, color=seg_rgb)
-
-            max_pts_show = 24
-            if len(g_recs) > max_pts_show:
-                offset_start = len(g_recs) - max_pts_show
-                show_recs = g_recs[offset_start:]
-                adj_new_set = {idx - offset_start for idx in new_idxs if idx >= offset_start}
-            else:
-                show_recs = g_recs
-                adj_new_set = set(new_idxs)
-
-            n_pts = len(show_recs)
+            n_pts = len(categories_list)
             cd = CategoryChartData()
-            cd.categories = [r["wafer_id"] for r in show_recs]
-            avg_tuple = tuple(float(r["avg"]) for r in show_recs)
-            cd.add_series("Avg", avg_tuple)
+            cd.categories = categories_list
+            cd.add_series(chart_title, vals_tuple)
 
-            tgt_v = g_spec.get("target")
-            ucl_v = g_spec.get("ucl")
-            lcl_v = g_spec.get("lcl")
-            series_roles = ["avg"]
-            if tgt_v is not None:
-                cd.add_series("Target", tuple([float(tgt_v)] * n_pts))
-                series_roles.append("target")
-            if ucl_v is not None:
-                cd.add_series("UCL", tuple([float(ucl_v)] * n_pts))
-                series_roles.append("ucl")
-            if lcl_v is not None:
-                cd.add_series("LCL", tuple([float(lcl_v)] * n_pts))
-                series_roles.append("lcl")
+            series_roles = ["main"]
+            if show_limits:
+                if tgt_v is not None:
+                    cd.add_series("Target", tuple([float(tgt_v)] * n_pts))
+                    series_roles.append("target")
+                if ucl_v is not None:
+                    cd.add_series("UCL", tuple([float(ucl_v)] * n_pts))
+                    series_roles.append("ucl")
+                if lcl_v is not None:
+                    cd.add_series("LCL", tuple([float(lcl_v)] * n_pts))
+                    series_roles.append("lcl")
 
-            ch_top = box_t + 0.62
-            ch_h = max(1.40, box_h - 0.68)
+            ch_top = box_t + 0.34
+            ch_h = max(1.30, box_h - 0.40)
             ch_shape = slide_obj.shapes.add_chart(
                 XL_CHART_TYPE.LINE_MARKERS,
                 Inches(box_l + 0.08),
@@ -4716,17 +4698,19 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
 
             for s_i, role in enumerate(series_roles):
                 ser = chart.series[s_i]
-                if role == "avg":
-                    ser.format.line.color.rgb = RGBColor(0, 0, 238)
+                if role == "main":
+                    ser.format.line.color.rgb = RGBColor(*line_rgb)
                     ser.format.line.width = Pt(1.8)
                     ser.marker.style = XL_MARKER_STYLE.CIRCLE
                     ser.marker.size = 5
                     ser.marker.format.fill.solid()
-                    ser.marker.format.fill.fore_color.rgb = RGBColor(0, 0, 238)
-                    ser.marker.format.line.color.rgb = RGBColor(0, 0, 238)
+                    ser.marker.format.fill.fore_color.rgb = RGBColor(*line_rgb)
+                    ser.marker.format.line.color.rgb = RGBColor(*line_rgb)
                     for pt_idx in range(n_pts):
-                        val_p = avg_tuple[pt_idx]
-                        is_oos = (ucl_v is not None and val_p > ucl_v) or (lcl_v is not None and val_p < lcl_v)
+                        val_p = vals_tuple[pt_idx]
+                        is_oos = show_limits and (
+                            (ucl_v is not None and val_p > ucl_v) or (lcl_v is not None and val_p < lcl_v)
+                        )
                         is_new_pt = pt_idx in adj_new_set
                         if is_oos or is_new_pt:
                             pt_obj = ser.points[pt_idx]
@@ -4735,7 +4719,9 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                             pt_rgb = (220, 53, 69) if is_oos else (255, 140, 0)
                             pt_obj.marker.format.fill.solid()
                             pt_obj.marker.format.fill.fore_color.rgb = RGBColor(*pt_rgb)
-                            pt_obj.marker.format.line.color.rgb = RGBColor(160, 0, 0) if is_oos else RGBColor(0, 0, 200)
+                            pt_obj.marker.format.line.color.rgb = (
+                                RGBColor(160, 0, 0) if is_oos else RGBColor(*line_rgb)
+                            )
                 elif role == "target":
                     ser.format.line.color.rgb = RGBColor(25, 135, 84)
                     ser.format.line.width = Pt(1.5)
@@ -4746,12 +4732,21 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                     ser.format.line.dash_style = MSO_LINE_DASH_STYLE.ROUND_DOT
                     ser.marker.style = XL_MARKER_STYLE.NONE
 
-            all_y_vals = list(avg_tuple) + [v for v in (tgt_v, ucl_v, lcl_v) if v is not None]
+            all_y_vals = list(vals_tuple)
+            if show_limits:
+                all_y_vals += [v for v in (tgt_v, ucl_v, lcl_v) if v is not None]
             y_mn, y_mx = min(all_y_vals), max(all_y_vals)
-            y_pad = (y_mx - y_mn) * 0.14 if (y_mx > y_mn) else (abs(y_mx) * 0.1 or 10.0)
+            y_pad = (y_mx - y_mn) * 0.15 if (y_mx > y_mn) else (abs(y_mx) * 0.15 or 10.0)
+            min_scale = round(y_mn - y_pad, 2)
+            if clamp_zero and y_mn >= 0:
+                min_scale = max(0.0, min_scale)
+            max_scale = round(y_mx + y_pad, 2)
+            if max_scale <= min_scale:
+                max_scale = min_scale + 10.0
+
             val_ax = chart.value_axis
-            val_ax.minimum_scale = round(y_mn - y_pad, 2)
-            val_ax.maximum_scale = round(y_mx + y_pad, 2)
+            val_ax.minimum_scale = min_scale
+            val_ax.maximum_scale = max_scale
             val_ax.tick_labels.font.size = Pt(8.0)
             val_ax.tick_labels.font.name = PPT_DEFAULT_FONT
             if val_ax.has_major_gridlines:
@@ -4759,7 +4754,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 val_ax.major_gridlines.format.line.width = Pt(0.75)
 
             cat_ax = chart.category_axis
-            cat_ax.tick_labels.font.size = Pt(7.5 if box_w < 8.0 else 8.2)
+            cat_ax.tick_labels.font.size = Pt(7.8)
             cat_ax.tick_labels.font.name = PPT_DEFAULT_FONT
             txPr = cat_ax._element.find(qn("c:txPr"))
             if txPr is None:
@@ -4779,57 +4774,192 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 if bPr is not None:
                     bPr.set("rot", str(-45 * 60000))
 
-        if active_spc_groups:
-            per_page = 4
-            for pg_start in range(0, len(active_spc_groups), per_page):
-                chunk = active_spc_groups[pg_start : pg_start + per_page]
-                s_spc = prs.slides.add_slide(blank_layout)
-                _ppt_add_tsri_logo(s_spc)
+        for g_name, g_spec, g_recs, new_idxs in active_spc_groups:
+            s_spc = prs.slides.add_slide(blank_layout)
+            _ppt_add_tsri_logo(s_spc)
 
-                leg_spc = s_spc.shapes.add_textbox(Inches(0.12), Inches(0.08), Inches(3.2), Inches(0.85))
-                tf_ls = leg_spc.text_frame
-                tf_ls.margin_left = tf_ls.margin_top = 0
-                for l_i, (l_t, l_c) in enumerate([
-                    ("● 藍點: 歷史量測 Avg", (0, 0, 238)),
-                    ("◆ 橘菱形: 本週新進點", (230, 119, 0)),
-                    ("― 綠線: Target  /  … 紅虛線: UCL & LCL", (25, 135, 84)),
-                ]):
-                    pl = tf_ls.paragraphs[0] if l_i == 0 else tf_ls.add_paragraph()
-                    pl.space_after = Pt(1.5)
-                    rl = pl.add_run()
-                    rl.text = l_t
-                    _ppt_set_run_font(rl, font_size=9.5, bold=True, color=l_c)
+            # 左上角圖例
+            leg_spc = s_spc.shapes.add_textbox(Inches(0.12), Inches(0.08), Inches(3.30), Inches(0.85))
+            tf_ls = leg_spc.text_frame
+            tf_ls.margin_left = tf_ls.margin_top = 0
+            for l_i, (l_t, l_c) in enumerate([
+                ("● 圓點: 歷史量測值 (Mean / Range)", (0, 0, 238)),
+                ("◆ 橘菱形: 本週新進點", (230, 119, 0)),
+                ("― 綠線: Target  /  … 紅虛線: UCL & LCL", (25, 135, 84)),
+            ]):
+                pl = tf_ls.paragraphs[0] if l_i == 0 else tf_ls.add_paragraph()
+                pl.space_after = Pt(1.5)
+                rl = pl.add_run()
+                rl.text = l_t
+                _ppt_set_run_font(rl, font_size=9.5, bold=True, color=l_c)
 
-                tb_ts = s_spc.shapes.add_textbox(Inches(3.10), Inches(0.20), Inches(7.13), Inches(0.62))
-                p_ts = tb_ts.text_frame.paragraphs[0]
-                p_ts.alignment = PP_ALIGN.CENTER
-                r_ts = p_ts.add_run()
-                pg_suffix = f" ({pg_start // per_page + 1})" if len(active_spc_groups) > per_page else ""
-                r_ts.text = f"Weekly SPC Chart Update{pg_suffix}"
-                _ppt_set_run_font(r_ts, font_size=26, bold=True, color=(192, 0, 0))
+            # 頁面主標題
+            tb_ts = s_spc.shapes.add_textbox(Inches(2.90), Inches(0.18), Inches(7.53), Inches(0.65))
+            p_ts = tb_ts.text_frame.paragraphs[0]
+            p_ts.alignment = PP_ALIGN.CENTER
+            r_ts = p_ts.add_run()
+            r_ts.text = f"Weekly SPC Chart — {g_name}"
+            _ppt_set_run_font(r_ts, font_size=26, bold=True, color=(192, 0, 0))
 
-                div_s = s_spc.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.02), Inches(13.333), Inches(1.02))
-                div_s.line.color.rgb = RGBColor(184, 134, 11)
-                div_s.line.width = Pt(2.6)
+            div_s = s_spc.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.02), Inches(13.333), Inches(1.02))
+            div_s.line.color.rgb = RGBColor(184, 134, 11)
+            div_s.line.width = Pt(2.6)
 
-                cnt_c = len(chunk)
-                if cnt_c == 1:
-                    boxes = [(0.22, 1.16, 12.89, 6.12)]
-                elif cnt_c == 2:
-                    boxes = [
-                        (0.22, 1.14, 12.89, 2.98),
-                        (0.22, 4.26, 12.89, 2.98),
-                    ]
-                else:
-                    boxes = [
-                        (0.18, 1.14, 6.38, 2.98),
-                        (6.76, 1.14, 6.38, 2.98),
-                        (0.18, 4.26, 6.38, 2.98),
-                        (6.76, 4.26, 6.38, 2.98),
-                    ]
+            # 上方製程與量測規格摘要條
+            info_bar = s_spc.shapes.add_shape(
+                MSO_SHAPE.ROUNDED_RECTANGLE,
+                Inches(0.18),
+                Inches(1.10),
+                Inches(12.97),
+                Inches(0.36),
+            )
+            info_bar.adjustments[0] = 0.15
+            info_bar.fill.solid()
+            info_bar.fill.fore_color.rgb = RGBColor(248, 249, 250)
+            info_bar.line.color.rgb = RGBColor(222, 226, 230)
+            info_bar.line.width = Pt(1.0)
+            info_bar.vertical_anchor = MSO_ANCHOR.MIDDLE
+            tf_ib = info_bar.text_frame
+            tf_ib.word_wrap = True
+            tf_ib.margin_left = Inches(0.12)
+            tf_ib.margin_right = Inches(0.12)
+            tf_ib.margin_top = tf_ib.margin_bottom = 0
+            p_ib = tf_ib.paragraphs[0]
 
-                for (gn, gsp, grc, nidxs), (bl, bt, bw, bh) in zip(chunk, boxes):
-                    _add_native_spc_chart_block(s_spc, bl, bt, bw, bh, gn, gsp, grc, nidxs)
+            latest_new_rec = g_recs[new_idxs[-1]]
+            prev_t_s = latest_new_rec.get("prev_tool") or g_spec.get("prev_tool", "")
+            prev_r_s = latest_new_rec.get("prev_recipe") or g_spec.get("prev_recipe", "")
+            meta_segs = []
+            if prev_t_s or prev_r_s:
+                pr_disp = f"{prev_t_s} ({prev_r_s})" if (prev_t_s and prev_r_s) else (prev_t_s or prev_r_s)
+                meta_segs.append((f"前一站製程: {pr_disp}", (11, 114, 133), True))
+            if g_spec.get("tool"):
+                me_disp = f"{g_spec['tool']}" + (f" ({g_spec['recipe']})" if g_spec.get("recipe") else "")
+                meta_segs.append((f"量測站點: {me_disp}", (73, 80, 87), False))
+            if g_spec.get("target") is not None:
+                meta_segs.append((f"Target: {g_spec['target']:g}", (25, 135, 84), True))
+            if g_spec.get("ucl") is not None:
+                meta_segs.append((f"UCL: {g_spec['ucl']:g}", (204, 0, 0), True))
+            if g_spec.get("lcl") is not None:
+                meta_segs.append((f"LCL: {g_spec['lcl']:g}", (204, 0, 0), True))
+
+            for s_idx, (seg_txt, seg_rgb, seg_b) in enumerate(meta_segs):
+                if s_idx > 0:
+                    r_sep = p_ib.add_run()
+                    r_sep.text = "   ｜   "
+                    _ppt_set_run_font(r_sep, font_size=9.0, bold=False, color=(173, 181, 189))
+                r_seg = p_ib.add_run()
+                r_seg.text = seg_txt
+                _ppt_set_run_font(r_seg, font_size=9.0, bold=seg_b, color=seg_rgb)
+
+            # 取最近 24 點以保持 X 軸清晰
+            max_pts_show = 24
+            if len(g_recs) > max_pts_show:
+                offset_start = len(g_recs) - max_pts_show
+                show_recs = g_recs[offset_start:]
+                adj_new_set = {idx - offset_start for idx in new_idxs if idx >= offset_start}
+            else:
+                show_recs = g_recs
+                adj_new_set = set(new_idxs)
+
+            cats_list = [r["wafer_id"] for r in show_recs]
+            mean_tuple = tuple(float(r["avg"]) for r in show_recs)
+            range_tuple = tuple(float(r.get("range", 0.0)) for r in show_recs)
+
+            # 左上：Mean Chart (含 Target / UCL / LCL)
+            _draw_single_spc_chart_card(
+                slide_obj=s_spc,
+                box_l=0.18,
+                box_t=1.54,
+                box_w=8.62,
+                box_h=2.82,
+                chart_title="Mean Chart (Avg)",
+                title_rgb=(0, 0, 200),
+                categories_list=cats_list,
+                vals_tuple=mean_tuple,
+                adj_new_set=adj_new_set,
+                show_limits=True,
+                tgt_v=g_spec.get("target"),
+                ucl_v=g_spec.get("ucl"),
+                lcl_v=g_spec.get("lcl"),
+                clamp_zero=False,
+                line_rgb=(0, 0, 238),
+            )
+
+            # 左下：Range Chart (Max - Min，不設上下限)
+            _draw_single_spc_chart_card(
+                slide_obj=s_spc,
+                box_l=0.18,
+                box_t=4.48,
+                box_w=8.62,
+                box_h=2.82,
+                chart_title="Range Chart (Max - Min)",
+                title_rgb=(11, 114, 133),
+                categories_list=cats_list,
+                vals_tuple=range_tuple,
+                adj_new_set=adj_new_set,
+                show_limits=False,
+                clamp_zero=True,
+                line_rgb=(11, 114, 133),
+            )
+
+            # 右側：可編輯 Comment 區塊
+            cmt_card = s_spc.shapes.add_shape(
+                MSO_SHAPE.ROUNDED_RECTANGLE,
+                Inches(8.94),
+                Inches(1.54),
+                Inches(4.21),
+                Inches(5.76),
+            )
+            cmt_card.adjustments[0] = 0.03
+            cmt_card.fill.solid()
+            cmt_card.fill.fore_color.rgb = RGBColor(255, 255, 255)
+            cmt_card.line.color.rgb = RGBColor(218, 222, 226)
+            cmt_card.line.width = Pt(1.1)
+
+            tb_cmt = s_spc.shapes.add_textbox(
+                Inches(9.08),
+                Inches(1.66),
+                Inches(3.93),
+                Inches(5.52),
+            )
+            tf_cmt = tb_cmt.text_frame
+            tf_cmt.word_wrap = True
+            tf_cmt.margin_left = tf_cmt.margin_right = tf_cmt.margin_top = tf_cmt.margin_bottom = 0
+
+            _ppt_add_bullet_header(tf_cmt, True, "Comment:", font_size=13.5)
+
+            _ppt_add_sub_line(
+                tf_cmt,
+                f"本週新進點 ({len(new_idxs)} 片)：",
+                color=(13, 110, 253),
+                bold=True,
+                font_size=10.5,
+            )
+            for n_i in new_idxs[:8]:
+                nr = g_recs[n_i]
+                pt_tag = f" [{nr['prev_tool']}]" if nr.get("prev_tool") else ""
+                _ppt_add_sub_line(
+                    tf_cmt,
+                    f"- {nr['wafer_id']}{pt_tag}: Mean={nr['avg']:g}, R={nr.get('range', 0.0):g}",
+                    color=(33, 37, 41),
+                    bold=False,
+                    font_size=9.5,
+                )
+
+            p_sp = tf_cmt.add_paragraph()
+            p_sp.space_before = Pt(8)
+            r_nt_hdr = p_sp.add_run()
+            r_nt_hdr.text = "      製程說明 / 備註："
+            _ppt_set_run_font(r_nt_hdr, font_size=10.5, bold=True, color=(73, 80, 87))
+
+            _ppt_add_sub_line(
+                tf_cmt,
+                "自行填寫",
+                color=(150, 150, 150),
+                bold=False,
+                font_size=10.5,
+            )
 
     out_buf = BytesIO()
     prs.save(out_buf)
@@ -6548,7 +6678,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
     sorted_groups = sorted(group_specs.keys(), key=lambda x: x.upper())
     placeholder_opt = "-- 請選擇 SPC Group --"
 
-    sp_h1, sp_h2, sp_h3 = st.columns([2.6, 4.0, 1.4], vertical_alignment="bottom")
+    sp_h1, sp_h2, sp_h3, sp_h4 = st.columns([2.4, 2.8, 1.6, 1.2], vertical_alignment="bottom")
     with sp_h1:
         st.markdown(
             "<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.35rem;'>TSRI SPC Viewer System</div>",
@@ -6562,6 +6692,13 @@ def render_spc_viewer_fragment(df_route, df_spc):
             key="spc_viewer_group_select",
         )
     with sp_h3:
+        selected_chart_type = st.selectbox(
+            "Chart Type",
+            options=["Mean Chart", "Range Chart"],
+            index=0,
+            key="spc_viewer_chart_type_select",
+        )
+    with sp_h4:
         if st.button("Refresh Data", use_container_width=True, key="spc_viewer_refresh"):
             clear_all_caches_and_overrides()
             st.rerun()
@@ -6569,6 +6706,8 @@ def render_spc_viewer_fragment(df_route, df_spc):
     # Default 不顯示圖表與摘要，待使用者選取特定 SPC Group 後才展開
     if selected_grp == placeholder_opt:
         return
+
+    is_range_chart = (selected_chart_type == "Range Chart")
 
     spec_info = group_specs.get(
         selected_grp,
@@ -6603,12 +6742,15 @@ def render_spc_viewer_fragment(df_route, df_spc):
             meta_badges.append(f"<b>Tool:</b> {html_lib.escape(spec_info['tool'])}")
         if spec_info.get("recipe"):
             meta_badges.append(f"<b>Recipe:</b> {html_lib.escape(spec_info['recipe'])}")
-        if spec_info.get("target") is not None:
-            meta_badges.append(f"<span style='color:#198754;'><b>Target:</b> {spec_info['target']:g}</span>")
-        if spec_info.get("ucl") is not None:
-            meta_badges.append(f"<span style='color:#dc3545;'><b>UCL:</b> {spec_info['ucl']:g}</span>")
-        if spec_info.get("lcl") is not None:
-            meta_badges.append(f"<span style='color:#dc3545;'><b>LCL:</b> {spec_info['lcl']:g}</span>")
+        if not is_range_chart:
+            if spec_info.get("target") is not None:
+                meta_badges.append(f"<span style='color:#198754;'><b>Target:</b> {spec_info['target']:g}</span>")
+            if spec_info.get("ucl") is not None:
+                meta_badges.append(f"<span style='color:#dc3545;'><b>UCL:</b> {spec_info['ucl']:g}</span>")
+            if spec_info.get("lcl") is not None:
+                meta_badges.append(f"<span style='color:#dc3545;'><b>LCL:</b> {spec_info['lcl']:g}</span>")
+        else:
+            meta_badges.append("<span style='color:#6c757d;'><b>Chart:</b> Range (Max - Min，暫不設定上下限)</span>")
         if meta_badges:
             sep_html = "<span style='color:#ced4da;'>｜</span>"
             st.markdown(
@@ -6627,7 +6769,15 @@ def render_spc_viewer_fragment(df_route, df_spc):
         k: spec_info.get(k)
         for k in ("target", "ucl", "lcl", "module", "tool", "recipe", "desc", "prev_tool", "prev_recipe")
     }
-    payload_json = json.dumps({"group": selected_grp, "specs": clean_spec_json_obj, "records": records}, ensure_ascii=False)
+    payload_json = json.dumps(
+        {
+            "group": selected_grp,
+            "chart_mode": "range" if is_range_chart else "mean",
+            "specs": clean_spec_json_obj,
+            "records": records,
+        },
+        ensure_ascii=False,
+    )
 
     spc_html = f"""
     <!DOCTYPE html>
@@ -6645,7 +6795,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
         }}
         .meta-sep {{ color: #ced4da; user-select: none; }}
         .sub-tab-bar {{
-            border-bottom: 1px solid #dee2e6; margin-bottom: 10px; display: flex; gap: 18px;
+            border-bottom: 1px solid #dee2e6; margin-bottom: 10px; display: flex; gap: 18px; align-items: center;
         }}
         .sub-tab-active {{
             color: #d93025; font-weight: bold; font-size: 13.5px; padding: 6px 4px 8px 4px;
@@ -6699,7 +6849,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
         <div id="dynamic_meta_bar" class="meta-bar"></div>
 
         <div class="sub-tab-bar">
-            <span class="sub-tab-active">📈 SPC Chart &amp; Wafer Map</span>
+            <span id="sub_tab_lbl" class="sub-tab-active">📈 SPC Chart &amp; Wafer Map</span>
         </div>
 
         <div class="ctrl-bar">
@@ -6764,7 +6914,29 @@ def render_spc_viewer_fragment(df_route, df_spc):
     const DATA = {payload_json};
     const RECS = DATA.records || [];
     const SPECS = DATA.specs || {{}};
+    const IS_RANGE = (DATA.chart_mode === 'range');
     let curIdx = Math.max(0, RECS.length - 1);
+
+    // 切換 Mean Chart / Range Chart 時自動保留先前點選的 Wafer ID
+    try {{
+        const savedWid = sessionStorage.getItem('spc_cur_wid_' + DATA.group);
+        if (savedWid) {{
+            const foundIdx = RECS.findIndex(r => r.wafer_id === savedWid);
+            if (foundIdx !== -1) curIdx = foundIdx;
+        }}
+        const savedXMode = sessionStorage.getItem('spc_xmode_' + DATA.group);
+        if (savedXMode && ['wafer', 'time', 'tool'].includes(savedXMode)) {{
+            const rad = document.querySelector('input[name="xaxis_mode"][value="' + savedXMode + '"]');
+            if (rad) rad.checked = true;
+        }}
+    }} catch (e) {{}}
+
+    const subTabEl = document.getElementById('sub_tab_lbl');
+    if (subTabEl) {{
+        subTabEl.textContent = IS_RANGE
+            ? '📈 SPC Range Chart (Max - Min) & Wafer Map'
+            : '📈 SPC Mean Chart & Wafer Map';
+    }}
 
     const TOOL_PALETTE = [
         '#0d6efd', // 鮮藍
@@ -6806,7 +6978,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
     function syncFrameHeight() {{
         try {{
             if (window.frameElement) {{
-                const h = Math.max(1010, document.documentElement.scrollHeight + 28);
+                const h = Math.max(1020, document.documentElement.scrollHeight + 28);
                 window.frameElement.style.height = h + 'px';
             }}
         }} catch (e) {{}}
@@ -6824,6 +6996,14 @@ def render_spc_viewer_fragment(df_route, df_spc):
         return s;
     }}
 
+    function getRecRange(r) {{
+        if (r.range !== undefined && r.range !== null && !isNaN(r.range)) return Number(r.range);
+        if (Array.isArray(r.pts) && r.pts.length >= 2) {{
+            return Math.round((Math.max(...r.pts) - Math.min(...r.pts)) * 100) / 100;
+        }}
+        return 0.0;
+    }}
+
     // 動態更新最上方摘要列：前一站製程機台 & 前一站 Recipe 僅顯示「當前點選晶圓」的前一站資訊！
     function updateTopMetaBar() {{
         const barEl = document.getElementById('dynamic_meta_bar');
@@ -6839,14 +7019,18 @@ def render_spc_viewer_fragment(df_route, df_spc):
         if (SPECS.module) badges.push(`<span><b>Module:</b> ${{escHtml(SPECS.module)}}</span>`);
         if (SPECS.tool) badges.push(`<span><b>Tool:</b> ${{escHtml(SPECS.tool)}}</span>`);
         if (SPECS.recipe) badges.push(`<span><b>Recipe:</b> ${{escHtml(SPECS.recipe)}}</span>`);
-        if (SPECS.target !== null && SPECS.target !== undefined) {{
-            badges.push(`<span style="color:#198754;"><b>Target:</b> ${{escHtml(SPECS.target)}}</span>`);
-        }}
-        if (SPECS.ucl !== null && SPECS.ucl !== undefined) {{
-            badges.push(`<span style="color:#dc3545;"><b>UCL:</b> ${{escHtml(SPECS.ucl)}}</span>`);
-        }}
-        if (SPECS.lcl !== null && SPECS.lcl !== undefined) {{
-            badges.push(`<span style="color:#dc3545;"><b>LCL:</b> ${{escHtml(SPECS.lcl)}}</span>`);
+        if (!IS_RANGE) {{
+            if (SPECS.target !== null && SPECS.target !== undefined) {{
+                badges.push(`<span style="color:#198754;"><b>Target:</b> ${{escHtml(SPECS.target)}}</span>`);
+            }}
+            if (SPECS.ucl !== null && SPECS.ucl !== undefined) {{
+                badges.push(`<span style="color:#dc3545;"><b>UCL:</b> ${{escHtml(SPECS.ucl)}}</span>`);
+            }}
+            if (SPECS.lcl !== null && SPECS.lcl !== undefined) {{
+                badges.push(`<span style="color:#dc3545;"><b>LCL:</b> ${{escHtml(SPECS.lcl)}}</span>`);
+            }}
+        }} else {{
+            badges.push(`<span style="color:#6c757d;"><b>Chart:</b> Range (Max - Min，暫不設定上下限)</span>`);
         }}
         barEl.innerHTML = badges.join('<span class="meta-sep">｜</span>');
     }}
@@ -6854,6 +7038,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
     const selEl = document.getElementById('cur_wid_sel');
     RECS.forEach((r, idx) => {{
         r.time_disp = fmtTimeJS(r.time);
+        r.range_val = getRecRange(r);
         const opt = document.createElement('option');
         opt.value = String(idx);
         opt.textContent = r.wafer_id;
@@ -6871,6 +7056,9 @@ def render_spc_viewer_fragment(df_route, df_spc):
         if (idx < 0 || idx >= RECS.length) return;
         curIdx = idx;
         selEl.value = String(idx);
+        try {{
+            sessionStorage.setItem('spc_cur_wid_' + DATA.group, RECS[idx].wafer_id);
+        }} catch (e) {{}}
         updateTopMetaBar();
         drawSpcChart();
         drawWaferAndSummary();
@@ -6913,10 +7101,14 @@ def render_spc_viewer_fragment(df_route, df_spc):
     window.drawSpcChart = function() {{
         if (typeof Plotly === 'undefined') return;
         const modeVal = document.querySelector('input[name="xaxis_mode"]:checked').value;
+        try {{
+            sessionStorage.setItem('spc_xmode_' + DATA.group, modeVal);
+        }} catch (e) {{}}
         const byTime = (modeVal === 'time');
         const byTool = (modeVal === 'tool');
 
-        const yValsAll = RECS.map(r => r.avg);
+        const yValsAll = RECS.map(r => IS_RANGE ? r.range_val : r.avg);
+        const defaultLineCol = IS_RANGE ? '#0b7285' : '#0000ff';
         const traces = [];
         const shapes = [];
         const annotations = [];
@@ -6928,8 +7120,10 @@ def render_spc_viewer_fragment(df_route, df_spc):
             tickTexts = RECS.map(r => byTime ? (r.time_disp || r.wafer_id) : r.wafer_id);
             const sizes = RECS.map((_, i) => (i === curIdx ? 11 : 5.5));
             const colors = RECS.map(r => {{
-                if ((SPECS.ucl !== null && r.avg > SPECS.ucl) || (SPECS.lcl !== null && r.avg < SPECS.lcl)) return '#dc3545';
-                return '#0000ff';
+                if (!IS_RANGE && ((SPECS.ucl !== null && r.avg > SPECS.ucl) || (SPECS.lcl !== null && r.avg < SPECS.lcl))) {{
+                    return '#dc3545';
+                }}
+                return defaultLineCol;
             }});
 
             traces.push({{
@@ -6937,12 +7131,13 @@ def render_spc_viewer_fragment(df_route, df_spc):
                 y: yValsAll,
                 customdata: RECS.map((_, i) => i),
                 mode: 'lines+markers',
-                name: 'Avg',
-                line: {{ color: '#0000ff', width: 2 }},
+                name: IS_RANGE ? 'Range' : 'Mean',
+                line: {{ color: defaultLineCol, width: 2 }},
                 marker: {{ size: sizes, color: colors }},
                 text: RECS.map(r =>
                     `Wafer: ${{r.wafer_id}}<br>前站機台: ${{r.prev_tool || '—'}}<br>前站 Recipe: ${{r.prev_recipe || '—'}}` +
-                    `<br>Avg: ${{fmtNum(r.avg, 2)}}<br>Unif: ${{r.unif.toFixed(2)}} %<br>Time: ${{r.time_disp || 'N/A'}}`
+                    `<br>Mean (Avg): ${{fmtNum(r.avg, 2)}}<br>Range (Max-Min): ${{fmtNum(r.range_val, 2)}}` +
+                    `<br>Unif: ${{r.unif.toFixed(2)}} %<br>Time: ${{r.time_disp || 'N/A'}}`
                 ),
                 hoverinfo: 'text'
             }});
@@ -6973,20 +7168,24 @@ def render_spc_viewer_fragment(df_route, df_spc):
 
                 items.forEach(it => {{
                     const xk = 'slot_' + slotCursor;
+                    const yPlot = IS_RANGE ? it.r.range_val : it.r.avg;
                     xKeys.push(xk);
                     tickTexts.push(it.r.wafer_id);
                     tX.push(xk);
-                    tY.push(it.r.avg);
+                    tY.push(yPlot);
                     tCustom.push(it.origIdx);
 
                     const isSelected = (it.origIdx === curIdx);
-                    const isOos = (SPECS.ucl !== null && it.r.avg > SPECS.ucl) || (SPECS.lcl !== null && it.r.avg < SPECS.lcl);
+                    const isOos = !IS_RANGE && (
+                        (SPECS.ucl !== null && it.r.avg > SPECS.ucl) || (SPECS.lcl !== null && it.r.avg < SPECS.lcl)
+                    );
                     tSizes.push(isSelected ? 12 : 6.5);
                     tColors.push(isOos ? '#dc3545' : baseColor);
                     tLines.push(isSelected ? '#111111' : baseColor);
                     tHover.push(
                         `<b>[${{tName}}]</b> ${{it.r.wafer_id}}<br>前站 Recipe: ${{it.r.prev_recipe || '—'}}` +
-                        `<br>Avg: ${{fmtNum(it.r.avg, 2)}}<br>Unif: ${{it.r.unif.toFixed(2)}} %<br>Time: ${{it.r.time_disp || 'N/A'}}`
+                        `<br>Mean (Avg): ${{fmtNum(it.r.avg, 2)}}<br>Range (Max-Min): ${{fmtNum(it.r.range_val, 2)}}` +
+                        `<br>Unif: ${{it.r.unif.toFixed(2)}} %<br>Time: ${{it.r.time_disp || 'N/A'}}`
                     );
                     slotCursor += 1;
                 }});
@@ -7019,7 +7218,6 @@ def render_spc_viewer_fragment(df_route, df_spc):
                     font: {{ size: 12, color: baseColor }}
                 }});
 
-                // 在不同機台區塊之間畫出垂直分隔虛線，視覺更清晰分開
                 if (tIdx < sortedToolNames.length - 1) {{
                     shapes.push({{
                         type: 'line',
@@ -7035,18 +7233,21 @@ def render_spc_viewer_fragment(df_route, df_spc):
             }});
         }}
 
-        if (SPECS.ucl !== null) {{
-            shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.ucl, y1: SPECS.ucl, line: {{ color: '#ff0000', width: 1.8, dash: 'dot' }} }});
-        }}
-        if (SPECS.target !== null) {{
-            shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.target, y1: SPECS.target, line: {{ color: '#198754', width: 1.6 }} }});
-        }}
-        if (SPECS.lcl !== null) {{
-            shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.lcl, y1: SPECS.lcl, line: {{ color: '#ff0000', width: 1.8, dash: 'dot' }} }});
+        // Range Chart 暫不設定上下限；僅 Mean Chart 繪製 Target / UCL / LCL
+        if (!IS_RANGE) {{
+            if (SPECS.ucl !== null) {{
+                shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.ucl, y1: SPECS.ucl, line: {{ color: '#ff0000', width: 1.8, dash: 'dot' }} }});
+            }}
+            if (SPECS.target !== null) {{
+                shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.target, y1: SPECS.target, line: {{ color: '#198754', width: 1.6 }} }});
+            }}
+            if (SPECS.lcl !== null) {{
+                shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.lcl, y1: SPECS.lcl, line: {{ color: '#ff0000', width: 1.8, dash: 'dot' }} }});
+            }}
         }}
 
         const yAxisCfg = {{
-            title: {{ text: '量測值', standoff: 10 }},
+            title: {{ text: IS_RANGE ? 'Range (Max - Min)' : '量測值', standoff: 10 }},
             automargin: true,
             gridcolor: '#e9ecef',
             zeroline: false
@@ -7058,11 +7259,14 @@ def render_spc_viewer_fragment(df_route, df_spc):
             if (!isNaN(yMin) && !isNaN(yMax) && yMax > yMin) yAxisCfg.range = [yMin, yMax];
             if (!isNaN(yDt) && yDt > 0) yAxisCfg.dtick = yDt;
         }} else {{
-            const allRef = yValsAll.concat([SPECS.ucl, SPECS.target, SPECS.lcl].filter(v => v !== null && v !== undefined));
+            const allRef = IS_RANGE
+                ? yValsAll
+                : yValsAll.concat([SPECS.ucl, SPECS.target, SPECS.lcl].filter(v => v !== null && v !== undefined));
             const mn = Math.min(...allRef);
             const mx = Math.max(...allRef);
-            const pad = (mx - mn) > 0 ? (mx - mn) * 0.12 : (Math.abs(mx) * 0.1 || 10);
-            yAxisCfg.range = [mn - pad, mx + pad];
+            const pad = (mx - mn) > 0 ? (mx - mn) * 0.14 : (Math.abs(mx) * 0.15 || 10);
+            const lowerBound = (IS_RANGE && mn >= 0) ? Math.max(0, mn - pad) : (mn - pad);
+            yAxisCfg.range = [lowerBound, mx + pad];
         }}
 
         const plotEl = document.getElementById('spc_plot_div');
@@ -7223,7 +7427,8 @@ def render_spc_viewer_fragment(df_route, df_spc):
             `<tr><td>前一站製程機台 / Recipe</td><td>${{escHtml(prevProcStr)}}</td></tr>`,
             `<tr><td>Time</td><td>${{escHtml(rec.time_disp || '—')}}</td></tr>`,
             ...ptLabels.map((nm, i) => `<tr><td>${{nm}}</td><td>${{String(Math.round(pts[i] * 100) / 100)}}</td></tr>`),
-            `<tr style="font-weight:bold;"><td>Avg</td><td>${{Number(rec.avg).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`,
+            `<tr style="font-weight:bold;"><td>Avg (Mean)</td><td>${{Number(rec.avg).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`,
+            `<tr style="font-weight:bold; color:#0b7285;"><td>Range (Max - Min)</td><td>${{Number(rec.range_val).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`,
             `<tr style="font-weight:bold;"><td>Uniformity</td><td>${{rec.unif.toFixed(2)}} %</td></tr>`
         ];
         document.getElementById('sum_tbody').innerHTML = rowsHtml.join('');
@@ -7242,7 +7447,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
     </body>
     </html>
     """
-    components.html(spc_html, height=1100, scrolling=False)
+    components.html(spc_html, height=1130, scrolling=False)
 
 # =========================================================================
 # 2.95 Upload New Wafer 直接內嵌式「拖曳排序 + 插入步驟 + 全欄位編輯器」
