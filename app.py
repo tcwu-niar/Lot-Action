@@ -19,6 +19,8 @@ try:
     from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
     from pptx.enum.shapes import MSO_SHAPE, MSO_CONNECTOR
     from pptx.enum.dml import MSO_LINE_DASH_STYLE
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE, XL_MARKER_STYLE
     from pptx.oxml.xmlchemy import OxmlElement
     from pptx.oxml.ns import qn
     HAS_PPTX_GEN = True
@@ -2633,6 +2635,15 @@ def _ppt_parse_dt(raw_val):
     s = str(raw_val).strip()
     if not s or s.upper() in ["NAN", "NONE", "BANK", "HOLD", "INPR", "SCRP", "SKIP"]:
         return None
+    # 若為 ISO 8601 UTC 字串 (例如 2026-12-10T08:11:00.000Z)，自動轉為台灣時區 (UTC+8)
+    if re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$", s, flags=re.IGNORECASE):
+        try:
+            dt_utc = pd.to_datetime(s, utc=True)
+            if pd.notna(dt_utc):
+                tw_tz_iso = datetime.timezone(datetime.timedelta(hours=8))
+                return dt_utc.tz_convert(tw_tz_iso).to_pydatetime().replace(tzinfo=None)
+        except Exception:
+            pass
     is_pm = any(tok in s for tok in ["下午", "晚上", "PM", "pm"])
     is_am = any(tok in s for tok in ["上午", "凌晨", "AM", "am"])
     s_clean = s.replace("年", "-").replace("月", "-").replace("日", " ")
@@ -2684,6 +2695,221 @@ def _ppt_parse_dt(raw_val):
     except Exception:
         pass
     return None
+
+def format_spc_time_str(raw_val):
+    """將任意時間字串統一格式化為 YYYY/MM/DD HH:MM"""
+    dt = _ppt_parse_dt(raw_val)
+    if dt is not None:
+        return dt.strftime("%Y/%m/%d %H:%M")
+    return str(raw_val or "").strip()
+
+def build_spc_group_specs_and_records(df_route, df_spc):
+    """彙整母表 (route_template) 與 SPC Viewer 工作表之所有 SPC Group 規格、前一站製程機台/Recipe 與量測紀錄"""
+    group_specs = {}
+    wafer_prev_proc_map = {}
+
+    if df_route is not None and not df_route.empty:
+        w_col = next((c for c in df_route.columns if str(c).strip().lower() in ("wafer id", "id", "wafer")), None)
+        sg_col = next((c for c in df_route.columns if str(c).strip().lower() in ("spc group", "spc_group")), None)
+        tgt_col = next((c for c in df_route.columns if str(c).strip().lower() == "target"), None)
+        ucl_col = next((c for c in df_route.columns if str(c).strip().lower() == "ucl"), None)
+        lcl_col = next((c for c in df_route.columns if str(c).strip().lower() == "lcl"), None)
+        mod_col = next((c for c in df_route.columns if "module" in str(c).lower()), None)
+        tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), None)
+        rec_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), None)
+        desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), None)
+        fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), None)
+
+        if sg_col:
+            rows_list = df_route.to_dict("records")
+            for idx_r, r in enumerate(rows_list):
+                g_name = str(r.get(sg_col, "")).strip()
+                if not g_name or g_name.lower() in ("nan", "none"):
+                    continue
+                info = group_specs.setdefault(
+                    g_name,
+                    {
+                        "target": None,
+                        "ucl": None,
+                        "lcl": None,
+                        "module": "",
+                        "tool": "",
+                        "recipe": "",
+                        "desc": "",
+                        "prev_tool": "",
+                        "prev_recipe": "",
+                        "prev_tools_list": [],
+                        "prev_recipes_list": [],
+                    },
+                )
+                for k_sp, col_sp in (("target", tgt_col), ("ucl", ucl_col), ("lcl", lcl_col)):
+                    if col_sp and info[k_sp] is None:
+                        raw_num = str(r.get(col_sp, "")).strip().replace(",", "")
+                        if raw_num:
+                            try:
+                                info[k_sp] = float(raw_num)
+                            except ValueError:
+                                pass
+                for k_meta, col_meta in (("module", mod_col), ("tool", tool_col), ("recipe", rec_col), ("desc", desc_col)):
+                    if col_meta and not info[k_meta]:
+                        mv = str(r.get(col_meta, "")).strip()
+                        if mv and mv.lower() not in ("nan", "none"):
+                            info[k_meta] = mv
+
+                # 向上回溯同一片 Wafer 的前一個非量測製程站點 (Process Tool & Recipe)
+                cur_wid = str(r.get(w_col, "")).strip() if w_col else ""
+                found_prev_t, found_prev_r = "", ""
+                for back_i in range(idx_r - 1, -1, -1):
+                    pr = rows_list[back_i]
+                    if w_col and str(pr.get(w_col, "")).strip().upper() != cur_wid.upper():
+                        break
+                    if fco_col and str(pr.get(fco_col, "")).strip().upper() == "SKIP":
+                        continue
+                    pm = str(pr.get(mod_col, "")).strip() if mod_col else ""
+                    pt_raw = str(pr.get(tool_col, "")).strip() if tool_col else ""
+                    pt_canon = _match_route_tool_to_canonical(pt_raw) if pt_raw else ""
+                    if is_me_measurement_step(pm, pt_canon):
+                        continue
+                    found_prev_t = re.sub(r"\s+", " ", pt_raw).strip()
+                    found_prev_r = re.sub(r"\s+", " ", str(pr.get(rec_col, "")).strip()) if rec_col else ""
+                    break
+
+                # 若前幾站皆為 ME 而未抓到非 ME 站，退而取緊鄰的上一站 (Step - 1)
+                if not found_prev_t and idx_r > 0:
+                    pr_imm = rows_list[idx_r - 1]
+                    if not w_col or str(pr_imm.get(w_col, "")).strip().upper() == cur_wid.upper():
+                        found_prev_t = re.sub(r"\s+", " ", str(pr_imm.get(tool_col, "")).strip()) if tool_col else ""
+                        found_prev_r = re.sub(r"\s+", " ", str(pr_imm.get(rec_col, "")).strip()) if rec_col else ""
+
+                if found_prev_t and found_prev_t not in info["prev_tools_list"]:
+                    info["prev_tools_list"].append(found_prev_t)
+                if found_prev_r and found_prev_r not in info["prev_recipes_list"]:
+                    info["prev_recipes_list"].append(found_prev_r)
+                if cur_wid and (found_prev_t or found_prev_r):
+                    wafer_prev_proc_map[(g_name.upper(), cur_wid.upper())] = (found_prev_t, found_prev_r)
+
+    for _, inf in group_specs.items():
+        if inf["prev_tools_list"]:
+            inf["prev_tool"] = " / ".join(inf["prev_tools_list"][-3:])
+        if inf["prev_recipes_list"]:
+            inf["prev_recipe"] = " / ".join(inf["prev_recipes_list"][-2:])
+
+    if df_spc is not None and not df_spc.empty:
+        g_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "group"), "Group")
+        if g_col_s in df_spc.columns:
+            for gv in df_spc[g_col_s].tolist():
+                gs = str(gv).strip()
+                if gs and gs.lower() not in ("nan", "none"):
+                    group_specs.setdefault(
+                        gs,
+                        {
+                            "target": None,
+                            "ucl": None,
+                            "lcl": None,
+                            "module": "",
+                            "tool": "",
+                            "recipe": "",
+                            "desc": "",
+                            "prev_tool": "",
+                            "prev_recipe": "",
+                            "prev_tools_list": [],
+                            "prev_recipes_list": [],
+                        },
+                    )
+
+    records_by_group = {gk: [] for gk in group_specs}
+    group_canonical_name = {gk.upper(): gk for gk in group_specs}
+
+    if df_spc is not None and not df_spc.empty:
+        g_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "group"), "Group")
+        t_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "time"), "Time")
+        w_col_s = next((c for c in df_spc.columns if str(c).strip().lower() in ("wafer_id", "wafer id")), "Wafer_ID")
+        r_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "recipe"), "Recipe")
+        avg_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "avg"), "Avg")
+        unif_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "unif"), "Unif")
+
+        if g_col_s in df_spc.columns and w_col_s in df_spc.columns:
+            for row_order, (_, row) in enumerate(df_spc.iterrows()):
+                g_raw = str(row.get(g_col_s, "")).strip()
+                wid_v = str(row.get(w_col_s, "")).strip()
+                if not g_raw or not wid_v:
+                    continue
+                g_canon = group_canonical_name.get(g_raw.upper(), g_raw)
+                spec_inf = group_specs.setdefault(
+                    g_canon,
+                    {
+                        "target": None,
+                        "ucl": None,
+                        "lcl": None,
+                        "module": "",
+                        "tool": "",
+                        "recipe": "",
+                        "desc": "",
+                        "prev_tool": "",
+                        "prev_recipe": "",
+                        "prev_tools_list": [],
+                        "prev_recipes_list": [],
+                    },
+                )
+                pts_v = []
+                for i in range(1, 6):
+                    pt_raw = str(row.get(f"Pt_{i}", "")).strip().replace(",", "")
+                    try:
+                        pts_v.append(float(pt_raw))
+                    except ValueError:
+                        pts_v.append(None)
+                valid_pts = [p for p in pts_v if p is not None]
+                try:
+                    avg_v = float(str(row.get(avg_col_s, "")).strip().replace(",", ""))
+                except ValueError:
+                    avg_v = (sum(valid_pts) / len(valid_pts)) if valid_pts else None
+                if avg_v is None:
+                    continue
+                raw_unif = str(row.get(unif_col_s, "")).strip().replace("%", "").replace(",", "")
+                try:
+                    unif_v = float(raw_unif)
+                except ValueError:
+                    unif_v = (
+                        ((max(valid_pts) - min(valid_pts)) / (2.0 * abs(avg_v)) * 100.0)
+                        if (len(valid_pts) == 5 and abs(avg_v) > 1e-12)
+                        else 0.0
+                    )
+
+                tm_raw = str(row.get(t_col_s, "")).strip()
+                dt_parsed = _ppt_parse_dt(tm_raw)
+                tm_fmt = dt_parsed.strftime("%Y/%m/%d %H:%M") if dt_parsed else tm_raw
+                sort_ts = dt_parsed.timestamp() if dt_parsed else 0.0
+
+                prev_t_w, prev_r_w = wafer_prev_proc_map.get((g_canon.upper(), wid_v.upper()), ("", ""))
+                rec_str = str(row.get(r_col_s, "")).strip() or prev_r_w or spec_inf.get("prev_recipe", "") or spec_inf.get("recipe", "")
+
+                records_by_group.setdefault(g_canon, []).append({
+                    "wafer_id": wid_v,
+                    "time": tm_fmt,
+                    "dt_obj": dt_parsed,
+                    "sort_ts": sort_ts,
+                    "row_order": row_order,
+                    "pts": [round(p, 3) if p is not None else round(avg_v, 3) for p in pts_v],
+                    "has_5pts": (len(valid_pts) == 5),
+                    "avg": round(avg_v, 2),
+                    "unif": round(unif_v, 2),
+                    "recipe": rec_str,
+                    "prev_tool": prev_t_w or spec_inf.get("prev_tool", ""),
+                    "prev_recipe": prev_r_w or spec_inf.get("prev_recipe", ""),
+                })
+
+    for gk, r_list in records_by_group.items():
+        r_list.sort(key=lambda r: (0 if r["sort_ts"] > 0 else 1, r["sort_ts"], r["row_order"]))
+        if not group_specs[gk].get("prev_recipe"):
+            distinct_r = []
+            for r_it in r_list:
+                rv = r_it.get("recipe", "")
+                if rv and rv != group_specs[gk].get("recipe", "") and rv not in distinct_r:
+                    distinct_r.append(rv)
+            if distinct_r:
+                group_specs[gk]["prev_recipe"] = " / ".join(distinct_r[-2:])
+
+    return group_specs, records_by_group
 
 def _ppt_format_tech_label(tech_str, is_15):
     cat = normalize_tech_category(tech_str, is_15)
@@ -3007,7 +3233,7 @@ def _ppt_reconstruct_prev_step(w_group, df_logs, wid, step_col, fco_col, cutoff_
 
     return (non_empty_steps[0], False)
 
-def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None, only_leading_wafer=False):
+def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cutoff_date=None, only_leading_wafer=False):
     tw_tz = datetime.timezone(datetime.timedelta(hours=8))
     now_tw = datetime.datetime.now(tw_tz).replace(tzinfo=None)
     today_date = now_tw.date()
@@ -4366,6 +4592,241 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         watch_table_rows,
     )
 
+    # =====================================================================
+    # Slide 3+: 自動帶出本週有新進點 (Time > cutoff_dt) 的 SPC Group 原生管制圖
+    # =====================================================================
+    if df_spc is not None and not df_spc.empty:
+        spc_specs_map, spc_recs_map = build_spc_group_specs_and_records(df_route, df_spc)
+        active_spc_groups = []
+        for g_name in sorted(spc_recs_map.keys(), key=lambda x: x.upper()):
+            g_recs = spc_recs_map.get(g_name, [])
+            new_indices = [
+                i_r for i_r, r_item in enumerate(g_recs)
+                if r_item.get("dt_obj") is not None and r_item["dt_obj"] > cutoff_dt
+            ]
+            if new_indices:
+                active_spc_groups.append((g_name, spc_specs_map.get(g_name, {}), g_recs, new_indices))
+
+        def _add_native_spc_chart_block(slide_obj, box_l, box_t, box_w, box_h, g_name, g_spec, g_recs, new_idxs):
+            card = slide_obj.shapes.add_shape(
+                MSO_SHAPE.ROUNDED_RECTANGLE,
+                Inches(box_l),
+                Inches(box_t),
+                Inches(box_w),
+                Inches(box_h),
+            )
+            card.adjustments[0] = 0.03
+            card.fill.solid()
+            card.fill.fore_color.rgb = RGBColor(255, 255, 255)
+            card.line.color.rgb = RGBColor(218, 222, 226)
+            card.line.width = Pt(1.1)
+
+            tb_hdr = slide_obj.shapes.add_textbox(
+                Inches(box_l + 0.14),
+                Inches(box_t + 0.06),
+                Inches(box_w - 0.28),
+                Inches(0.56),
+            )
+            tf_h = tb_hdr.text_frame
+            tf_h.word_wrap = True
+            tf_h.margin_left = tf_h.margin_right = tf_h.margin_top = tf_h.margin_bottom = 0
+
+            p_h1 = tf_h.paragraphs[0]
+            r_gn = p_h1.add_run()
+            r_gn.text = f"■ {g_name}"
+            _ppt_set_run_font(r_gn, font_size=12.0, bold=True, color=(192, 0, 0))
+
+            new_wids_str = "、".join([f"{g_recs[idx]['wafer_id']} ({g_recs[idx]['avg']:g})" for idx in new_idxs])
+            r_nw = p_h1.add_run()
+            r_nw.text = f"   ｜ 本週新進點 ({len(new_idxs)}): {new_wids_str}"
+            _ppt_set_run_font(r_nw, font_size=9.5, bold=True, color=(13, 110, 253))
+
+            p_h2 = tf_h.add_paragraph()
+            p_h2.space_before = Pt(2)
+            meta_segs = []
+            prev_t_s = g_spec.get("prev_tool", "")
+            prev_r_s = g_spec.get("prev_recipe", "")
+            if prev_t_s or prev_r_s:
+                pr_disp = f"{prev_t_s} ({prev_r_s})" if (prev_t_s and prev_r_s) else (prev_t_s or prev_r_s)
+                meta_segs.append((f"前一站製程: {pr_disp}", (11, 114, 133), True))
+            if g_spec.get("tool"):
+                me_disp = f"{g_spec['tool']}" + (f" ({g_spec['recipe']})" if g_spec.get("recipe") else "")
+                meta_segs.append((f"量測: {me_disp}", (73, 80, 87), False))
+            if g_spec.get("target") is not None:
+                meta_segs.append((f"Target: {g_spec['target']:g}", (25, 135, 84), True))
+            if g_spec.get("ucl") is not None:
+                meta_segs.append((f"UCL: {g_spec['ucl']:g}", (204, 0, 0), True))
+            if g_spec.get("lcl") is not None:
+                meta_segs.append((f"LCL: {g_spec['lcl']:g}", (204, 0, 0), True))
+
+            for s_idx, (seg_txt, seg_rgb, seg_b) in enumerate(meta_segs):
+                if s_idx > 0:
+                    r_sep = p_h2.add_run()
+                    r_sep.text = "  ｜  "
+                    _ppt_set_run_font(r_sep, font_size=8.5, bold=False, color=(173, 181, 189))
+                r_seg = p_h2.add_run()
+                r_seg.text = seg_txt
+                _ppt_set_run_font(r_seg, font_size=8.5, bold=seg_b, color=seg_rgb)
+
+            max_pts_show = 24
+            if len(g_recs) > max_pts_show:
+                offset_start = len(g_recs) - max_pts_show
+                show_recs = g_recs[offset_start:]
+                adj_new_set = {idx - offset_start for idx in new_idxs if idx >= offset_start}
+            else:
+                show_recs = g_recs
+                adj_new_set = set(new_idxs)
+
+            n_pts = len(show_recs)
+            cd = CategoryChartData()
+            cd.categories = [r["wafer_id"] for r in show_recs]
+            avg_tuple = tuple(float(r["avg"]) for r in show_recs)
+            cd.add_series("Avg", avg_tuple)
+
+            tgt_v = g_spec.get("target")
+            ucl_v = g_spec.get("ucl")
+            lcl_v = g_spec.get("lcl")
+            series_roles = ["avg"]
+            if tgt_v is not None:
+                cd.add_series("Target", tuple([float(tgt_v)] * n_pts))
+                series_roles.append("target")
+            if ucl_v is not None:
+                cd.add_series("UCL", tuple([float(ucl_v)] * n_pts))
+                series_roles.append("ucl")
+            if lcl_v is not None:
+                cd.add_series("LCL", tuple([float(lcl_v)] * n_pts))
+                series_roles.append("lcl")
+
+            ch_top = box_t + 0.62
+            ch_h = max(1.40, box_h - 0.68)
+            ch_shape = slide_obj.shapes.add_chart(
+                XL_CHART_TYPE.LINE_MARKERS,
+                Inches(box_l + 0.08),
+                Inches(ch_top),
+                Inches(box_w - 0.16),
+                Inches(ch_h),
+                cd,
+            )
+            chart = ch_shape.chart
+            chart.has_legend = False
+
+            for s_i, role in enumerate(series_roles):
+                ser = chart.series[s_i]
+                if role == "avg":
+                    ser.format.line.color.rgb = RGBColor(0, 0, 238)
+                    ser.format.line.width = Pt(1.8)
+                    ser.marker.style = XL_MARKER_STYLE.CIRCLE
+                    ser.marker.size = 5
+                    ser.marker.format.fill.solid()
+                    ser.marker.format.fill.fore_color.rgb = RGBColor(0, 0, 238)
+                    ser.marker.format.line.color.rgb = RGBColor(0, 0, 238)
+                    for pt_idx in range(n_pts):
+                        val_p = avg_tuple[pt_idx]
+                        is_oos = (ucl_v is not None and val_p > ucl_v) or (lcl_v is not None and val_p < lcl_v)
+                        is_new_pt = pt_idx in adj_new_set
+                        if is_oos or is_new_pt:
+                            pt_obj = ser.points[pt_idx]
+                            pt_obj.marker.style = XL_MARKER_STYLE.DIAMOND if is_new_pt else XL_MARKER_STYLE.CIRCLE
+                            pt_obj.marker.size = 9 if is_new_pt else 7
+                            pt_rgb = (220, 53, 69) if is_oos else (255, 140, 0)
+                            pt_obj.marker.format.fill.solid()
+                            pt_obj.marker.format.fill.fore_color.rgb = RGBColor(*pt_rgb)
+                            pt_obj.marker.format.line.color.rgb = RGBColor(160, 0, 0) if is_oos else RGBColor(0, 0, 200)
+                elif role == "target":
+                    ser.format.line.color.rgb = RGBColor(25, 135, 84)
+                    ser.format.line.width = Pt(1.5)
+                    ser.marker.style = XL_MARKER_STYLE.NONE
+                elif role in ("ucl", "lcl"):
+                    ser.format.line.color.rgb = RGBColor(220, 0, 0)
+                    ser.format.line.width = Pt(1.5)
+                    ser.format.line.dash_style = MSO_LINE_DASH_STYLE.ROUND_DOT
+                    ser.marker.style = XL_MARKER_STYLE.NONE
+
+            all_y_vals = list(avg_tuple) + [v for v in (tgt_v, ucl_v, lcl_v) if v is not None]
+            y_mn, y_mx = min(all_y_vals), max(all_y_vals)
+            y_pad = (y_mx - y_mn) * 0.14 if (y_mx > y_mn) else (abs(y_mx) * 0.1 or 10.0)
+            val_ax = chart.value_axis
+            val_ax.minimum_scale = round(y_mn - y_pad, 2)
+            val_ax.maximum_scale = round(y_mx + y_pad, 2)
+            val_ax.tick_labels.font.size = Pt(8.0)
+            val_ax.tick_labels.font.name = PPT_DEFAULT_FONT
+            if val_ax.has_major_gridlines:
+                val_ax.major_gridlines.format.line.color.rgb = RGBColor(233, 236, 239)
+                val_ax.major_gridlines.format.line.width = Pt(0.75)
+
+            cat_ax = chart.category_axis
+            cat_ax.tick_labels.font.size = Pt(7.5 if box_w < 8.0 else 8.2)
+            cat_ax.tick_labels.font.name = PPT_DEFAULT_FONT
+            txPr = cat_ax._element.find(qn("c:txPr"))
+            if txPr is None:
+                txPr = OxmlElement("c:txPr")
+                bPr = OxmlElement("a:bodyPr")
+                bPr.set("rot", str(-45 * 60000))
+                txPr.append(bPr)
+                txPr.append(OxmlElement("a:lstStyle"))
+                p_el = OxmlElement("a:p")
+                pPr = OxmlElement("a:pPr")
+                pPr.append(OxmlElement("a:defRPr"))
+                p_el.append(pPr)
+                txPr.append(p_el)
+                cat_ax._element.append(txPr)
+            else:
+                bPr = txPr.find(qn("a:bodyPr"))
+                if bPr is not None:
+                    bPr.set("rot", str(-45 * 60000))
+
+        if active_spc_groups:
+            per_page = 4
+            for pg_start in range(0, len(active_spc_groups), per_page):
+                chunk = active_spc_groups[pg_start : pg_start + per_page]
+                s_spc = prs.slides.add_slide(blank_layout)
+                _ppt_add_tsri_logo(s_spc)
+
+                leg_spc = s_spc.shapes.add_textbox(Inches(0.12), Inches(0.08), Inches(3.2), Inches(0.85))
+                tf_ls = leg_spc.text_frame
+                tf_ls.margin_left = tf_ls.margin_top = 0
+                for l_i, (l_t, l_c) in enumerate([
+                    ("● 藍點: 歷史量測 Avg", (0, 0, 238)),
+                    ("◆ 橘菱形: 本週新進點", (230, 119, 0)),
+                    ("― 綠線: Target  /  … 紅虛線: UCL & LCL", (25, 135, 84)),
+                ]):
+                    pl = tf_ls.paragraphs[0] if l_i == 0 else tf_ls.add_paragraph()
+                    pl.space_after = Pt(1.5)
+                    rl = pl.add_run()
+                    rl.text = l_t
+                    _ppt_set_run_font(rl, font_size=9.5, bold=True, color=l_c)
+
+                tb_ts = s_spc.shapes.add_textbox(Inches(3.10), Inches(0.20), Inches(7.13), Inches(0.62))
+                p_ts = tb_ts.text_frame.paragraphs[0]
+                p_ts.alignment = PP_ALIGN.CENTER
+                r_ts = p_ts.add_run()
+                pg_suffix = f" ({pg_start // per_page + 1})" if len(active_spc_groups) > per_page else ""
+                r_ts.text = f"Weekly SPC Chart Update{pg_suffix}"
+                _ppt_set_run_font(r_ts, font_size=26, bold=True, color=(192, 0, 0))
+
+                div_s = s_spc.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.02), Inches(13.333), Inches(1.02))
+                div_s.line.color.rgb = RGBColor(184, 134, 11)
+                div_s.line.width = Pt(2.6)
+
+                cnt_c = len(chunk)
+                if cnt_c == 1:
+                    boxes = [(0.22, 1.16, 12.89, 6.12)]
+                elif cnt_c == 2:
+                    boxes = [
+                        (0.22, 1.14, 12.89, 2.98),
+                        (0.22, 4.26, 12.89, 2.98),
+                    ]
+                else:
+                    boxes = [
+                        (0.18, 1.14, 6.38, 2.98),
+                        (6.76, 1.14, 6.38, 2.98),
+                        (0.18, 4.26, 6.38, 2.98),
+                        (6.76, 4.26, 6.38, 2.98),
+                    ]
+
+                for (gn, gsp, grc, nidxs), (bl, bt, bw, bh) in zip(chunk, boxes):
+                    _add_native_spc_chart_block(s_spc, bl, bt, bw, bh, gn, gsp, grc, nidxs)
+
     out_buf = BytesIO()
     prs.save(out_buf)
     return out_buf.getvalue()
@@ -4380,10 +4841,10 @@ def show_weekly_report_dialog():
     today_tw_dlg = datetime.datetime.now(tw_tz_dlg).date()
     default_cutoff = today_tw_dlg - datetime.timedelta(days=7)
 
-    st.markdown("自動擷取雲端最新數據（含母表、歷史紀錄與 Case Center 機況），產出 **2 頁式可編輯 PowerPoint 週報**。")
+    st.markdown("自動擷取雲端最新數據（含母表、歷史紀錄、Case Center 機況與本週新進點 SPC Chart），產出 **可編輯 PowerPoint 週報**（若本週有新進 SPC 量測點將自動貼於第 3 頁）。")
 
     cutoff_picked = st.date_input(
-        "上週比較基準日 (以此日 23:59 前的紀錄回推上週站點、出貨與未前進晶圓)",
+        "上週比較基準日 (以此日 23:59 前的紀錄回推上週站點、出貨、未前進晶圓與本週新進 SPC 點位)",
         value=default_cutoff,
         max_value=today_tw_dlg,
     )
@@ -4398,6 +4859,7 @@ def show_weekly_report_dialog():
     df_r_ppt, _ = fetch_route_data_via_csv("route_template")
     df_l_ppt, _ = fetch_route_data_via_csv("wafer_status")
     df_c_ppt, _ = fetch_route_data_via_csv("case_center")
+    df_s_ppt, _ = fetch_route_data_via_csv("SPC Viewer")
 
     if df_r_ppt.empty:
         st.error("目前無法讀取雲端母表資料，請稍後再試。")
@@ -4407,6 +4869,7 @@ def show_weekly_report_dialog():
         df_r_ppt,
         df_l_ppt,
         df_case=df_c_ppt,
+        df_spc=df_s_ppt,
         cutoff_date=cutoff_picked,
         only_leading_wafer=only_lead,
     )
@@ -6077,52 +6540,7 @@ def _tool_numeric_sort_key(t_name):
 
 @optional_fragment
 def render_spc_viewer_fragment(df_route, df_spc):
-    # 1. 彙整母表 (route_template) 與 SPC Viewer 工作表中已命名的 SPC Group 及其規格上下限
-    group_specs = {}
-    if df_route is not None and not df_route.empty:
-        sg_col = next((c for c in df_route.columns if str(c).strip().lower() in ("spc group", "spc_group")), None)
-        tgt_col = next((c for c in df_route.columns if str(c).strip().lower() == "target"), None)
-        ucl_col = next((c for c in df_route.columns if str(c).strip().lower() == "ucl"), None)
-        lcl_col = next((c for c in df_route.columns if str(c).strip().lower() == "lcl"), None)
-        mod_col = next((c for c in df_route.columns if "module" in str(c).lower()), None)
-        tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), None)
-        rec_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), None)
-        desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), None)
-
-        if sg_col:
-            for _, r in df_route.iterrows():
-                g_name = str(r.get(sg_col, "")).strip()
-                if not g_name or g_name.lower() in ("nan", "none"):
-                    continue
-                info = group_specs.setdefault(
-                    g_name,
-                    {"target": None, "ucl": None, "lcl": None, "module": "", "tool": "", "recipe": "", "desc": ""},
-                )
-                for k_sp, col_sp in (("target", tgt_col), ("ucl", ucl_col), ("lcl", lcl_col)):
-                    if col_sp and info[k_sp] is None:
-                        raw_num = str(r.get(col_sp, "")).strip().replace(",", "")
-                        if raw_num:
-                            try:
-                                info[k_sp] = float(raw_num)
-                            except ValueError:
-                                pass
-                for k_meta, col_meta in (("module", mod_col), ("tool", tool_col), ("recipe", rec_col), ("desc", desc_col)):
-                    if col_meta and not info[k_meta]:
-                        mv = str(r.get(col_meta, "")).strip()
-                        if mv and mv.lower() not in ("nan", "none"):
-                            info[k_meta] = mv
-
-    if df_spc is not None and not df_spc.empty:
-        g_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "group"), "Group")
-        if g_col_s in df_spc.columns:
-            for gv in df_spc[g_col_s].tolist():
-                gs = str(gv).strip()
-                if gs and gs.lower() not in ("nan", "none"):
-                    group_specs.setdefault(
-                        gs,
-                        {"target": None, "ucl": None, "lcl": None, "module": "", "tool": "", "recipe": "", "desc": ""},
-                    )
-
+    group_specs, records_by_group = build_spc_group_specs_and_records(df_route, df_spc)
     sorted_groups = sorted(group_specs.keys(), key=lambda x: x.upper())
     placeholder_opt = "-- 請選擇 SPC Group --"
 
@@ -6150,66 +6568,30 @@ def render_spc_viewer_fragment(df_route, df_spc):
 
     spec_info = group_specs.get(
         selected_grp,
-        {"target": None, "ucl": None, "lcl": None, "module": "", "tool": "", "recipe": "", "desc": ""},
+        {
+            "target": None,
+            "ucl": None,
+            "lcl": None,
+            "module": "",
+            "tool": "",
+            "recipe": "",
+            "desc": "",
+            "prev_tool": "",
+            "prev_recipe": "",
+        },
     )
-
-    # 讀取該 SPC Group 於 SPC Viewer 工作表之所有量測資料
-    records = []
-    if df_spc is not None and not df_spc.empty:
-        g_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "group"), "Group")
-        t_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "time"), "Time")
-        w_col_s = next((c for c in df_spc.columns if str(c).strip().lower() in ("wafer_id", "wafer id")), "Wafer_ID")
-        r_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "recipe"), "Recipe")
-        avg_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "avg"), "Avg")
-        unif_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "unif"), "Unif")
-
-        if g_col_s in df_spc.columns and w_col_s in df_spc.columns:
-            sub_df = df_spc[df_spc[g_col_s].astype(str).str.strip().str.upper() == selected_grp.upper()]
-            for row_order, (_, row) in enumerate(sub_df.iterrows()):
-                wid_v = str(row.get(w_col_s, "")).strip()
-                if not wid_v:
-                    continue
-                pts_v = []
-                for i in range(1, 6):
-                    pt_raw = str(row.get(f"Pt_{i}", "")).strip().replace(",", "")
-                    try:
-                        pts_v.append(float(pt_raw))
-                    except ValueError:
-                        pts_v.append(None)
-                valid_pts = [p for p in pts_v if p is not None]
-                try:
-                    avg_v = float(str(row.get(avg_col_s, "")).strip().replace(",", ""))
-                except ValueError:
-                    avg_v = (sum(valid_pts) / len(valid_pts)) if valid_pts else None
-                if avg_v is None:
-                    continue
-                raw_unif = str(row.get(unif_col_s, "")).strip().replace("%", "").replace(",", "")
-                try:
-                    unif_v = float(raw_unif)
-                except ValueError:
-                    unif_v = (
-                        ((max(valid_pts) - min(valid_pts)) / (2.0 * abs(avg_v)) * 100.0)
-                        if (len(valid_pts) == 5 and abs(avg_v) > 1e-12)
-                        else 0.0
-                    )
-
-                tm_raw = str(row.get(t_col_s, "")).strip()
-                dt_parsed = _ppt_parse_dt(tm_raw)
-                sort_ts = dt_parsed.timestamp() if dt_parsed else 0.0
-                rec_str = str(row.get(r_col_s, "")).strip() or spec_info.get("recipe", "")
-                records.append({
-                    "wafer_id": wid_v,
-                    "time": tm_raw,
-                    "sort_ts": sort_ts,
-                    "row_order": row_order,
-                    "pts": [round(p, 3) if p is not None else round(avg_v, 3) for p in pts_v],
-                    "has_5pts": (len(valid_pts) == 5),
-                    "avg": round(avg_v, 2),
-                    "unif": round(unif_v, 2),
-                    "recipe": rec_str,
-                })
+    raw_records = records_by_group.get(selected_grp, [])
+    records = [{k: v for k, v in r.items() if k != "dt_obj"} for r in raw_records]
 
     meta_badges = []
+    if spec_info.get("prev_tool"):
+        meta_badges.append(
+            f"<span style='color:#0b7285;'><b>前一站製程機台:</b> {html_lib.escape(spec_info['prev_tool'])}</span>"
+        )
+    if spec_info.get("prev_recipe"):
+        meta_badges.append(
+            f"<span style='color:#0b7285;'><b>前一站 Recipe:</b> {html_lib.escape(spec_info['prev_recipe'])}</span>"
+        )
     if spec_info.get("module"):
         meta_badges.append(f"<b>Module:</b> {html_lib.escape(spec_info['module'])}")
     if spec_info.get("tool"):
@@ -6223,10 +6605,11 @@ def render_spc_viewer_fragment(df_route, df_spc):
     if spec_info.get("lcl") is not None:
         meta_badges.append(f"<span style='color:#dc3545;'><b>LCL:</b> {spec_info['lcl']:g}</span>")
     if meta_badges:
+        sep_html = "<span style='color:#ced4da;'>｜</span>"
         st.markdown(
-            f"<div style='background:#f8f9fa; border:1px solid #e9ecef; border-radius:6px; padding:7px 14px; "
-            f"font-size:13px; color:#495057; margin:4px 0 8px 0; display:flex; gap:18px; flex-wrap:wrap;'>"
-            f"{'<span>｜</span>'.join(meta_badges)}</div>",
+            f"<div style='background:#f8f9fa; border:1px solid #e9ecef; border-radius:6px; padding:8px 14px; "
+            f"font-size:13px; color:#495057; margin:4px 0 8px 0; display:flex; gap:14px; row-gap:6px; flex-wrap:wrap; align-items:center;'>"
+            f"{sep_html.join(meta_badges)}</div>",
             unsafe_allow_html=True,
         )
 
@@ -6237,8 +6620,11 @@ def render_spc_viewer_fragment(df_route, df_spc):
         )
         return
 
-    records.sort(key=lambda r: (0 if r["sort_ts"] > 0 else 1, r["sort_ts"], r["row_order"]))
-    payload_json = json.dumps({"group": selected_grp, "specs": spec_info, "records": records}, ensure_ascii=False)
+    clean_spec_json_obj = {
+        k: spec_info.get(k)
+        for k in ("target", "ucl", "lcl", "module", "tool", "recipe", "desc", "prev_tool", "prev_recipe")
+    }
+    payload_json = json.dumps({"group": selected_grp, "specs": clean_spec_json_obj, "records": records}, ensure_ascii=False)
 
     spc_html = f"""
     <!DOCTYPE html>
@@ -6248,7 +6634,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
     <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
     <style>
         * {{ box-sizing: border-box; font-family: 'Microsoft JhengHei', sans-serif; }}
-        body {{ margin: 0; padding: 2px; background: transparent; color: #212529; }}
+        body {{ margin: 0; padding: 2px 2px 24px 2px; background: transparent; color: #212529; }}
         .sub-tab-bar {{
             border-bottom: 1px solid #dee2e6; margin-bottom: 10px; display: flex; gap: 18px;
         }}
@@ -6265,7 +6651,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
         .num-in {{ width: 90px; padding: 4px 7px; border: 1px solid #ced4da; border-radius: 5px; font-size: 13px; }}
         .chart-card {{
             border: 1px solid #e9ecef; border-radius: 6px; background: #ffffff;
-            padding: 6px 8px 2px 8px;
+            padding: 8px 10px 10px 10px;
         }}
         .wm-header {{
             display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
@@ -6286,7 +6672,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
         }}
         .bottom-grid {{
             display: grid; grid-template-columns: minmax(340px, 1fr) minmax(360px, 1.15fr);
-            gap: 24px; align-items: center; margin-top: 4px;
+            gap: 24px; align-items: start; margin-top: 6px; padding-bottom: 14px;
         }}
         @media (max-width: 860px) {{ .bottom-grid {{ grid-template-columns: 1fr; }} }}
         .wm-canvas-wrap {{ display: flex; justify-content: center; align-items: center; gap: 14px; padding: 6px; }}
@@ -6331,7 +6717,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
         </div>
 
         <div class="chart-card">
-            <div id="spc_plot_div" style="width:100%; height:310px;"></div>
+            <div id="spc_plot_div" style="width:100%; height:365px;"></div>
         </div>
 
         <div class="wm-header">
@@ -6349,7 +6735,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
         <div class="bottom-grid">
             <div class="wm-canvas-wrap">
                 <canvas id="wafer_canvas" width="330" height="330"></canvas>
-                <canvas id="cbar_canvas" width="72" height="330"></canvas>
+                <canvas id="cbar_canvas" width="74" height="330"></canvas>
             </div>
             <div>
                 <div id="sum_title" style="font-size:18px; font-weight:bold; margin-bottom:10px;"></div>
@@ -6366,8 +6752,6 @@ def render_spc_viewer_fragment(df_route, df_spc):
     const SPECS = DATA.specs || {{}};
     let curIdx = Math.max(0, RECS.length - 1);
 
-    // 預先精確求逆之 8x5 Thin-Plate Spline (TPS) 內插矩陣，對應固定座標:
-    // Pt_1 Center (0,0), Pt_2 Top (0,0.68), Pt_3 Left (-0.68,0), Pt_4 Bottom (0,-0.68), Pt_5 Right (0.68,0)
     const TPS_COORDS = [
         [0.0,  0.0],
         [0.0,  0.68],
@@ -6386,8 +6770,31 @@ def render_spc_viewer_fragment(df_route, df_spc):
         [ 0.0,           0.7352941176,  0.0,          -0.7352941176,  0.0         ]
     ];
 
+    // 自動依據實際內容高度撐開外層 iframe，徹底杜絕底部表格或標籤切字
+    function syncFrameHeight() {{
+        try {{
+            if (window.frameElement) {{
+                const h = Math.max(980, document.documentElement.scrollHeight + 28);
+                window.frameElement.style.height = h + 'px';
+            }}
+        }} catch (e) {{}}
+    }}
+
+    function fmtTimeJS(rawStr) {{
+        const s = String(rawStr || '').trim();
+        if (!s) return '';
+        if (/^\d{{4}}\/\d{{2}}\/\d{{2}}\s+\d{{2}}:\d{{2}}$/.test(s)) return s;
+        const d = new Date(s);
+        if (!isNaN(d.getTime())) {{
+            const pad2 = n => String(n).padStart(2, '0');
+            return d.getFullYear() + '/' + pad2(d.getMonth() + 1) + '/' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+        }}
+        return s;
+    }}
+
     const selEl = document.getElementById('cur_wid_sel');
     RECS.forEach((r, idx) => {{
+        r.time_disp = fmtTimeJS(r.time);
         const opt = document.createElement('option');
         opt.value = String(idx);
         opt.textContent = r.wafer_id;
@@ -6409,7 +6816,6 @@ def render_spc_viewer_fragment(df_route, df_spc):
         drawWaferAndSummary();
     }};
 
-    // 標準 Matplotlib / MATLAB Jet 色階表 (深藍 -> 青 -> 綠 -> 黃 -> 紅 -> 深紅)
     function jetColor(t) {{
         t = Math.max(0.0, Math.min(1.0, t));
         let r, g, b;
@@ -6439,7 +6845,8 @@ def render_spc_viewer_fragment(df_route, df_spc):
     window.drawSpcChart = function() {{
         if (typeof Plotly === 'undefined') return;
         const byTime = document.querySelector('input[name="xaxis_mode"]:checked').value === 'time';
-        const xVals = RECS.map((r, i) => byTime ? ((r.time ? r.time + ' (' + r.wafer_id + ')' : r.wafer_id)) : r.wafer_id);
+        const xKeys = RECS.map((_, i) => 'pt_' + i);
+        const tickTexts = RECS.map(r => byTime ? (r.time_disp || r.wafer_id) : r.wafer_id);
         const yVals = RECS.map(r => r.avg);
 
         const sizes = RECS.map((_, i) => (i === curIdx ? 10 : 5.5));
@@ -6449,13 +6856,13 @@ def render_spc_viewer_fragment(df_route, df_spc):
         }});
 
         const traces = [{{
-            x: xVals,
+            x: xKeys,
             y: yVals,
             mode: 'lines+markers',
             name: 'Avg',
             line: {{ color: '#0000ff', width: 2 }},
             marker: {{ size: sizes, color: colors }},
-            text: RECS.map(r => `Wafer: ${{r.wafer_id}}<br>Avg: ${{fmtNum(r.avg, 2)}}<br>Unif: ${{r.unif.toFixed(2)}} %<br>Time: ${{r.time || 'N/A'}}`),
+            text: RECS.map(r => `Wafer: ${{r.wafer_id}}<br>Avg: ${{fmtNum(r.avg, 2)}}<br>Unif: ${{r.unif.toFixed(2)}} %<br>Time: ${{r.time_disp || 'N/A'}}`),
             hoverinfo: 'text'
         }}];
 
@@ -6470,7 +6877,12 @@ def render_spc_viewer_fragment(df_route, df_spc):
             shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.lcl, y1: SPECS.lcl, line: {{ color: '#ff0000', width: 1.8, dash: 'dot' }} }});
         }}
 
-        const yAxisCfg = {{ title: '量測值', gridcolor: '#e9ecef', zeroline: false }};
+        const yAxisCfg = {{
+            title: {{ text: '量測值', standoff: 10 }},
+            automargin: true,
+            gridcolor: '#e9ecef',
+            zeroline: false
+        }};
         if (document.getElementById('chk_y_custom').checked) {{
             const yMin = parseFloat(document.getElementById('y_min_in').value);
             const yMax = parseFloat(document.getElementById('y_max_in').value);
@@ -6485,11 +6897,19 @@ def render_spc_viewer_fragment(df_route, df_spc):
             yAxisCfg.range = [mn - pad, mx + pad];
         }}
 
+        const plotEl = document.getElementById('spc_plot_div');
+        plotEl.style.height = (byTime ? 395 : 355) + 'px';
+
         const layout = {{
-            margin: {{ l: 58, r: 22, t: 16, b: 82 }},
+            margin: {{ l: 68, r: 28, t: 18, b: byTime ? 138 : 104 }},
             xaxis: {{
-                title: byTime ? '量測時間 (Time)' : '晶圓批次 (Wafer ID)',
-                tickangle: -45,
+                title: {{ text: byTime ? '量測時間 (Time)' : '晶圓批次 (Wafer ID)', standoff: 22 }},
+                tickmode: 'array',
+                tickvals: xKeys,
+                ticktext: tickTexts,
+                tickangle: -40,
+                tickfont: {{ size: 11.5 }},
+                automargin: true,
                 type: 'category',
                 gridcolor: '#f1f3f5'
             }},
@@ -6501,7 +6921,6 @@ def render_spc_viewer_fragment(df_route, df_spc):
             paper_bgcolor: '#ffffff'
         }};
 
-        const plotEl = document.getElementById('spc_plot_div');
         Plotly.react(plotEl, traces, layout, {{ responsive: true, displaylogo: false }});
         if (!plotEl.__clickBound) {{
             plotEl.__clickBound = true;
@@ -6511,6 +6930,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
                 }}
             }});
         }}
+        setTimeout(syncFrameHeight, 60);
     }};
 
     function drawWaferAndSummary() {{
@@ -6521,7 +6941,6 @@ def render_spc_viewer_fragment(df_route, df_spc):
         const zMax = Math.max(...pts);
         const zSpan = (zMax - zMin) > 1e-9 ? (zMax - zMin) : 1.0;
 
-        // 計算 Thin-Plate Spline 係數 [w0..w4, a0, a1, a2]
         const cf = new Array(8).fill(0.0);
         for (let r = 0; r < 8; r++) {{
             let s = 0.0;
@@ -6566,7 +6985,6 @@ def render_spc_viewer_fragment(df_route, df_spc):
         }}
         ctx.putImageData(imgData, 0, 0);
 
-        // 繪製黑色圓形晶圓外框與底部 Notch (^)
         ctx.strokeStyle = '#000000';
         ctx.lineWidth = 2.2;
         ctx.beginPath();
@@ -6580,7 +6998,6 @@ def render_spc_viewer_fragment(df_route, df_spc):
         ctx.lineWidth = 2.0;
         ctx.stroke();
 
-        // 標繪 5 點量測點位與數值標籤
         ctx.font = 'bold 11px sans-serif';
         ctx.textAlign = 'center';
         for (let k = 0; k < 5; k++) {{
@@ -6593,7 +7010,6 @@ def render_spc_viewer_fragment(df_route, df_spc):
             ctx.fillText(String(Math.round(pts[k] * 100) / 100), px, py - 9);
         }}
 
-        // 繪製右側 Colorbar
         const cb = document.getElementById('cbar_canvas');
         const cbx = cb.getContext('2d');
         cbx.clearRect(0, 0, cb.width, cb.height);
@@ -6619,17 +7035,19 @@ def render_spc_viewer_fragment(df_route, df_spc):
             cbx.fillText(lbl, barX + barW + 6, ty + 3.5);
         }}
 
-        // 更新右側 Data Summary 表格
         document.getElementById('sum_title').innerHTML =
             `📊 <code style="background:#f8f9fa;border:1px solid #e9ecef;padding:2px 8px;border-radius:5px;color:#198754;">${{rec.wafer_id}}</code> Data Summary`;
         const ptLabels = ['Pt_1 (Center)', 'Pt_2 (Top)', 'Pt_3 (Left)', 'Pt_4 (Bottom)', 'Pt_5 (Right)'];
+        const prevToolDisp = rec.prev_tool ? (rec.prev_tool + (rec.recipe ? ' ｜ ' + rec.recipe : '')) : (rec.recipe || '—');
         const rowsHtml = [
-            `<tr><td>Recipe</td><td>${{rec.recipe || '—'}}</td></tr>`,
+            `<tr><td>Process Tool / Recipe</td><td>${{prevToolDisp}}</td></tr>`,
+            `<tr><td>Time</td><td>${{rec.time_disp || '—'}}</td></tr>`,
             ...ptLabels.map((nm, i) => `<tr><td>${{nm}}</td><td>${{String(Math.round(pts[i] * 100) / 100)}}</td></tr>`),
             `<tr style="font-weight:bold;"><td>Avg</td><td>${{Number(rec.avg).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`,
             `<tr style="font-weight:bold;"><td>Uniformity</td><td>${{rec.unif.toFixed(2)}} %</td></tr>`
         ];
         document.getElementById('sum_tbody').innerHTML = rowsHtml.join('');
+        setTimeout(syncFrameHeight, 50);
     }}
 
     if (typeof Plotly !== 'undefined') {{
@@ -6638,11 +7056,12 @@ def render_spc_viewer_fragment(df_route, df_spc):
         window.addEventListener('load', drawSpcChart);
     }}
     drawWaferAndSummary();
+    window.addEventListener('resize', syncFrameHeight);
     </script>
     </body>
     </html>
     """
-    components.html(spc_html, height=860, scrolling=False)
+    components.html(spc_html, height=1060, scrolling=False)
 
 # =========================================================================
 # 2.95 Upload New Wafer 直接內嵌式「拖曳排序 + 插入步驟 + 全欄位編輯器」
@@ -7218,7 +7637,7 @@ with all_tabs[0]:
                 new_spc_val = avg_auto_pa
             _upsert_local_spc_viewer_df(
                 spc_group=spc_grp_pa,
-                time_str=now_str,
+                time_str=format_spc_time_str(now_str),
                 wafer_id=pa["w_id"],
                 pts_5=pts_f_pa,
                 avg_str=avg_auto_pa,
@@ -7228,7 +7647,7 @@ with all_tabs[0]:
             spc_payload_og = {
                 "action": "update_spc_viewer",
                 "group": spc_grp_pa,
-                "time": now_str,
+                "time": format_spc_time_str(now_str),
                 "wafer_id": str(pa["w_id"]).strip(),
                 "pt_1": pts_f_pa[0],
                 "pt_2": pts_f_pa[1],
@@ -7504,7 +7923,7 @@ with all_tabs[1]:
             if not new_spc or new_spc == orig_spc_prev:
                 new_spc = avg_auto_h
             cand_fco_t = str(pa.get("fco") or "").strip()
-            rec_time_h = cand_fco_t if _ppt_parse_dt(cand_fco_t) is not None else now_h_str
+            rec_time_h = format_spc_time_str(cand_fco_t if _ppt_parse_dt(cand_fco_t) is not None else now_h_str)
             _upsert_local_spc_viewer_df(
                 spc_group=spc_grp_h,
                 time_str=rec_time_h,
