@@ -2498,9 +2498,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             hd = str(cr.get(down_c, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
             exp_st = str(cr.get(st_c, "")).strip() if st_c else ""
             t_state_p, raw_no_prefix = extract_tool_state_and_record(cr.get(rec_c, ""), exp_st, hd)
-            clean_rc = strip_case_rich_tags(raw_no_prefix)
-            rc_txt = " / ".join([ln.strip() for ln in clean_rc.splitlines() if ln.strip()])
-            case_down_map[tk] = {"state": t_state_p, "had_downtime": hd, "note": rc_txt}
+            last_ln_txt = extract_case_last_line(raw_no_prefix)
+            case_down_map[tk] = {"state": t_state_p, "had_downtime": hd, "note": last_ln_txt}
 
     log_hold_map = build_log_hold_note_map(df_logs) if (df_logs is not None and not df_logs.empty) else {}
 
@@ -2691,7 +2690,10 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                 "has_reason": bool(hold_reason),
             })
 
-        # 擷取目前站點與下一站機台 (若為量測機台 ME Module 則略過並自動算給下一家製程機台)
+        is_15_eff = is_15 and (not has_sub_route)
+        upcoming_flags_ppt = []
+
+        # 擷取目前站點與下一站機台 (供 UP 機況列表)，並同步掃描 5 站內 (扣除量測站點與 SKIP) 之 DACT / PM 插旗與受影響 Wafer
         if not has_scrap:
             raw_curr_tool = _match_route_tool_to_canonical(act_row.get(tool_col, ""))
             curr_is_me = _is_me_station(act_row, raw_curr_tool)
@@ -2709,6 +2711,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                 if nt != curr_tool_canon:
                     next_tool_canon = nt
                     break
+
             for watch_t, role_lbl in [(curr_tool_canon, "當站"), (next_tool_canon, "下一站")]:
                 if not watch_t:
                     continue
@@ -2726,7 +2729,44 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
                     next_tool_watch[watch_t]["wafers"].append(wid_s)
                 next_tool_watch[watch_t]["roles"].add(role_lbl)
 
-        is_15_eff = is_15 and (not has_sub_route)
+            # 掃描未來 5 個非量測製程站內是否遇到 DACT 或 PM 機台 (同一片晶圓對同一機台僅於首次遇到站點插旗)
+            steps_ahead_ppt = 0
+            seen_fl_tools_ppt = set()
+            for look_i in range(wip_idx, total_rows):
+                r_look = w_grp.iloc[look_i]
+                fco_look = str(r_look.get(fco_col, "")).strip().upper()
+                if look_i > wip_idx and fco_look == "SKIP":
+                    continue
+                canon_t = _match_route_tool_to_canonical(r_look.get(tool_col, ""))
+                if not canon_t or _is_me_station(r_look, canon_t):
+                    continue
+                if look_i > wip_idx:
+                    steps_ahead_ppt += 1
+                if steps_ahead_ppt > 5:
+                    break
+                c_info_fl = case_down_map.get(canon_t.upper(), {})
+                st_fl = c_info_fl.get("state") or ("DACT" if c_info_fl.get("had_downtime") else "UP")
+                if st_fl in ("DACT", "PM") and canon_t.upper() not in seen_fl_tools_ppt:
+                    seen_fl_tools_ppt.add(canon_t.upper())
+                    raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
+                    upcoming_flags_ppt.append({
+                        "tool_id": canon_t,
+                        "tool_state": st_fl,
+                        "flag_step": raw_look_step,
+                        "flag_x_pos": _ppt_step_to_x_pos(raw_look_step, is_15_eff),
+                    })
+                    if canon_t not in next_tool_watch:
+                        next_tool_watch[canon_t] = {
+                            "tool": canon_t,
+                            "state": st_fl,
+                            "note": c_info_fl.get("note", ""),
+                            "wafers": [],
+                            "roles": set(),
+                        }
+                    if wid_s not in next_tool_watch[canon_t]["wafers"]:
+                        next_tool_watch[canon_t]["wafers"].append(wid_s)
+                    next_tool_watch[canon_t]["roles"].add("5站內受影響")
+
         w_rec = {
             "wid": wid_s,
             "shuttle": shuttle,
@@ -2750,6 +2790,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             "section": _ppt_get_section_name(curr_step_str, is_15_eff),
             "x_curr": _ppt_step_to_x_pos(curr_step_str, is_15_eff),
             "x_prev": _ppt_step_to_x_pos("1" if is_new_ko else prev_step_str, is_15_eff),
+            "upcoming_flags": upcoming_flags_ppt,
         }
 
         if shuttle not in valid_shuttles:
@@ -3086,8 +3127,6 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
     c_left = 0.40
     c_right = 12.42
     c_span = c_right - c_left
-    sec_y = 1.44
-    axis_y = 3.96
     ship_bar_x = c_right + 0.13
 
     def to_in_x(vx):
@@ -3127,6 +3166,63 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             sorted_bars[idx_b]["draw_x"] = sorted_bars[idx_b - 1]["draw_x"] + 0.18
 
     step_draw_x_map = {b["step"]: b["draw_x"] for b in sorted_bars}
+
+    # 彙整線上 WIP 晶圓 5 站內 (扣除量測站點) DACT / PM 機台插旗點與防重疊分層
+    ppt_flag_map = {}
+    for w in ksr_wip_list:
+        for fl in w.get("upcoming_flags", []):
+            fk = (fl["flag_step"], fl["tool_id"], fl["tool_state"])
+            if fk not in ppt_flag_map:
+                fx_in = step_draw_x_map.get(fl["flag_step"], to_in_x(fl["flag_x_pos"]))
+                ppt_flag_map[fk] = {
+                    "step": fl["flag_step"],
+                    "tool_id": fl["tool_id"],
+                    "state": fl["tool_state"],
+                    "draw_x": fx_in,
+                    "wafers": [],
+                }
+            if w["wid"] not in ppt_flag_map[fk]["wafers"]:
+                ppt_flag_map[fk]["wafers"].append(w["wid"])
+
+    ppt_sorted_flags = sorted(
+        ppt_flag_map.values(),
+        key=lambda x: (x["draw_x"], 0 if x["state"] == "DACT" else 1),
+    )
+    flag_tier_last_x = [-99.0, -99.0, -99.0]
+    max_ppt_flag_tier = -1
+    for fl_obj in ppt_sorted_flags:
+        lbl_s = f"{fl_obj['state']} {fl_obj['tool_id']}"
+        fl_obj["label"] = lbl_s
+        box_w_in = max(0.88, len(lbl_s) * 0.082 + 0.16)
+        fl_obj["box_w"] = box_w_in
+        assigned_t = 0
+        for t_i in range(3):
+            if (fl_obj["draw_x"] - box_w_in / 2.0) - flag_tier_last_x[t_i] >= 0.08:
+                assigned_t = t_i
+                flag_tier_last_x[t_i] = fl_obj["draw_x"] + box_w_in / 2.0
+                break
+        else:
+            assigned_t = 0
+            flag_tier_last_x[0] = fl_obj["draw_x"] + box_w_in / 2.0
+        fl_obj["tier"] = assigned_t
+        if assigned_t > max_ppt_flag_tier:
+            max_ppt_flag_tier = assigned_t
+
+    if max_ppt_flag_tier >= 0:
+        flag_badge_h = 0.20 if max_ppt_flag_tier == 0 else 0.18
+        flag_tier_step = 0.21 if max_ppt_flag_tier == 0 else 0.195
+        flag_area_bot = 1.09 + (max_ppt_flag_tier + 1) * flag_tier_step
+        vline_top_y = flag_area_bot + 0.03
+        sec_y = flag_area_bot + 0.29
+        first_lane_y = sec_y + 0.28
+        axis_y = 3.98
+    else:
+        flag_badge_h = 0.20
+        flag_tier_step = 0.21
+        vline_top_y = 1.18
+        sec_y = 1.44
+        first_lane_y = 1.74
+        axis_y = 3.96
 
     # 先進行前後週比較軌跡之「水平區間防碰撞分層 (Interval Lane Packing)」，以動態計算長條圖安全高度
     prog_tracks = {}
@@ -3197,9 +3293,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         tr["lane"] = placed_lane
 
     num_lanes = len(packed_lanes)
-    first_lane_y = 1.74
-    lane_step = 0.26 if num_lanes <= 4 else max(0.19, 0.85 / float(num_lanes - 1))
-    lowest_lane_y = (first_lane_y + (num_lanes - 1) * lane_step) if num_lanes > 0 else 1.55
+    lane_step = (0.24 if max_ppt_flag_tier >= 0 else 0.26) if num_lanes <= 4 else max(0.18, 0.82 / float(num_lanes - 1))
+    lowest_lane_y = (first_lane_y + (num_lanes - 1) * lane_step) if num_lanes > 0 else (sec_y + 0.12)
 
     active_xs = [b["draw_x"] for b in sorted_bars]
     if this_week_shipped_list:
@@ -3207,7 +3302,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
 
     for b_lbl, b_vx in b_ticks:
         bx = to_in_x(b_vx)
-        vline = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(1.18), Inches(bx), Inches(4.36))
+        vline = s2.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(bx), Inches(vline_top_y), Inches(bx), Inches(4.36))
         vline.line.color.rgb = RGBColor(216, 220, 224)
         vline.line.width = Pt(1.2)
         vline.line.dash_style = MSO_LINE_DASH_STYLE.DASH
@@ -3223,6 +3318,22 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
             rb = pb.add_run()
             rb.text = b_lbl
             _ppt_set_run_font(rb, font_size=9.5, bold=False, color=(150, 150, 150))
+
+    # 先繪製 5 站內 DACT (淺紅色實線) / PM (黃色實線) 垂直旗桿線 (位於文字與長條下方，不遮擋數據)
+    for fl_obj in ppt_sorted_flags:
+        fx_in = fl_obj["draw_x"]
+        is_dact_f = (fl_obj["state"] == "DACT")
+        pole_rgb = (255, 135, 135) if is_dact_f else (252, 196, 25)
+        b_top_y = 1.09 + fl_obj["tier"] * flag_tier_step
+        f_pole = s2.shapes.add_connector(
+            MSO_CONNECTOR.STRAIGHT,
+            Inches(fx_in),
+            Inches(b_top_y + flag_badge_h),
+            Inches(fx_in),
+            Inches(axis_y),
+        )
+        f_pole.line.color.rgb = RGBColor(*pole_rgb)
+        f_pole.line.width = Pt(2.2)
 
     for sec_name, sv1, sv2 in sections_meta:
         sx1 = to_in_x(sv1) + 0.05
@@ -3249,6 +3360,49 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, cutoff_date=None
         r_ax = tb_ax.text_frame.paragraphs[0].add_run()
         r_ax.text = lbl_txt
         _ppt_set_run_font(r_ax, font_size=10.5, bold=True, color=(0, 0, 0))
+
+    # 繪製 5 站內 DACT / PM 旗座圓點與頂部膠囊標籤 (與系統 KSR 圖視覺一致)
+    for fl_obj in ppt_sorted_flags:
+        fx_in = fl_obj["draw_x"]
+        is_dact_f = (fl_obj["state"] == "DACT")
+        stroke_rgb = (250, 82, 82) if is_dact_f else (245, 159, 0)
+        fill_rgb = (255, 227, 227) if is_dact_f else (255, 243, 191)
+        txt_rgb = (201, 42, 42) if is_dact_f else (176, 121, 0)
+        b_top_y = 1.09 + fl_obj["tier"] * flag_tier_step
+        bw_in = fl_obj["box_w"]
+
+        f_dot = s2.shapes.add_shape(
+            MSO_SHAPE.OVAL,
+            Inches(fx_in - 0.036),
+            Inches(axis_y - 0.036),
+            Inches(0.072),
+            Inches(0.072),
+        )
+        f_dot.fill.solid()
+        f_dot.fill.fore_color.rgb = RGBColor(*stroke_rgb)
+        f_dot.line.fill.background()
+
+        f_badge = s2.shapes.add_shape(
+            MSO_SHAPE.ROUNDED_RECTANGLE,
+            Inches(max(0.08, min(13.25 - bw_in, fx_in - bw_in / 2.0))),
+            Inches(b_top_y),
+            Inches(bw_in),
+            Inches(flag_badge_h),
+        )
+        f_badge.adjustments[0] = 0.25
+        f_badge.fill.solid()
+        f_badge.fill.fore_color.rgb = RGBColor(*fill_rgb)
+        f_badge.line.color.rgb = RGBColor(*stroke_rgb)
+        f_badge.line.width = Pt(1.0)
+        f_badge.text_frame.word_wrap = False
+        f_badge.text_frame.margin_left = f_badge.text_frame.margin_right = 0
+        f_badge.text_frame.margin_top = f_badge.text_frame.margin_bottom = 0
+        f_badge.vertical_anchor = MSO_ANCHOR.MIDDLE
+        pf_b = f_badge.text_frame.paragraphs[0]
+        pf_b.alignment = PP_ALIGN.CENTER
+        rf_b = pf_b.add_run()
+        rf_b.text = fl_obj["label"]
+        _ppt_set_run_font(rf_b, font_size=8.2, bold=True, color=txt_rgb)
 
     max_bar_cnt = max([len(b["items"]) for b in sorted_bars] + [len(this_week_shipped_list), 4])
     avail_bar_h = max(0.75, min(1.38, (axis_y - 0.24) - (lowest_lane_y + 0.12)))
@@ -3940,6 +4094,23 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         '</defs>'
     )
 
+    lots_in_filtered = {
+        str(r.get("Lot_Tag", "")).strip().upper()
+        for r in filtered_ksr_records
+        if str(r.get("Lot_Tag", "")).strip()
+    }
+    has_lot4_in_sel = ("LOT4" in lots_in_filtered) or bool(
+        re.search(r"\blot\s*4\b", str(selected_ksr_opt), flags=re.IGNORECASE)
+    )
+    is_frontside_na = (selected_ksr_opt != "All Shuttles (全部)") and (not has_lot4_in_sel)
+
+    if is_frontside_na:
+        fs_x1 = to_px_x(S_POS["fs_s"])
+        fs_x2 = to_px_x(S_POS["w2w_s"])
+        svg_parts.append(
+            f'<rect x="{fs_x1:.1f}" y="{sec_y - 32:.1f}" width="{fs_x2 - fs_x1:.1f}" height="{base_y - (sec_y - 32):.1f}" fill="#f8f9fa" />'
+        )
+
     if is_tsv10_only:
         tp_x1 = to_px_x(S_POS["tpad_s"])
         tp_x2 = to_px_x(S_POS["bump_s"])
@@ -3990,9 +4161,10 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         px1 = to_px_x(sx1) + 4.0
         px2 = to_px_x(sx2) - 4.0
         pmid = (px1 + px2) / 2.0
-        if is_tsv10_only and s_id == "sec_cu_pad":
+        if (is_tsv10_only and s_id == "sec_cu_pad") or (is_frontside_na and s_id == "sec_frontside"):
+            na_font_sz = "11.5" if s_id == "sec_frontside" else "12.5"
             svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#d0d0d0" stroke-width="1.3" stroke-dasharray="4,3" marker-start="url(#ksr-arr-l-mute)" marker-end="url(#ksr-arr-r-mute)" />')
-            svg_parts.append(f'<text x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="12.5" fill="#c0c0c0" font-family="sans-serif">T-Pad Process (N/A)</text>')
+            svg_parts.append(f'<text x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="{na_font_sz}" fill="#c0c0c0" font-family="sans-serif">{html_lib.escape(s_name)} (N/A)</text>')
         else:
             svg_parts.append(f'<line x1="{px1:.1f}" y1="{sec_y:.1f}" x2="{px2:.1f}" y2="{sec_y:.1f}" stroke="#666666" stroke-width="1.5" marker-start="url(#ksr-arr-l)" marker-end="url(#ksr-arr-r)" />')
             svg_parts.append(f'<text class="sec-svg-txt-{s_id}" x="{pmid:.1f}" y="{sec_y - 8:.1f}" text-anchor="middle" font-size="12.5" fill="#666666" font-family="sans-serif">{html_lib.escape(s_name)}</text>')
@@ -4120,6 +4292,39 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
     chk_15_str = "" if is_tsv10_only else "checked"
     chk_10_str = "checked" if is_tsv10_only else ""
 
+    if selected_tech_opt == "TSV1.0":
+        bump_panel_inner = pf_svgs["bump_10"]
+        dicing_panel_inner = pf_svgs["dicing_10"]
+    elif selected_tech_opt != "All Tech.":
+        bump_panel_inner = pf_svgs["bump_15"]
+        dicing_panel_inner = pf_svgs["dicing_15"]
+    else:
+        bump_panel_inner = (
+            f'<input type="radio" name="pf_bump_ver" id="pf_bump_v15" class="pf-rad" {chk_15_str}>'
+            f'<input type="radio" name="pf_bump_ver" id="pf_bump_v10" class="pf-rad" {chk_10_str}>'
+            '<div class="pf-ver-bar">'
+            '<span style="font-size:13px; font-weight:bold; color:#495057;">選擇製程版本：</span>'
+            '<label for="pf_bump_v15" class="pf-ver-lbl">TSV1.5 / TSV2.0 版本 (With T-Pad, Step 93~106)</label>'
+            '<label for="pf_bump_v10" class="pf-ver-lbl">TSV1.0 版本 (Without T-Pad, Step 69~82)</label>'
+            '</div>'
+            f'<div class="pf-sub-svg pf-bump-svg-15">{pf_svgs["bump_15"]}</div>'
+            f'<div class="pf-sub-svg pf-bump-svg-10">{pf_svgs["bump_10"]}</div>'
+        )
+        dicing_panel_inner = (
+            f'<input type="radio" name="pf_dice_ver" id="pf_dice_v15" class="pf-rad" {chk_15_str}>'
+            f'<input type="radio" name="pf_dice_ver" id="pf_dice_v10" class="pf-rad" {chk_10_str}>'
+            '<div class="pf-ver-bar">'
+            '<span style="font-size:13px; font-weight:bold; color:#495057;">選擇製程版本：</span>'
+            '<label for="pf_dice_v15" class="pf-ver-lbl">TSV1.5 / TSV2.0 版本 (With T-Pad, Step 107~116)</label>'
+            '<label for="pf_dice_v10" class="pf-ver-lbl">TSV1.0 版本 (Without T-Pad, Step 83~92)</label>'
+            '</div>'
+            f'<div class="pf-sub-svg pf-dice-svg-15">{pf_svgs["dicing_15"]}</div>'
+            f'<div class="pf-sub-svg pf-dice-svg-10">{pf_svgs["dicing_10"]}</div>'
+        )
+
+    frontside_panel_html = "" if is_frontside_na else f'<div class="pf-flow-panel pf-panel-frontside">{pf_svgs["frontside"]}</div>'
+    tpad_panel_html = "" if is_tsv10_only else f'<div class="pf-flow-panel pf-panel-cu_pad">{pf_svgs["cu_pad"]}</div>'
+
     ksr_interactive_html = (
         '<style>'
         '.pf-rad { display: none !important; }'
@@ -4191,33 +4396,13 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         '💡 提示：滑鼠移至長條上可檢視 Shuttle / Wafer ID；<b>直接點擊圖表上方的區間名稱（如 Frontside Process、W2W Bonding &amp; Grinding、Bump Process 等）</b>即可在下方展開對應 Process Flow（再次點擊可收合）。'
         '</div>'
         f'{hold_summary_html}'
-        f'<div class="pf-flow-panel pf-panel-frontside">{pf_svgs["frontside"]}</div>'
+        f'{frontside_panel_html}'
         f'<div class="pf-flow-panel pf-panel-bonding">{pf_svgs["bonding"]}</div>'
         f'<div class="pf-flow-panel pf-panel-etch">{pf_svgs["etch"]}</div>'
         f'<div class="pf-flow-panel pf-panel-cu_ecp">{pf_svgs["cu_ecp"]}</div>'
-        f'<div class="pf-flow-panel pf-panel-cu_pad">{pf_svgs["cu_pad"]}</div>'
-        '<div class="pf-flow-panel pf-panel-bump">'
-        f'<input type="radio" name="pf_bump_ver" id="pf_bump_v15" class="pf-rad" {chk_15_str}>'
-        f'<input type="radio" name="pf_bump_ver" id="pf_bump_v10" class="pf-rad" {chk_10_str}>'
-        '<div class="pf-ver-bar">'
-        '<span style="font-size:13px; font-weight:bold; color:#495057;">選擇製程版本：</span>'
-        '<label for="pf_bump_v15" class="pf-ver-lbl">TSV1.5 / TSV2.0 版本 (With T-Pad, Step 93~106)</label>'
-        '<label for="pf_bump_v10" class="pf-ver-lbl">TSV1.0 版本 (Without T-Pad, Step 69~82)</label>'
-        '</div>'
-        f'<div class="pf-sub-svg pf-bump-svg-15">{pf_svgs["bump_15"]}</div>'
-        f'<div class="pf-sub-svg pf-bump-svg-10">{pf_svgs["bump_10"]}</div>'
-        '</div>'
-        '<div class="pf-flow-panel pf-panel-dicing">'
-        f'<input type="radio" name="pf_dice_ver" id="pf_dice_v15" class="pf-rad" {chk_15_str}>'
-        f'<input type="radio" name="pf_dice_ver" id="pf_dice_v10" class="pf-rad" {chk_10_str}>'
-        '<div class="pf-ver-bar">'
-        '<span style="font-size:13px; font-weight:bold; color:#495057;">選擇製程版本：</span>'
-        '<label for="pf_dice_v15" class="pf-ver-lbl">TSV1.5 / TSV2.0 版本 (With T-Pad, Step 107~116)</label>'
-        '<label for="pf_dice_v10" class="pf-ver-lbl">TSV1.0 版本 (Without T-Pad, Step 83~92)</label>'
-        '</div>'
-        f'<div class="pf-sub-svg pf-dice-svg-15">{pf_svgs["dicing_15"]}</div>'
-        f'<div class="pf-sub-svg pf-dice-svg-10">{pf_svgs["dicing_10"]}</div>'
-        '</div>'
+        f'{tpad_panel_html}'
+        f'<div class="pf-flow-panel pf-panel-bump">{bump_panel_inner}</div>'
+        f'<div class="pf-flow-panel pf-panel-dicing">{dicing_panel_inner}</div>'
         '</div>'
     )
 
@@ -4286,6 +4471,26 @@ def strip_case_rich_tags(raw_text):
             flags=re.DOTALL | re.IGNORECASE,
         )
     return s
+
+def extract_case_last_line(raw_text):
+    """擷取 Case Center 機台紀錄中最後一行有效純文字（自動忽略狀態前綴、貼圖標籤與空白行）"""
+    raw_s = str(raw_text or "")
+    has_img = bool(re.search(r"\[img\](.+?)\[/img\]", raw_s, flags=re.DOTALL | re.IGNORECASE))
+    s = re.sub(r"^\s*\[STATE:(UP|DACT|PM)\]\s*", "", raw_s, flags=re.IGNORECASE)
+    s = re.sub(r"\[img\](.+?)\[/img\]", "", s, flags=re.DOTALL | re.IGNORECASE)
+    for _ in range(3):
+        s = re.sub(r"\*\*(.+?)\*\*", r"\1", s, flags=re.DOTALL)
+        s = re.sub(r"\[b\](.+?)\[/b\]", r"\1", s, flags=re.DOTALL | re.IGNORECASE)
+        s = re.sub(
+            r"\[(red|blue|green|orange|purple|bg-yellow|bg-red)\](.+?)\[/\1\]",
+            r"\2",
+            s,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if lines:
+        return lines[-1]
+    return "[附圖]" if has_img else ""
 
 def render_case_rich_html(raw_text):
     """將機台紀錄中的換行、**粗體**、[red]...[/red] 顏色標記與 [img]...[/img] 貼上截圖安全轉為多行 HTML"""
@@ -7072,10 +7277,11 @@ with all_tabs[5]:
                         status_cat = "Normal Run"
                         bar_color = "#009944"
 
-                    # 掃描此在製晶圓未來 5 站內 (扣除量測站點與 SKIP 站點) 是否會遇到 DACT 或 PM 機台
+                    # 掃描此在製晶圓未來 5 站內 (扣除量測站點與 SKIP 站點) 是否會遇到 DACT 或 PM 機台 (同晶圓同機台僅於首遇站點插旗)
                     upcoming_flags = []
                     if fco_status != "SCRP" and ksr_tool_state_map:
                         steps_ahead = 0
+                        seen_fl_tools_web = set()
                         for look_i in range(wip_idx, total_steps):
                             r_look = w_group.iloc[look_i]
                             fco_look = str(r_look.get(fco_col, "")).strip().upper()
@@ -7089,7 +7295,8 @@ with all_tabs[5]:
                                 steps_ahead += 1
                             if steps_ahead > 5:
                                 break
-                            if canon_t and canon_t.upper() in ksr_tool_state_map:
+                            if canon_t and canon_t.upper() in ksr_tool_state_map and canon_t.upper() not in seen_fl_tools_web:
+                                seen_fl_tools_web.add(canon_t.upper())
                                 t_st = ksr_tool_state_map[canon_t.upper()]
                                 raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
                                 upcoming_flags.append({
