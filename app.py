@@ -2881,7 +2881,11 @@ def build_spc_group_specs_and_records(df_route, df_spc):
                 sort_ts = dt_parsed.timestamp() if dt_parsed else 0.0
 
                 prev_t_w, prev_r_w = wafer_prev_proc_map.get((g_canon.upper(), wid_v.upper()), ("", ""))
-                rec_str = str(row.get(r_col_s, "")).strip() or prev_r_w or spec_inf.get("prev_recipe", "") or spec_inf.get("recipe", "")
+                canon_prev_t = _match_route_tool_to_canonical(prev_t_w) if prev_t_w else ""
+                sheet_rec_val = str(row.get(r_col_s, "")).strip()
+                me_rec_default = spec_inf.get("recipe", "")
+                eff_prev_recipe = prev_r_w if prev_r_w else (sheet_rec_val if (sheet_rec_val and sheet_rec_val != me_rec_default) else "")
+                rec_str = sheet_rec_val or me_rec_default or eff_prev_recipe
 
                 records_by_group.setdefault(g_canon, []).append({
                     "wafer_id": wid_v,
@@ -2894,8 +2898,8 @@ def build_spc_group_specs_and_records(df_route, df_spc):
                     "avg": round(avg_v, 2),
                     "unif": round(unif_v, 2),
                     "recipe": rec_str,
-                    "prev_tool": prev_t_w or spec_inf.get("prev_tool", ""),
-                    "prev_recipe": prev_r_w or spec_inf.get("prev_recipe", ""),
+                    "prev_tool": canon_prev_t or prev_t_w,
+                    "prev_recipe": eff_prev_recipe,
                 })
 
     for gk, r_list in records_by_group.items():
@@ -6583,37 +6587,36 @@ def render_spc_viewer_fragment(df_route, df_spc):
     raw_records = records_by_group.get(selected_grp, [])
     records = [{k: v for k, v in r.items() if k != "dt_obj"} for r in raw_records]
 
-    meta_badges = []
-    if spec_info.get("prev_tool"):
-        meta_badges.append(
-            f"<span style='color:#0b7285;'><b>前一站製程機台:</b> {html_lib.escape(spec_info['prev_tool'])}</span>"
-        )
-    if spec_info.get("prev_recipe"):
-        meta_badges.append(
-            f"<span style='color:#0b7285;'><b>前一站 Recipe:</b> {html_lib.escape(spec_info['prev_recipe'])}</span>"
-        )
-    if spec_info.get("module"):
-        meta_badges.append(f"<b>Module:</b> {html_lib.escape(spec_info['module'])}")
-    if spec_info.get("tool"):
-        meta_badges.append(f"<b>Tool:</b> {html_lib.escape(spec_info['tool'])}")
-    if spec_info.get("recipe"):
-        meta_badges.append(f"<b>Recipe:</b> {html_lib.escape(spec_info['recipe'])}")
-    if spec_info.get("target") is not None:
-        meta_badges.append(f"<span style='color:#198754;'><b>Target:</b> {spec_info['target']:g}</span>")
-    if spec_info.get("ucl") is not None:
-        meta_badges.append(f"<span style='color:#dc3545;'><b>UCL:</b> {spec_info['ucl']:g}</span>")
-    if spec_info.get("lcl") is not None:
-        meta_badges.append(f"<span style='color:#dc3545;'><b>LCL:</b> {spec_info['lcl']:g}</span>")
-    if meta_badges:
-        sep_html = "<span style='color:#ced4da;'>｜</span>"
-        st.markdown(
-            f"<div style='background:#f8f9fa; border:1px solid #e9ecef; border-radius:6px; padding:8px 14px; "
-            f"font-size:13px; color:#495057; margin:4px 0 8px 0; display:flex; gap:14px; row-gap:6px; flex-wrap:wrap; align-items:center;'>"
-            f"{sep_html.join(meta_badges)}</div>",
-            unsafe_allow_html=True,
-        )
-
     if not records:
+        meta_badges = []
+        if spec_info.get("prev_tool"):
+            meta_badges.append(
+                f"<span style='color:#0b7285;'><b>前一站製程機台:</b> {html_lib.escape(spec_info['prev_tool'])}</span>"
+            )
+        if spec_info.get("prev_recipe"):
+            meta_badges.append(
+                f"<span style='color:#0b7285;'><b>前一站 Recipe:</b> {html_lib.escape(spec_info['prev_recipe'])}</span>"
+            )
+        if spec_info.get("module"):
+            meta_badges.append(f"<b>Module:</b> {html_lib.escape(spec_info['module'])}")
+        if spec_info.get("tool"):
+            meta_badges.append(f"<b>Tool:</b> {html_lib.escape(spec_info['tool'])}")
+        if spec_info.get("recipe"):
+            meta_badges.append(f"<b>Recipe:</b> {html_lib.escape(spec_info['recipe'])}")
+        if spec_info.get("target") is not None:
+            meta_badges.append(f"<span style='color:#198754;'><b>Target:</b> {spec_info['target']:g}</span>")
+        if spec_info.get("ucl") is not None:
+            meta_badges.append(f"<span style='color:#dc3545;'><b>UCL:</b> {spec_info['ucl']:g}</span>")
+        if spec_info.get("lcl") is not None:
+            meta_badges.append(f"<span style='color:#dc3545;'><b>LCL:</b> {spec_info['lcl']:g}</span>")
+        if meta_badges:
+            sep_html = "<span style='color:#ced4da;'>｜</span>"
+            st.markdown(
+                f"<div style='background:#f8f9fa; border:1px solid #e9ecef; border-radius:6px; padding:8px 14px; "
+                f"font-size:13px; color:#495057; margin:4px 0 8px 0; display:flex; gap:14px; row-gap:6px; flex-wrap:wrap; align-items:center;'>"
+                f"{sep_html.join(meta_badges)}</div>",
+                unsafe_allow_html=True,
+            )
         st.info(
             f"目前 `SPC Viewer` 工作表中尚無 `{selected_grp}` 的量測資料。"
             f"請於 **Ongoing Wafer** 過站視窗或 **Wafer History ➔ Edit Data** 展開 `SPC 5-Point Measurement` 填寫/補登 5 點數據。"
@@ -6635,6 +6638,12 @@ def render_spc_viewer_fragment(df_route, df_spc):
     <style>
         * {{ box-sizing: border-box; font-family: 'Microsoft JhengHei', sans-serif; }}
         body {{ margin: 0; padding: 2px 2px 24px 2px; background: transparent; color: #212529; }}
+        .meta-bar {{
+            background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 6px;
+            padding: 8px 14px; font-size: 13px; color: #495057; margin: 2px 0 10px 0;
+            display: flex; gap: 14px; row-gap: 6px; flex-wrap: wrap; align-items: center;
+        }}
+        .meta-sep {{ color: #ced4da; user-select: none; }}
         .sub-tab-bar {{
             border-bottom: 1px solid #dee2e6; margin-bottom: 10px; display: flex; gap: 18px;
         }}
@@ -6687,6 +6696,8 @@ def render_spc_viewer_fragment(df_route, df_spc):
     </style>
     </head>
     <body>
+        <div id="dynamic_meta_bar" class="meta-bar"></div>
+
         <div class="sub-tab-bar">
             <span class="sub-tab-active">📈 SPC Chart &amp; Wafer Map</span>
         </div>
@@ -6705,13 +6716,16 @@ def render_spc_viewer_fragment(df_route, df_spc):
                     <input type="number" id="y_dtick_in" class="num-in" step="any" oninput="drawSpcChart()">
                 </div>
             </div>
-            <div style="display:flex; align-items:center; gap:14px; font-size:13px;">
+            <div style="display:flex; align-items:center; gap:14px; font-size:13px; flex-wrap:wrap;">
                 <span style="font-weight:600; color:#495057;">X-axis :</span>
                 <label style="cursor:pointer; display:inline-flex; align-items:center; gap:4px;">
                     <input type="radio" name="xaxis_mode" value="wafer" checked onchange="drawSpcChart()"> By Wafer ID
                 </label>
                 <label style="cursor:pointer; display:inline-flex; align-items:center; gap:4px;">
                     <input type="radio" name="xaxis_mode" value="time" onchange="drawSpcChart()"> By Time
+                </label>
+                <label style="cursor:pointer; display:inline-flex; align-items:center; gap:4px; color:#0b7285; font-weight:600;">
+                    <input type="radio" name="xaxis_mode" value="tool" onchange="drawSpcChart()"> By Tool
                 </label>
             </div>
         </div>
@@ -6752,6 +6766,17 @@ def render_spc_viewer_fragment(df_route, df_spc):
     const SPECS = DATA.specs || {{}};
     let curIdx = Math.max(0, RECS.length - 1);
 
+    const TOOL_PALETTE = [
+        '#0d6efd', // 鮮藍
+        '#e67700', // 琥珀橘
+        '#0ca678', // 翡翠綠
+        '#7048e8', // 靛紫
+        '#d6336c', // 洋紅
+        '#0b7285', // 青藍
+        '#5c940d', // 草綠
+        '#862e9c'  // 深紫
+    ];
+
     const TPS_COORDS = [
         [0.0,  0.0],
         [0.0,  0.68],
@@ -6770,11 +6795,18 @@ def render_spc_viewer_fragment(df_route, df_spc):
         [ 0.0,           0.7352941176,  0.0,          -0.7352941176,  0.0         ]
     ];
 
-    // 自動依據實際內容高度撐開外層 iframe，徹底杜絕底部表格或標籤切字
+    function escHtml(s) {{
+        return String(s === null || s === undefined ? '' : s)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }}
+
     function syncFrameHeight() {{
         try {{
             if (window.frameElement) {{
-                const h = Math.max(980, document.documentElement.scrollHeight + 28);
+                const h = Math.max(1010, document.documentElement.scrollHeight + 28);
                 window.frameElement.style.height = h + 'px';
             }}
         }} catch (e) {{}}
@@ -6790,6 +6822,33 @@ def render_spc_viewer_fragment(df_route, df_spc):
             return d.getFullYear() + '/' + pad2(d.getMonth() + 1) + '/' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
         }}
         return s;
+    }}
+
+    // 動態更新最上方摘要列：前一站製程機台 & 前一站 Recipe 僅顯示「當前點選晶圓」的前一站資訊！
+    function updateTopMetaBar() {{
+        const barEl = document.getElementById('dynamic_meta_bar');
+        if (!barEl) return;
+        const rec = RECS[curIdx] || {{}};
+        const badges = [];
+
+        const pTool = String(rec.prev_tool || '').trim() || '—';
+        const pRec = String(rec.prev_recipe || '').trim() || '—';
+        badges.push(`<span style="color:#0b7285;"><b>前一站製程機台:</b> ${{escHtml(pTool)}}</span>`);
+        badges.push(`<span style="color:#0b7285;"><b>前一站 Recipe:</b> ${{escHtml(pRec)}}</span>`);
+
+        if (SPECS.module) badges.push(`<span><b>Module:</b> ${{escHtml(SPECS.module)}}</span>`);
+        if (SPECS.tool) badges.push(`<span><b>Tool:</b> ${{escHtml(SPECS.tool)}}</span>`);
+        if (SPECS.recipe) badges.push(`<span><b>Recipe:</b> ${{escHtml(SPECS.recipe)}}</span>`);
+        if (SPECS.target !== null && SPECS.target !== undefined) {{
+            badges.push(`<span style="color:#198754;"><b>Target:</b> ${{escHtml(SPECS.target)}}</span>`);
+        }}
+        if (SPECS.ucl !== null && SPECS.ucl !== undefined) {{
+            badges.push(`<span style="color:#dc3545;"><b>UCL:</b> ${{escHtml(SPECS.ucl)}}</span>`);
+        }}
+        if (SPECS.lcl !== null && SPECS.lcl !== undefined) {{
+            badges.push(`<span style="color:#dc3545;"><b>LCL:</b> ${{escHtml(SPECS.lcl)}}</span>`);
+        }}
+        barEl.innerHTML = badges.join('<span class="meta-sep">｜</span>');
     }}
 
     const selEl = document.getElementById('cur_wid_sel');
@@ -6812,6 +6871,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
         if (idx < 0 || idx >= RECS.length) return;
         curIdx = idx;
         selEl.value = String(idx);
+        updateTopMetaBar();
         drawSpcChart();
         drawWaferAndSummary();
     }};
@@ -6842,31 +6902,139 @@ def render_spc_viewer_fragment(df_route, df_spc):
         return Number(v).toLocaleString('en-US', {{ minimumFractionDigits: 0, maximumFractionDigits: dec }});
     }}
 
+    function toolSortKey(tName) {{
+        const s = String(tName || '').trim();
+        if (!s || s === '未標註機台') return 'ZZZZ_' + s;
+        const m = s.match(/^([A-Za-z]+)[-\s]*(\d+)/);
+        if (m) return m[1].toUpperCase() + '_' + String(m[2]).padStart(6, '0') + '_' + s.toUpperCase();
+        return s.toUpperCase();
+    }}
+
     window.drawSpcChart = function() {{
         if (typeof Plotly === 'undefined') return;
-        const byTime = document.querySelector('input[name="xaxis_mode"]:checked').value === 'time';
-        const xKeys = RECS.map((_, i) => 'pt_' + i);
-        const tickTexts = RECS.map(r => byTime ? (r.time_disp || r.wafer_id) : r.wafer_id);
-        const yVals = RECS.map(r => r.avg);
+        const modeVal = document.querySelector('input[name="xaxis_mode"]:checked').value;
+        const byTime = (modeVal === 'time');
+        const byTool = (modeVal === 'tool');
 
-        const sizes = RECS.map((_, i) => (i === curIdx ? 10 : 5.5));
-        const colors = RECS.map(r => {{
-            if ((SPECS.ucl !== null && r.avg > SPECS.ucl) || (SPECS.lcl !== null && r.avg < SPECS.lcl)) return '#dc3545';
-            return '#0000ff';
-        }});
-
-        const traces = [{{
-            x: xKeys,
-            y: yVals,
-            mode: 'lines+markers',
-            name: 'Avg',
-            line: {{ color: '#0000ff', width: 2 }},
-            marker: {{ size: sizes, color: colors }},
-            text: RECS.map(r => `Wafer: ${{r.wafer_id}}<br>Avg: ${{fmtNum(r.avg, 2)}}<br>Unif: ${{r.unif.toFixed(2)}} %<br>Time: ${{r.time_disp || 'N/A'}}`),
-            hoverinfo: 'text'
-        }}];
-
+        const yValsAll = RECS.map(r => r.avg);
+        const traces = [];
         const shapes = [];
+        const annotations = [];
+        let xKeys = [];
+        let tickTexts = [];
+
+        if (!byTool) {{
+            xKeys = RECS.map((_, i) => 'pt_' + i);
+            tickTexts = RECS.map(r => byTime ? (r.time_disp || r.wafer_id) : r.wafer_id);
+            const sizes = RECS.map((_, i) => (i === curIdx ? 11 : 5.5));
+            const colors = RECS.map(r => {{
+                if ((SPECS.ucl !== null && r.avg > SPECS.ucl) || (SPECS.lcl !== null && r.avg < SPECS.lcl)) return '#dc3545';
+                return '#0000ff';
+            }});
+
+            traces.push({{
+                x: xKeys,
+                y: yValsAll,
+                customdata: RECS.map((_, i) => i),
+                mode: 'lines+markers',
+                name: 'Avg',
+                line: {{ color: '#0000ff', width: 2 }},
+                marker: {{ size: sizes, color: colors }},
+                text: RECS.map(r =>
+                    `Wafer: ${{r.wafer_id}}<br>前站機台: ${{r.prev_tool || '—'}}<br>前站 Recipe: ${{r.prev_recipe || '—'}}` +
+                    `<br>Avg: ${{fmtNum(r.avg, 2)}}<br>Unif: ${{r.unif.toFixed(2)}} %<br>Time: ${{r.time_disp || 'N/A'}}`
+                ),
+                hoverinfo: 'text'
+            }});
+        }} else {{
+            // By Tool 模式：同住在一張 Chart、依前一站製程機台分區排列 (分開顯示)、各機台獨立顏色且折線互不連接 (線不連一起)
+            const buckets = {{}};
+            RECS.forEach((r, origIdx) => {{
+                const tk = String(r.prev_tool || '').trim() || '未標註機台';
+                if (!buckets[tk]) buckets[tk] = [];
+                buckets[tk].push({{ r: r, origIdx: origIdx }});
+            }});
+
+            const sortedToolNames = Object.keys(buckets).sort((a, b) => toolSortKey(a).localeCompare(toolSortKey(b)));
+            let slotCursor = 0;
+
+            sortedToolNames.forEach((tName, tIdx) => {{
+                const items = buckets[tName];
+                const baseColor = TOOL_PALETTE[tIdx % TOOL_PALETTE.length];
+                const startSlot = slotCursor;
+
+                const tX = [];
+                const tY = [];
+                const tCustom = [];
+                const tSizes = [];
+                const tColors = [];
+                const tLines = [];
+                const tHover = [];
+
+                items.forEach(it => {{
+                    const xk = 'slot_' + slotCursor;
+                    xKeys.push(xk);
+                    tickTexts.push(it.r.wafer_id);
+                    tX.push(xk);
+                    tY.push(it.r.avg);
+                    tCustom.push(it.origIdx);
+
+                    const isSelected = (it.origIdx === curIdx);
+                    const isOos = (SPECS.ucl !== null && it.r.avg > SPECS.ucl) || (SPECS.lcl !== null && it.r.avg < SPECS.lcl);
+                    tSizes.push(isSelected ? 12 : 6.5);
+                    tColors.push(isOos ? '#dc3545' : baseColor);
+                    tLines.push(isSelected ? '#111111' : baseColor);
+                    tHover.push(
+                        `<b>[${{tName}}]</b> ${{it.r.wafer_id}}<br>前站 Recipe: ${{it.r.prev_recipe || '—'}}` +
+                        `<br>Avg: ${{fmtNum(it.r.avg, 2)}}<br>Unif: ${{it.r.unif.toFixed(2)}} %<br>Time: ${{it.r.time_disp || 'N/A'}}`
+                    );
+                    slotCursor += 1;
+                }});
+
+                traces.push({{
+                    x: tX,
+                    y: tY,
+                    customdata: tCustom,
+                    mode: 'lines+markers',
+                    name: tName,
+                    line: {{ color: baseColor, width: 2.2 }},
+                    marker: {{
+                        size: tSizes,
+                        color: tColors,
+                        line: {{ color: tLines, width: items.map(it => it.origIdx === curIdx ? 2.2 : 0.8) }}
+                    }},
+                    text: tHover,
+                    hoverinfo: 'text'
+                }});
+
+                const endSlot = slotCursor - 1;
+                const midSlot = (startSlot + endSlot) / 2.0;
+                annotations.push({{
+                    x: midSlot,
+                    y: 1.02,
+                    xref: 'x',
+                    yref: 'paper',
+                    text: `<b>${{escHtml(tName)}}</b> (${{items.length}})`,
+                    showarrow: false,
+                    font: {{ size: 12, color: baseColor }}
+                }});
+
+                // 在不同機台區塊之間畫出垂直分隔虛線，視覺更清晰分開
+                if (tIdx < sortedToolNames.length - 1) {{
+                    shapes.push({{
+                        type: 'line',
+                        xref: 'x',
+                        yref: 'paper',
+                        x0: endSlot + 0.5,
+                        x1: endSlot + 0.5,
+                        y0: 0,
+                        y1: 1,
+                        line: {{ color: '#adb5bd', width: 1.4, dash: 'dash' }}
+                    }});
+                }}
+            }});
+        }}
+
         if (SPECS.ucl !== null) {{
             shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.ucl, y1: SPECS.ucl, line: {{ color: '#ff0000', width: 1.8, dash: 'dot' }} }});
         }}
@@ -6890,7 +7058,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
             if (!isNaN(yMin) && !isNaN(yMax) && yMax > yMin) yAxisCfg.range = [yMin, yMax];
             if (!isNaN(yDt) && yDt > 0) yAxisCfg.dtick = yDt;
         }} else {{
-            const allRef = yVals.concat([SPECS.ucl, SPECS.target, SPECS.lcl].filter(v => v !== null && v !== undefined));
+            const allRef = yValsAll.concat([SPECS.ucl, SPECS.target, SPECS.lcl].filter(v => v !== null && v !== undefined));
             const mn = Math.min(...allRef);
             const mx = Math.max(...allRef);
             const pad = (mx - mn) > 0 ? (mx - mn) * 0.12 : (Math.abs(mx) * 0.1 || 10);
@@ -6898,12 +7066,16 @@ def render_spc_viewer_fragment(df_route, df_spc):
         }}
 
         const plotEl = document.getElementById('spc_plot_div');
-        plotEl.style.height = (byTime ? 395 : 355) + 'px';
+        plotEl.style.height = (byTime ? 395 : (byTool ? 380 : 355)) + 'px';
+
+        const xTitleTxt = byTime
+            ? '量測時間 (Time)'
+            : (byTool ? '晶圓批次 — 依前一站製程機台分區顯示 (By Tool)' : '晶圓批次 (Wafer ID)');
 
         const layout = {{
-            margin: {{ l: 68, r: 28, t: 18, b: byTime ? 138 : 104 }},
+            margin: {{ l: 68, r: 28, t: byTool ? 38 : 18, b: byTime ? 138 : 104 }},
             xaxis: {{
-                title: {{ text: byTime ? '量測時間 (Time)' : '晶圓批次 (Wafer ID)', standoff: 22 }},
+                title: {{ text: xTitleTxt, standoff: 22 }},
                 tickmode: 'array',
                 tickvals: xKeys,
                 ticktext: tickTexts,
@@ -6911,11 +7083,15 @@ def render_spc_viewer_fragment(df_route, df_spc):
                 tickfont: {{ size: 11.5 }},
                 automargin: true,
                 type: 'category',
+                categoryorder: 'array',
+                categoryarray: xKeys,
                 gridcolor: '#f1f3f5'
             }},
             yaxis: yAxisCfg,
             shapes: shapes,
-            showlegend: false,
+            annotations: annotations,
+            showlegend: byTool,
+            legend: {{ orientation: 'h', x: 1, xanchor: 'right', y: 1.15, bgcolor: 'rgba(255,255,255,0.85)' }},
             hovermode: 'closest',
             plot_bgcolor: '#ffffff',
             paper_bgcolor: '#ffffff'
@@ -6926,7 +7102,9 @@ def render_spc_viewer_fragment(df_route, df_spc):
             plotEl.__clickBound = true;
             plotEl.on('plotly_click', function(ev) {{
                 if (ev && ev.points && ev.points.length > 0) {{
-                    selectWaferIdx(ev.points[0].pointNumber);
+                    const pt = ev.points[0];
+                    const origIdx = (pt.customdata !== undefined && pt.customdata !== null) ? pt.customdata : pt.pointNumber;
+                    selectWaferIdx(origIdx);
                 }}
             }});
         }}
@@ -7036,12 +7214,14 @@ def render_spc_viewer_fragment(df_route, df_spc):
         }}
 
         document.getElementById('sum_title').innerHTML =
-            `📊 <code style="background:#f8f9fa;border:1px solid #e9ecef;padding:2px 8px;border-radius:5px;color:#198754;">${{rec.wafer_id}}</code> Data Summary`;
+            `📊 <code style="background:#f8f9fa;border:1px solid #e9ecef;padding:2px 8px;border-radius:5px;color:#198754;">${{escHtml(rec.wafer_id)}}</code> Data Summary`;
         const ptLabels = ['Pt_1 (Center)', 'Pt_2 (Top)', 'Pt_3 (Left)', 'Pt_4 (Bottom)', 'Pt_5 (Right)'];
-        const prevToolDisp = rec.prev_tool ? (rec.prev_tool + (rec.recipe ? ' ｜ ' + rec.recipe : '')) : (rec.recipe || '—');
+        const prevProcStr = (rec.prev_tool && rec.prev_recipe)
+            ? (rec.prev_tool + ' ｜ ' + rec.prev_recipe)
+            : (rec.prev_tool || rec.prev_recipe || '—');
         const rowsHtml = [
-            `<tr><td>Process Tool / Recipe</td><td>${{prevToolDisp}}</td></tr>`,
-            `<tr><td>Time</td><td>${{rec.time_disp || '—'}}</td></tr>`,
+            `<tr><td>前一站製程機台 / Recipe</td><td>${{escHtml(prevProcStr)}}</td></tr>`,
+            `<tr><td>Time</td><td>${{escHtml(rec.time_disp || '—')}}</td></tr>`,
             ...ptLabels.map((nm, i) => `<tr><td>${{nm}}</td><td>${{String(Math.round(pts[i] * 100) / 100)}}</td></tr>`),
             `<tr style="font-weight:bold;"><td>Avg</td><td>${{Number(rec.avg).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`,
             `<tr style="font-weight:bold;"><td>Uniformity</td><td>${{rec.unif.toFixed(2)}} %</td></tr>`
@@ -7050,6 +7230,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
         setTimeout(syncFrameHeight, 50);
     }}
 
+    updateTopMetaBar();
     if (typeof Plotly !== 'undefined') {{
         drawSpcChart();
     }} else {{
@@ -7061,7 +7242,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
     </body>
     </html>
     """
-    components.html(spc_html, height=1060, scrolling=False)
+    components.html(spc_html, height=1100, scrolling=False)
 
 # =========================================================================
 # 2.95 Upload New Wafer 直接內嵌式「拖曳排序 + 插入步驟 + 全欄位編輯器」
