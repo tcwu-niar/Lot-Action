@@ -7,7 +7,6 @@ import time
 import re
 import base64
 import json
-import threading
 import concurrent.futures
 import html as html_lib
 from io import StringIO, BytesIO
@@ -527,134 +526,6 @@ st.markdown("<div class='app-main-title' style='font-size: 20px; font-weight: bo
 MY_ORGANIZATION_GAS_URL = "https://script.google.com/macros/s/AKfycbxSpHeSlbCyMgn0cH60fh62eM_nYoaCwkSCZF1UJMTeC-3z1wQJ1RVLXge1kvzadmKM/exec"
 SPREADSHEET_ID = "1RQt29KIb4rkVo4A-Y3GouMAezYEBakb1q283d1sgdZU"
 
-# =========================================================================
-# 1.2 樂觀即時更新與背景非同步試算表同步引擎 (Optimistic UI & Background Cloud Sync)
-#     按下儲存或過站後 0 秒即時更新畫面，所有 Google Sheets 寫入皆於背景執行緒排隊完成
-# =========================================================================
-@st.cache_resource
-def _get_bg_sync_manager():
-    return {
-        "lock": threading.Lock(),
-        "executor": concurrent.futures.ThreadPoolExecutor(max_workers=1),
-        "pending_count": 0,
-        "errors": [],
-        "sheet_overrides": {},      # sheet_name -> (ts_float, df_patched)
-        "dirty_sheets": set(),      # 背景寫入完成後標記需於下次讀取時自動背景刷新之分頁
-        "refreshing_sheets": set(),
-    }
-
-def get_optimistic_sheet_df(sheet_name):
-    mgr = _get_bg_sync_manager()
-    with mgr["lock"]:
-        entry = mgr["sheet_overrides"].get(sheet_name)
-        pending = mgr["pending_count"]
-    if not entry:
-        return None
-    ts_ov, df_ov = entry
-    age = time.time() - ts_ov
-    # 背景尚有任務或剛完成 35 秒內優先顯示本地即時更新版本 (避免 Google CSV 匯出延遲造成舊畫面閃回)
-    if pending > 0 or age < 35.0:
-        return df_ov
-    with mgr["lock"]:
-        if mgr["pending_count"] == 0:
-            cur = mgr["sheet_overrides"].get(sheet_name)
-            if cur and cur[0] == ts_ov:
-                mgr["sheet_overrides"].pop(sheet_name, None)
-    return None
-
-def set_optimistic_sheet_df(sheet_name, df_new):
-    mgr = _get_bg_sync_manager()
-    cp = df_new.copy()
-    with mgr["lock"]:
-        mgr["sheet_overrides"][sheet_name] = (time.time(), cp)
-    st.session_state[f"_last_good_df_{sheet_name}"] = cp
-
-def clear_all_caches_and_overrides():
-    """使用者手動點擊 Refresh Data 時強制清空本地暫存與快取，重新從 Google Sheets 拉取最新狀態"""
-    mgr = _get_bg_sync_manager()
-    with mgr["lock"]:
-        mgr["sheet_overrides"].clear()
-        mgr["dirty_sheets"].clear()
-    st.cache_data.clear()
-
-def _trigger_silent_sheet_revalidation(sheet_name):
-    """當背景寫入完成且佇列歸零時，於背景靜默重抓最新 Google CSV 並無縫替換快取，完全不卡前端"""
-    mgr = _get_bg_sync_manager()
-    with mgr["lock"]:
-        if sheet_name in mgr["refreshing_sheets"]:
-            return
-        mgr["refreshing_sheets"].add(sheet_name)
-
-    def _bg_fetch():
-        try:
-            time.sleep(1.5)
-            with mgr["lock"]:
-                if mgr["pending_count"] > 0:
-                    return
-            _download_sheet_from_google.clear()
-            fresh_df = _download_sheet_from_google(sheet_name)
-            if fresh_df is not None and not fresh_df.empty:
-                with mgr["lock"]:
-                    if mgr["pending_count"] == 0:
-                        mgr["sheet_overrides"][sheet_name] = (time.time() - 30.0, fresh_df.copy())
-                        mgr["dirty_sheets"].discard(sheet_name)
-        except Exception:
-            pass
-        finally:
-            with mgr["lock"]:
-                mgr["refreshing_sheets"].discard(sheet_name)
-
-    threading.Thread(target=_bg_fetch, daemon=True).start()
-
-def enqueue_background_cloud_job(label, job_fn, affected_sheets=()):
-    """將耗時的圖床上傳與 Google Apps Script 請求丟入單一序列背景佇列，立即釋放前端 UI"""
-    mgr = _get_bg_sync_manager()
-    with mgr["lock"]:
-        mgr["pending_count"] += 1
-
-    def _runner():
-        err_msg = ""
-        try:
-            err_msg = job_fn() or ""
-        except Exception as exc:
-            err_msg = str(exc)
-        finally:
-            trigger_list = []
-            with mgr["lock"]:
-                mgr["pending_count"] = max(0, mgr["pending_count"] - 1)
-                if err_msg:
-                    mgr["errors"].append(f"[{label}] {err_msg}")
-                    mgr["sheet_overrides"].clear()
-                else:
-                    for sh in affected_sheets:
-                        if sh in mgr["sheet_overrides"]:
-                            _, cur_df = mgr["sheet_overrides"][sh]
-                            mgr["sheet_overrides"][sh] = (time.time(), cur_df)
-                        mgr["dirty_sheets"].add(sh)
-                    if mgr["pending_count"] == 0:
-                        trigger_list = list(mgr["dirty_sheets"])
-            for sh_reval in trigger_list:
-                _trigger_silent_sheet_revalidation(sh_reval)
-
-    mgr["executor"].submit(_runner)
-
-def render_bg_sync_feedback():
-    """在畫面角落以不佔空間的 Toast 顯示即時更新通知，若背景同步失敗則自動彈出醒目紅色警示"""
-    msg = st.session_state.pop("_instant_toast_msg", None)
-    if msg:
-        try:
-            st.toast(msg, icon="⚡")
-        except Exception:
-            pass
-    mgr = _get_bg_sync_manager()
-    errs_to_show = []
-    with mgr["lock"]:
-        if mgr["errors"]:
-            errs_to_show = list(mgr["errors"])
-            mgr["errors"].clear()
-    for em in errs_to_show:
-        st.error(f"⚠️ 背景同步至雲端試算表時發生異常：{em}（請點擊 Refresh Data 重新確認雲端資料）")
-
 def clean_step(val):
     s = str(val).strip()
     if not s or s in ["nan", "NaN", "None"]:
@@ -910,16 +781,14 @@ def _download_sheet_from_google(sheet_name="route_template"):
     raise RuntimeError(last_err)
 
 def prefetch_all_sheets_parallel():
-    """首次載入或按下 Refresh 時，使用多執行緒同時平行下載尚未有本地即時快取的分頁"""
+    """首次載入或按下 Refresh 時，使用多執行緒同時平行下載 3 個分頁，總耗時從串聯累加縮短為單一請求時間"""
     _discover_sheet_gid_map()
-    targets = [
-        sh for sh in ("route_template", "wafer_status", "case_center")
-        if get_optimistic_sheet_df(sh) is None
-    ]
-    if not targets:
-        return
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as ex:
-        futs = [ex.submit(_download_sheet_from_google, sh) for sh in targets]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [
+            ex.submit(_download_sheet_from_google, "route_template"),
+            ex.submit(_download_sheet_from_google, "wafer_status"),
+            ex.submit(_download_sheet_from_google, "case_center"),
+        ]
         for f in futs:
             try:
                 f.result()
@@ -927,10 +796,6 @@ def prefetch_all_sheets_parallel():
                 pass
 
 def fetch_route_data_via_csv(sheet_name="route_template"):
-    ov_df = get_optimistic_sheet_df(sheet_name)
-    if ov_df is not None:
-        st.session_state[f"_last_good_df_{sheet_name}"] = ov_df
-        return ov_df, "Connected"
     backup_key = f"_last_good_df_{sheet_name}"
     try:
         df = _download_sheet_from_google(sheet_name)
@@ -941,104 +806,6 @@ def fetch_route_data_via_csv(sheet_name="route_template"):
         if backup_key in st.session_state and not st.session_state[backup_key].empty:
             return st.session_state[backup_key], f"Cached ({err_msg})"
         return pd.DataFrame(), err_msg
-
-def _apply_optimistic_route_and_log_patch(
-    w_id,
-    s_no,
-    col_updates=None,
-    action_name="",
-    comment_str="",
-    now_str="",
-    jump_step="",
-    avail_steps=None,
-    spc_val="",
-):
-    """在本地記憶體即時套用母表 (route_template) 與歷史紀錄 (wafer_status) 變更，使畫面 0 延遲反應最新貨況"""
-    df_r_cur, _ = fetch_route_data_via_csv("route_template")
-    if df_r_cur is not None and not df_r_cur.empty:
-        df_r = df_r_cur.copy()
-        w_col = next((c for c in df_r.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-        s_col = next((c for c in df_r.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-        fco_col = next((c for c in df_r.columns if "check out" in str(c).lower()), "Check out Time")
-
-        if w_col in df_r.columns and s_col in df_r.columns:
-            wid_u = str(w_id).strip().upper()
-            sno_clean = clean_step(s_no)
-            w_mask = df_r[w_col].astype(str).str.strip().str.upper() == wid_u
-            s_cleaned_series = df_r[s_col].apply(clean_step)
-            row_mask = w_mask & (s_cleaned_series == sno_clean)
-
-            if col_updates:
-                for c_k, c_v in col_updates.items():
-                    if c_k in df_r.columns:
-                        df_r.loc[row_mask, c_k] = str(c_v).strip()
-
-            act_u = str(action_name or "").strip().upper()
-            if fco_col in df_r.columns and act_u:
-                if act_u in ("CHECK OUT", "KICK OFF"):
-                    df_r.loc[row_mask, fco_col] = now_str
-                elif act_u == "HOLD":
-                    df_r.loc[row_mask, fco_col] = "HOLD"
-                elif act_u in ("UNHOLD", "UNSCRAP"):
-                    df_r.loc[row_mask, fco_col] = ""
-                elif act_u == "BANK":
-                    df_r.loc[row_mask, fco_col] = "BANK"
-                elif act_u in ("SCRAP", "SCRP"):
-                    df_r.loc[row_mask, fco_col] = "SCRP"
-                elif act_u == "JUMP / SKIP STAGE" and avail_steps:
-                    avail_c = [clean_step(x) for x in avail_steps]
-                    tgt_c = clean_step(jump_step)
-                    if sno_clean in avail_c and tgt_c in avail_c:
-                        c_i = avail_c.index(sno_clean)
-                        t_i = avail_c.index(tgt_c)
-                        if t_i < c_i:
-                            steps_to_clear = set(avail_c[t_i : c_i + 1])
-                            df_r.loc[w_mask & s_cleaned_series.isin(steps_to_clear), fco_col] = ""
-                        elif t_i > c_i:
-                            steps_to_skip = set(avail_c[c_i : t_i])
-                            df_r.loc[w_mask & s_cleaned_series.isin(steps_to_skip), fco_col] = "SKIP"
-
-            set_optimistic_sheet_df("route_template", df_r)
-
-    # 同步附加一筆即時歷史紀錄至本地 wafer_status，讓 Wafer History / Hold Note 立即顯示
-    if action_name:
-        df_l_cur, _ = fetch_route_data_via_csv("wafer_status")
-        if df_l_cur is not None and len(df_l_cur.columns) > 0:
-            df_l = df_l_cur.copy()
-            lw_cols = [c for c in df_l.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
-            ls_col = next((c for c in df_l.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
-            la_col = next((c for c in df_l.columns if str(c).strip().lower() == "action"), "Action")
-            lt_col = next((c for c in df_l.columns if "check out" in str(c).lower()), "Check out Time")
-            lh_col = find_log_record_col(df_l.columns)
-
-            new_log = {c: "" for c in df_l.columns}
-            if lw_cols:
-                new_log[lw_cols[0]] = str(w_id).strip()
-            if ls_col in df_l.columns:
-                new_log[ls_col] = clean_step(s_no)
-            if la_col in df_l.columns:
-                act_disp = "Skip" if action_name == "Jump / Skip Stage" else action_name
-                new_log[la_col] = act_disp
-            if lt_col in df_l.columns:
-                new_log[lt_col] = now_str
-            if lh_col in df_l.columns and comment_str:
-                new_log[lh_col] = comment_str
-            if "SPC data" in df_l.columns and spc_val:
-                new_log["SPC data"] = spc_val
-
-            df_l = pd.concat([df_l, pd.DataFrame([new_log])], ignore_index=True)
-            set_optimistic_sheet_df("wafer_status", df_l)
-
-def _run_sequential_gas_urls(urls_list):
-    """背景依序發送 GAS GET 更新請求，回傳錯誤訊息 (若全數成功則回傳空字串)"""
-    sess = requests.Session()
-    for u in urls_list:
-        res = sess.get(u, timeout=25, allow_redirects=True)
-        if res.status_code not in [200, 302]:
-            return f"HTTP {res.status_code}: {res.text[:160]}"
-        if "Error" in res.text or "Exception" in res.text or "找不到對應的 Wafer ID 與 Step" in res.text:
-            return f"GAS 回應異常: {res.text[:160]}"
-    return ""
 
 # 1. 供 Ongoing / KSR 抓取目前有效 HOLD / SCRP 備註 (向量化高速版，取代緩慢的 iterrows)
 def build_log_hold_note_map(df_logs):
@@ -2165,40 +1932,36 @@ def render_bank_wafers_top_fragment(banked_wafers):
                 urls_to_send = []
                 tw_tz = datetime.timezone(datetime.timedelta(hours=8))
                 now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
-                ko_comment = "[KICK OFF] 從 Bank Wafers 批次出庫下線"
                 enc_time = requests.utils.quote(now_str)
-                enc_comment = requests.utils.quote(ko_comment)
-
+                enc_comment = requests.utils.quote("[KICK OFF] 從 Bank Wafers 批次出庫下線")
+                
                 for w, s in zip(selected_wids, selected_steps):
-                    _apply_optimistic_route_and_log_patch(
-                        w_id=w,
-                        s_no=s,
-                        action_name="Kick off",
-                        comment_str=ko_comment,
-                        now_str=now_str,
-                    )
                     enc_s = requests.utils.quote(gas_safe_step(s))
-                    urls_to_send.append(
-                        f"{MY_ORGANIZATION_GAS_URL}?wafer_id={requests.utils.quote(str(w))}&step_no={enc_s}&action=Kick%20off&comment={enc_comment}&time={enc_time}"
-                    )
-
-                def _bg_kickoff_job(u_list=list(urls_to_send)):
-                    def _send_one(u):
-                        res = requests.get(u, timeout=20, allow_redirects=True)
-                        if res.status_code not in [200, 302] or "Error" in res.text:
-                            return f"Kick off error: {res.text[:120]}"
-                        return ""
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-                        errs = [e for e in ex.map(_send_one, u_list) if e]
-                    return " | ".join(errs)
-
-                enqueue_background_cloud_job(
-                    f"Kick off ({len(selected_wids)} 片)",
-                    _bg_kickoff_job,
-                    affected_sheets=("route_template", "wafer_status"),
-                )
-                st.session_state._instant_toast_msg = f"已即時完成 {len(selected_wids)} 片晶圓 Kick-off（背景同步試算表中）"
-                st.rerun()
+                    urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={requests.utils.quote(str(w))}&step_no={enc_s}&action=Kick%20off&comment={enc_comment}&time={enc_time}")
+                    
+                with st.spinner(f"Syncing Kick off for {len(selected_wids)} wafers..."):
+                    has_err = False
+                    def send_req(url):
+                        try:
+                            return requests.get(url, timeout=15, allow_redirects=False)
+                        except Exception:
+                            return None
+                            
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
+                        results = executor.map(send_req, urls_to_send)
+                        
+                    for res in results:
+                        if res and res.status_code not in [200, 302] and "Error" in res.text:
+                            st.error(f"Cloud Error: {res.text}")
+                            has_err = True
+                            
+                    if has_err: 
+                        time.sleep(3)
+                    else:
+                        st.success("✅ 批次 Kick off 成功！")
+                        time.sleep(1.5)
+                    st.cache_data.clear()
+                    st.rerun()
     else:
         if banked_wafers:
             st.info("目前所選的篩選條件下無處於 Bank 狀態的晶圓。")
@@ -6482,7 +6245,6 @@ def render_inline_upload_route_editor(base_df):
 # =========================================================================
 # 啟動時平行預載雲端三張分頁 (若已在 180 秒快取內則 0 毫秒直接跳過)
 prefetch_all_sheets_parallel()
-render_bg_sync_feedback()
 
 all_tabs = st.tabs([
     "🔍 Ongoing Wafer", 
@@ -6504,7 +6266,7 @@ with all_tabs[0]:
         st.markdown("<div style='font-size: 18px; font-weight: bold; padding-bottom: 0.2rem;'>Ongoing Wafer List</div>", unsafe_allow_html=True)
     with og_h2:
         if st.button("Refresh Data", use_container_width=True, key="ongoing_refresh"):
-            clear_all_caches_and_overrides()
+            st.cache_data.clear()
             old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
             st.session_state.ongoing_table_ver += 1
             st.session_state.pop(old_key, None)
@@ -6515,68 +6277,71 @@ with all_tabs[0]:
         del st.session_state["ongoing_action"]
         st.session_state.ongoing_dialog_open = False
         st.session_state._pending_sync_history_wid = str(pa["w_id"]).strip()
-
+        
         tw_tz = datetime.timezone(datetime.timedelta(hours=8))
         now_str = datetime.datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
         urls_to_send = []
-        local_col_updates = {}
-
+        
         enc_w_id = requests.utils.quote(str(pa["w_id"]))
         enc_s_no = requests.utils.quote(gas_safe_step(pa["s_no"]))
-
-        raw_img_bytes = pa["img"].getvalue() if pa.get("img") is not None else None
-        if raw_img_bytes:
-            img_mime = getattr(pa["img"], "type", "") or "image/png"
-            local_col_updates["Result"] = f"data:{img_mime};base64,{base64.b64encode(raw_img_bytes).decode('ascii')}"
-
+        
+        final_result_link = ""
+        if pa["img"] is not None:
+            with st.spinner("Uploading Image..."):
+                try:
+                    payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
+                    files = {"source": pa["img"].getvalue()}
+                    res = requests.post("https://freeimage.host/api/1/upload", data=payload, files=files)
+                    if res.status_code == 200:
+                        final_result_link = res.json()["image"]["url"]
+                    else:
+                        st.warning(f"Image upload failed: {res.status_code}")
+                except Exception as e:
+                    st.error(f"Upload error: {e}")
+                    
         fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"]}
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
             if new_v_str != orig_val:
-                local_col_updates[f_name] = new_v_str
                 safe_val = new_v_str if new_v_str != "" else " "
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(f_name)}&new_value={requests.utils.quote(safe_val)}")
-
+                
         new_spc_val = str(pa["spc"]).strip()
         if new_spc_val:
             if "SPC data" in pa["orig_row"]:
-                local_col_updates["SPC data"] = new_spc_val
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=SPC%20data&new_value={requests.utils.quote(new_spc_val)}")
             elif "Comments" in pa["orig_row"]:
-                local_col_updates["Comments"] = new_spc_val
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Comments&new_value={requests.utils.quote(new_spc_val)}")
             elif "備註" in pa["orig_row"]:
-                local_col_updates["備註"] = new_spc_val
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=備註&new_value={requests.utils.quote(new_spc_val)}")
-
+                
+        if final_result_link:
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value={requests.utils.quote(final_result_link)}")
+                
         enc_time = requests.utils.quote(now_str)
         raw_comment_str = str(pa.get("comment", "")).strip()
         enc_comment = requests.utils.quote(raw_comment_str)
         act = pa["name"]
         hn_actual_col = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() in ["action record", "hold note", "hold_note"]), None)
-
+        
         if act == "Check out":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Check%20out&comment={enc_comment}&time={enc_time}")
         elif act == "Scrap":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Scrap&comment={enc_comment}&time={enc_time}")
             if hn_actual_col and raw_comment_str:
-                local_col_updates[hn_actual_col] = raw_comment_str
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value={enc_comment}")
         elif act == "Unscrap":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Unscrap&comment={enc_comment}&time={enc_time}")
             if hn_actual_col:
-                local_col_updates[hn_actual_col] = ""
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value=%20")
         elif act == "Hold":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Hold&comment={enc_comment}&time={enc_time}")
             if hn_actual_col and raw_comment_str:
-                local_col_updates[hn_actual_col] = raw_comment_str
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value={enc_comment}")
         elif act == "Unhold":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Unhold&comment={enc_comment}&time={enc_time}")
             if hn_actual_col:
-                local_col_updates[hn_actual_col] = ""
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value=%20")
         elif act == "Bank":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Bank&comment={enc_comment}&time={enc_time}")
@@ -6590,7 +6355,7 @@ with all_tabs[0]:
             except Exception:
                 curr_idx, tgt_idx = 0, 0
                 st.error(f"Cannot find Step Index: {curr_step} or {target_step}")
-
+                
             if tgt_idx < curr_idx:
                 for i in range(tgt_idx, curr_idx + 1):
                     enc_step = requests.utils.quote(gas_safe_step(avail[i]))
@@ -6598,46 +6363,39 @@ with all_tabs[0]:
             elif tgt_idx > curr_idx:
                 enc_target = requests.utils.quote(gas_safe_step(target_step))
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Skip&comment={enc_comment}&time={enc_time}&target_step={enc_target}")
-
-        # 立即在本地記憶體更新畫面資料，不等待外部網路
-        _apply_optimistic_route_and_log_patch(
-            w_id=pa["w_id"],
-            s_no=pa["s_no"],
-            col_updates=local_col_updates,
-            action_name="" if act == "Key in data" else act,
-            comment_str=raw_comment_str,
-            now_str=now_str,
-            jump_step=pa.get("jump_step", ""),
-            avail_steps=pa.get("avail_steps", []),
-            spc_val=new_spc_val,
-        )
-
-        if urls_to_send or raw_img_bytes:
-            def _bg_ongoing_job(u_list=list(urls_to_send), img_b=raw_img_bytes, ew=enc_w_id, es=enc_s_no):
-                final_urls = list(u_list)
-                if img_b is not None:
+            
+        if urls_to_send:
+            with st.spinner("Syncing to Cloud (Sequential Safe Mode)..."):
+                has_error = False
+                success_count = 0
+                session = requests.Session()
+                for url in urls_to_send:
                     try:
-                        payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
-                        res_img = requests.post("https://freeimage.host/api/1/upload", data=payload, files={"source": img_b}, timeout=25)
-                        if res_img.status_code == 200:
-                            img_url = res_img.json().get("image", {}).get("url", "")
-                            if img_url:
-                                final_urls.insert(0, f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(img_url)}")
-                    except Exception:
-                        pass
-                return _run_sequential_gas_urls(final_urls)
+                        res = session.get(url, timeout=20, allow_redirects=True)
+                        if res.status_code not in [200, 302]:
+                            st.error(f"HTTP Error {res.status_code}: {res.text}")
+                            has_error = True
+                        elif "Error" in res.text or "Exception" in res.text or "找不到對應的 Wafer ID 與 Step" in res.text:
+                            st.error(f"GAS Error: {res.text}")
+                            has_error = True
+                        else:
+                            success_count += 1
+                    except Exception as e:
+                        st.error(f"Request Exception: {str(e)}")
+                        has_error = True
 
-            enqueue_background_cloud_job(
-                f"{pa['w_id']} Step {pa['s_no']} ({act})",
-                _bg_ongoing_job,
-                affected_sheets=("route_template", "wafer_status"),
-            )
-
-        old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
-        st.session_state.ongoing_table_ver += 1
-        st.session_state.pop(old_key, None)
-        st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 貨況（背景同步試算表中）"
-        st.rerun()
+                if has_error:
+                    st.warning(f"⚠️ 請求遭遇異常 (成功 {success_count}/{len(urls_to_send)})，請截圖本畫面回報開發人員！")
+                    time.sleep(5)
+                else:
+                    st.success(f"Action Successfully Submitted! ({success_count} requests)")
+                    time.sleep(1.2)
+                    
+                st.cache_data.clear()
+                old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
+                st.session_state.ongoing_table_ver += 1
+                st.session_state.pop(old_key, None)
+                st.rerun()
 
     df_route, conn_status = fetch_route_data_via_csv("route_template")
     df_ongoing_logs, _ = fetch_route_data_via_csv("wafer_status")
@@ -6760,7 +6518,7 @@ with all_tabs[0]:
     else:
         st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
         if st.button("🔄 清除快取並重新連線", key="retry_ongoing_btn"):
-            clear_all_caches_and_overrides()
+            st.cache_data.clear()
             st.rerun()
 
 # =========================================================================
@@ -6772,25 +6530,35 @@ with all_tabs[1]:
     if "history_edit_action" in st.session_state:
         pa = st.session_state.history_edit_action
         del st.session_state["history_edit_action"]
-
+        
         urls_to_send = []
-        local_col_updates = {}
         enc_w_id = requests.utils.quote(str(pa["w_id"]))
         enc_s_no = requests.utils.quote(gas_safe_step(pa["s_no"]))
-
-        raw_img_bytes = pa["img"].getvalue() if pa.get("img") is not None else None
-        if raw_img_bytes:
-            img_mime = getattr(pa["img"], "type", "") or "image/png"
-            local_col_updates["Result"] = f"data:{img_mime};base64,{base64.b64encode(raw_img_bytes).decode('ascii')}"
-
-        new_spc = str(pa["spc"]).strip()
+        
+        final_result_link = ""
+        if pa["img"] is not None:
+            with st.spinner("Uploading Image..."):
+                try:
+                    payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
+                    files = {"source": pa["img"].getvalue()}
+                    res = requests.post("https://freeimage.host/api/1/upload", data=payload, files=files)
+                    if res.status_code == 200:
+                        final_result_link = res.json()["image"]["url"]
+                    else:
+                        st.warning(f"Image upload failed: {res.status_code}")
+                except Exception as e:
+                    st.error(f"Upload error: {e}")
+        
+        new_spc = str(pa['spc']).strip()
         for col_name in ["SPC data", "Comments", "備註"]:
             if col_name in pa["orig_row"]:
                 orig_val = str(pa["orig_row"].get(col_name, "")).strip()
                 if new_spc != orig_val:
-                    local_col_updates[col_name] = new_spc
                     safe_val = new_spc if new_spc != "" else " "
                     urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(col_name)}&new_value={requests.utils.quote(safe_val)}")
+
+        if final_result_link:
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value={requests.utils.quote(final_result_link)}")
 
         fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"], "Check out Time": pa.get("fco", "")}
         if pa.get("hn_col_name") in pa["orig_row"]:
@@ -6800,57 +6568,40 @@ with all_tabs[1]:
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
             if new_v_str != orig_val:
-                local_col_updates[f_name] = new_v_str
                 safe_val = new_v_str if new_v_str != "" else " "
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(f_name)}&new_value={requests.utils.quote(safe_val)}")
 
-        if urls_to_send or raw_img_bytes:
-            _apply_optimistic_route_and_log_patch(
-                w_id=pa["w_id"],
-                s_no=pa["s_no"],
-                col_updates=local_col_updates,
-            )
-
-            # 若使用者修改了 Action Record，亦同步覆寫本地 wafer_status 該站點紀錄，使歷史表格立即呈現新文字
-            hn_key_edited = pa.get("hn_col_name")
-            if hn_key_edited and hn_key_edited in local_col_updates:
-                df_l_cur, _ = fetch_route_data_via_csv("wafer_status")
-                if df_l_cur is not None and not df_l_cur.empty:
-                    df_l_cp = df_l_cur.copy()
-                    lw_cols = [c for c in df_l_cp.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
-                    ls_col = next((c for c in df_l_cp.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
-                    lh_col = find_log_record_col(df_l_cp.columns)
-                    if lw_cols and ls_col in df_l_cp.columns and lh_col in df_l_cp.columns:
-                        m_log = (df_l_cp[lw_cols[0]].astype(str).str.strip().str.upper() == str(pa["w_id"]).strip().upper()) & (
-                            df_l_cp[ls_col].apply(clean_step) == clean_step(pa["s_no"])
-                        )
-                        if m_log.any():
-                            df_l_cp.loc[m_log, lh_col] = local_col_updates[hn_key_edited]
-                            set_optimistic_sheet_df("wafer_status", df_l_cp)
-
-            def _bg_hist_edit_job(u_list=list(urls_to_send), img_b=raw_img_bytes, ew=enc_w_id, es=enc_s_no):
-                final_urls = list(u_list)
-                if img_b is not None:
+        if urls_to_send:
+            with st.spinner("Syncing modifications to Cloud (Sequential Safe Mode)..."):
+                has_error = False
+                success_count = 0
+                session = requests.Session()
+                for url in urls_to_send:
                     try:
-                        payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
-                        res_img = requests.post("https://freeimage.host/api/1/upload", data=payload, files={"source": img_b}, timeout=25)
-                        if res_img.status_code == 200:
-                            img_url = res_img.json().get("image", {}).get("url", "")
-                            if img_url:
-                                final_urls.insert(0, f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(img_url)}")
-                    except Exception:
-                        pass
-                return _run_sequential_gas_urls(final_urls)
-
-            enqueue_background_cloud_job(
-                f"History Edit {pa['w_id']} Step {pa['s_no']}",
-                _bg_hist_edit_job,
-                affected_sheets=("route_template", "wafer_status"),
-            )
-            st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 歷史資料（背景同步試算表中）"
-            st.rerun()
+                        res = session.get(url, timeout=20, allow_redirects=True)
+                        if res.status_code not in [200, 302]:
+                            st.error(f"HTTP Error {res.status_code}: {res.text}")
+                            has_error = True
+                        elif "Error" in res.text or "Exception" in res.text or "找不到對應的 Wafer ID 與 Step" in res.text:
+                            st.error(f"GAS Error: {res.text}")
+                            has_error = True
+                        else:
+                            success_count += 1
+                    except Exception as e:
+                        st.error(f"Request Exception: {str(e)}")
+                        has_error = True
+                        
+                if has_error:
+                    st.warning(f"⚠️ 請求遭遇異常 (成功 {success_count}/{len(urls_to_send)})，請截圖本畫面回報開發人員！")
+                    time.sleep(5)
+                else:
+                    st.success(f"Modifications Successfully Submitted! ({success_count} requests)")
+                    time.sleep(1.2)
+                st.cache_data.clear()
+                st.rerun()
         else:
-            st.session_state._instant_toast_msg = "未偵測到欄位變更"
+            st.info("No modifications detected.")
+            time.sleep(1)
             st.rerun()
     
     if st.session_state.get("_pending_sync_history_wid"):
@@ -6862,7 +6613,7 @@ with all_tabs[1]:
         search_id = st.text_input("Please Key in Wafer ID", key="search_wafer_id_history")
     with col_input2:
         if st.button("Refresh Data", use_container_width=True, key="history_refresh"):
-            clear_all_caches_and_overrides()
+            st.cache_data.clear()
             st.rerun()
 
     df_route, route_status = fetch_route_data_via_csv("route_template")
@@ -7094,11 +6845,12 @@ with all_tabs[2]:
                 try:
                     res = requests.post(MY_ORGANIZATION_GAS_URL, json=payload, timeout=300)
                     if res.status_code == 200 and "Success" in res.text:
+                        st.success("✅ Successfully uploaded to the system!")
                         st.session_state.upload_working_df = None
                         st.session_state.last_uploaded_file_sig = None
                         st.session_state.upload_editor_ver += 1
-                        clear_all_caches_and_overrides()
-                        st.session_state._instant_toast_msg = "✅ 新晶圓製程已成功上傳至雲端母表！"
+                        time.sleep(1.5)
+                        st.cache_data.clear()
                         st.rerun()
                     else:
                         st.error(f"Upload failed: {res.text}")
@@ -7286,7 +7038,7 @@ with all_tabs[3]:
         st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Bank Wafers & Wait Kick-off Wafers</div>", unsafe_allow_html=True)
         st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status_bank}")
         if st.button("🔄 清除快取並重新連線", key="retry_bank_btn"):
-            clear_all_caches_and_overrides()
+            st.cache_data.clear()
             st.rerun()
 
 # =========================================================================
@@ -7297,26 +7049,27 @@ with all_tabs[4]:
         ea = st.session_state.est_ship_update_action
         del st.session_state["est_ship_update_action"]
 
-        _apply_optimistic_route_and_log_patch(
-            w_id=ea["w_id"],
-            s_no=ea["last_step"],
-            col_updates={str(ea["col_name"]): str(ea["new_val"]).strip()},
-        )
-
         enc_w_id = requests.utils.quote(str(ea["w_id"]))
         enc_s_no = requests.utils.quote(gas_safe_step(ea["last_step"]))
         enc_col = requests.utils.quote(str(ea["col_name"]))
         safe_val = ea["new_val"] if str(ea["new_val"]).strip() != "" else " "
         enc_val = requests.utils.quote(safe_val)
-        target_url = f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={enc_col}&new_value={enc_val}"
 
-        enqueue_background_cloud_job(
-            f"Est. Ship Date {ea['w_id']}",
-            lambda u=target_url: _run_sequential_gas_urls([u]),
-            affected_sheets=("route_template",),
-        )
-        st.session_state._instant_toast_msg = f"已即時更新 {ea['w_id']} 預計出貨日（背景同步試算表中）"
-        st.rerun()
+        target_url = f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={enc_col}&new_value={enc_val}"
+        with st.spinner(f"Updating Est. Ship Date for {ea['w_id']} (Step {ea['last_step']})..."):
+            try:
+                res = requests.get(target_url, timeout=20, allow_redirects=True)
+                if res.status_code not in [200, 302] or "Error" in res.text or "Exception" in res.text or "找不到對應的 Wafer ID 與 Step" in res.text:
+                    st.error(f"Update failed: {res.text}")
+                    time.sleep(3)
+                else:
+                    st.success(f"Updated Est. Ship Date for `{ea['w_id']}` (Step {ea['last_step']}).")
+                    time.sleep(1.0)
+            except Exception as e:
+                st.error(f"Network error: {e}")
+                time.sleep(3)
+            st.cache_data.clear()
+            st.rerun()
 
     df_route, conn_status = fetch_route_data_via_csv("route_template")
     
@@ -7627,7 +7380,7 @@ with all_tabs[4]:
         st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
         st.error(f"⚠️ 無法連線讀取雲端母表：{conn_status}")
         if st.button("🔄 清除快取並重新連線", key="retry_overview_btn"):
-            clear_all_caches_and_overrides()
+            st.cache_data.clear()
             st.rerun()
 
 # =========================================================================
@@ -7889,7 +7642,7 @@ with all_tabs[5]:
         st.markdown('<div class="ksr-title">Wafer in Process by Stage</div><div class="ksr-divider"></div>', unsafe_allow_html=True)
         st.error(f"⚠️ 無法連線讀取雲端母表：{ksr_status}")
         if st.button("🔄 清除快取並重新連線", key="retry_ksr_btn"):
-            clear_all_caches_and_overrides()
+            st.cache_data.clear()
             st.rerun()
 
 # =========================================================================
@@ -7901,7 +7654,7 @@ with all_tabs[6]:
         st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Case Center</div>", unsafe_allow_html=True)
     with cc_h2:
         if st.button("Refresh Data", use_container_width=True, key="case_center_refresh"):
-            clear_all_caches_and_overrides()
+            st.cache_data.clear()
             st.session_state.case_tool_table_ver += 1
             st.rerun()
 
@@ -7988,154 +7741,71 @@ with all_tabs[6]:
         tw_tz_cc = datetime.timezone(datetime.timedelta(hours=8))
         now_cc_str = datetime.datetime.now(tw_tz_cc).strftime("%Y-%m-%d %H:%M:%S")
         save_db_key = str(ca.get("db_key") or get_case_tool_db_key(ca["tool_id"], ca["tool_name"])).strip()
-        chosen_state = str(ca.get("tool_state", "UP")).strip().upper()
-        raw_rec_local = str(ca.get("tool_record", "")).strip()
-        raw_oth_local = str(ca.get("others_record", "")).strip()
-        packed_local = pack_tool_state_and_record(chosen_state, raw_rec_local, raw_oth_local)
 
-        # 1. 立即更新本地記憶體中的 df_case_db (包含貼上的 data:image 截圖亦可瞬間渲染，無須等待圖床與 GAS)
-        std_cc_cols = ["Module", "Tool ID", "Tool Name", "Had Downtime", "Downtime Hours", "Tool Record", "Updated At"]
-        if df_case_db is None or df_case_db.empty:
-            df_c_opt = pd.DataFrame(columns=std_cc_cols)
-        else:
-            df_c_opt = df_case_db.copy()
-            for sc in std_cc_cols:
-                if sc not in df_c_opt.columns:
-                    df_c_opt[sc] = ""
+        with st.spinner(f"正在處理 `{ca['tool_id']} ({ca['tool_name']})` 機況與貼圖並儲存至雲端試算表..."):
+            resolved_record = _resolve_pasted_images_before_save(ca.get("tool_record", ""))
+            resolved_others = _resolve_pasted_images_before_save(ca.get("others_record", ""))
+            chosen_state = str(ca.get("tool_state", "UP")).strip().upper()
+            packed_record = pack_tool_state_and_record(chosen_state, resolved_record, resolved_others)
 
-        tid_c_opt = next((c for c in df_c_opt.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
-        tname_c_opt = next((c for c in df_c_opt.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
-        mod_c_opt = next((c for c in df_c_opt.columns if "module" in str(c).lower()), "Module")
-        down_c_opt = next((c for c in df_c_opt.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
-        hrs_c_opt = next((c for c in df_c_opt.columns if "hours" in str(c).lower() or "時數" in str(c)), "Downtime Hours")
-        rec_c_opt = next((c for c in df_c_opt.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
-        upd_c_opt = next((c for c in df_c_opt.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
-        st_c_opt = next((c for c in df_c_opt.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
-        oth_c_opt = next((c for c in df_c_opt.columns if "other" in str(c).lower() or "其他" in str(c)), "")
-
-        def _upsert_local_case_row(db_k, mod_v, tname_v, st_v, hd_v, hrs_v, packed_v, oth_v):
-            nonlocal df_c_opt
-            row_keys = [
-                get_case_tool_db_key(str(r.get(tid_c_opt, "")), str(r.get(tname_c_opt, ""))).upper()
-                for _, r in df_c_opt.iterrows()
-            ]
-            hit_indices = [idx_r for idx_r, rk in zip(df_c_opt.index, row_keys) if rk == db_k.upper()]
-            if hit_indices:
-                for hi in hit_indices:
-                    df_c_opt.at[hi, mod_c_opt] = mod_v
-                    df_c_opt.at[hi, tid_c_opt] = db_k
-                    df_c_opt.at[hi, tname_c_opt] = tname_v
-                    df_c_opt.at[hi, down_c_opt] = "TRUE" if hd_v else "FALSE"
-                    df_c_opt.at[hi, hrs_c_opt] = str(hrs_v)
-                    df_c_opt.at[hi, rec_c_opt] = packed_v
-                    df_c_opt.at[hi, upd_c_opt] = now_cc_str
-                    if st_c_opt:
-                        df_c_opt.at[hi, st_c_opt] = st_v
-                    if oth_c_opt:
-                        df_c_opt.at[hi, oth_c_opt] = oth_v
-            else:
-                nr = {c: "" for c in df_c_opt.columns}
-                nr[mod_c_opt] = mod_v
-                nr[tid_c_opt] = db_k
-                nr[tname_c_opt] = tname_v
-                nr[down_c_opt] = "TRUE" if hd_v else "FALSE"
-                nr[hrs_c_opt] = str(hrs_v)
-                nr[rec_c_opt] = packed_v
-                nr[upd_c_opt] = now_cc_str
-                if st_c_opt:
-                    nr[st_c_opt] = st_v
-                if oth_c_opt:
-                    nr[oth_c_opt] = oth_v
-                df_c_opt = pd.concat([df_c_opt, pd.DataFrame([nr])], ignore_index=True)
-
-        _upsert_local_case_row(
-            save_db_key,
-            ca["module"],
-            ca["tool_name"],
-            chosen_state,
-            ca["had_downtime"],
-            ca["downtime_hours"],
-            packed_local,
-            raw_oth_local,
-        )
-
-        # 收集需要同步共用機況之同編號兄弟腔體 (如 SE-003 Ti/Al 與 Cu)
-        sibling_jobs = []
-        for sib_mod, sib_tid, sib_tname in CASE_CENTER_TOOLS:
-            if sib_mod == ca["module"] and sib_tid == ca["tool_id"]:
-                sib_db_key = get_case_tool_db_key(sib_tid, sib_tname)
-                if sib_db_key.upper() != save_db_key.upper() and sib_db_key.upper() in case_db_map:
-                    sib_prev = case_db_map[sib_db_key.upper()]
-                    sib_rec = sib_prev.get("tool_record", "")
-                    sib_oth = sib_prev.get("others_record", "")
-                    if sib_rec or sib_oth or sib_prev.get("tool_state") != chosen_state or sib_prev.get("had_downtime") != ca["had_downtime"]:
-                        sib_packed = pack_tool_state_and_record(chosen_state, sib_rec, sib_oth)
-                        _upsert_local_case_row(
-                            sib_db_key,
-                            sib_mod,
-                            sib_tname,
-                            chosen_state,
-                            ca["had_downtime"],
-                            ca["downtime_hours"],
-                            sib_packed,
-                            sib_oth,
-                        )
-                        sibling_jobs.append((sib_mod, sib_db_key, sib_tname, sib_rec, sib_oth))
-
-        set_optimistic_sheet_df("case_center", df_c_opt)
-        df_case_db = df_c_opt
-        case_db_map = _parse_case_db_to_map(df_case_db)
-
-        # 2. 將貼圖上傳圖床與 GAS POST 寫入丟到背景執行緒，本輪當下直接繼續渲染更新後的表格 (連 st.rerun 都省掉！)
-        def _bg_case_save_job(ca_snap=dict(ca), db_k=save_db_key, st_snap=chosen_state, ts_snap=now_cc_str, sibs=list(sibling_jobs)):
-            res_rec = _resolve_pasted_images_before_save(ca_snap.get("tool_record", ""))
-            res_oth = _resolve_pasted_images_before_save(ca_snap.get("others_record", ""))
-            pk_main = pack_tool_state_and_record(st_snap, res_rec, res_oth)
-
-            payloads = [{
+            payloads_to_post = [{
                 "action": "update_tool_case",
-                "module": ca_snap["module"],
-                "tool_id": db_k,
-                "tool_name": ca_snap["tool_name"],
-                "tool_status": st_snap,
-                "had_downtime": ca_snap["had_downtime"],
-                "downtime_hours": ca_snap["downtime_hours"],
-                "tool_record": pk_main,
-                "others": res_oth,
-                "updated_at": ts_snap,
+                "module": ca["module"],
+                "tool_id": save_db_key,
+                "tool_name": ca["tool_name"],
+                "tool_status": chosen_state,
+                "had_downtime": ca["had_downtime"],
+                "downtime_hours": ca["downtime_hours"],
+                "tool_record": packed_record,
+                "others": resolved_others,
+                "updated_at": now_cc_str,
             }]
-            for s_mod, s_dbk, s_tname, s_rec, s_oth in sibs:
-                s_rec_res = _resolve_pasted_images_before_save(s_rec)
-                s_oth_res = _resolve_pasted_images_before_save(s_oth)
-                payloads.append({
-                    "action": "update_tool_case",
-                    "module": s_mod,
-                    "tool_id": s_dbk,
-                    "tool_name": s_tname,
-                    "tool_status": st_snap,
-                    "had_downtime": ca_snap["had_downtime"],
-                    "downtime_hours": ca_snap["downtime_hours"],
-                    "tool_record": pack_tool_state_and_record(st_snap, s_rec_res, s_oth_res),
-                    "others": s_oth_res,
-                    "updated_at": ts_snap,
-                })
 
-            for pl_item in payloads:
-                r = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_item, timeout=30)
-                if not (r.status_code == 200 and "Success" in r.text):
-                    return f"GAS 回應失敗 ({r.status_code}): {r.text[:160]}"
-            return ""
+            # 若此機台與其他腔體共用機台編號與機況 (如 SE-003)，同步更新共用腔體在雲端的機況與停機時數 (保留該腔體各自的機台紀錄與 Others)
+            for sib_mod, sib_tid, sib_tname in CASE_CENTER_TOOLS:
+                if sib_mod == ca["module"] and sib_tid == ca["tool_id"]:
+                    sib_db_key = get_case_tool_db_key(sib_tid, sib_tname)
+                    if sib_db_key.upper() != save_db_key.upper() and sib_db_key.upper() in case_db_map:
+                        sib_prev = case_db_map[sib_db_key.upper()]
+                        sib_rec = sib_prev.get("tool_record", "")
+                        sib_oth = sib_prev.get("others_record", "")
+                        if sib_rec or sib_oth or sib_prev.get("tool_state") != chosen_state or sib_prev.get("had_downtime") != ca["had_downtime"]:
+                            payloads_to_post.append({
+                                "action": "update_tool_case",
+                                "module": sib_mod,
+                                "tool_id": sib_db_key,
+                                "tool_name": sib_tname,
+                                "tool_status": chosen_state,
+                                "had_downtime": ca["had_downtime"],
+                                "downtime_hours": ca["downtime_hours"],
+                                "tool_record": pack_tool_state_and_record(chosen_state, sib_rec, sib_oth),
+                                "others": sib_oth,
+                                "updated_at": now_cc_str,
+                            })
 
-        enqueue_background_cloud_job(
-            f"Case Center {ca['tool_id']} ({ca['tool_name']})",
-            _bg_case_save_job,
-            affected_sheets=("case_center",),
-        )
-        st.session_state.case_tool_table_ver += 1
-        try:
-            st.toast(f"已即時更新 {ca['tool_id']} ({ca['tool_name']}) 機況為 {chosen_state}（背景同步試算表中）", icon="⚡")
-        except Exception:
-            pass
+            try:
+                all_ok = True
+                err_txt = ""
+                for pl_item in payloads_to_post:
+                    res_cc = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_item, timeout=30)
+                    if not (res_cc.status_code == 200 and "Success" in res_cc.text):
+                        all_ok = False
+                        err_txt = res_cc.text
+                        break
+                if all_ok:
+                    st.success(f"✅ `{ca['tool_id']} ({ca['tool_name']})` 共用機況 ({chosen_state})、紀錄與 Others 已成功儲存至雲端後台！")
+                    time.sleep(1.0)
+                    _download_sheet_from_google.clear()
+                    _discover_sheet_gid_map.clear()
+                    st.session_state.case_tool_table_ver += 1
+                    st.rerun()
+                else:
+                    st.error(
+                        f"⚠️ 雲端回應失敗：{err_txt}\n\n"
+                        "💡 請確認您已將最新提供的 GAS 程式碼覆蓋至 Google Apps Script 並執行「管理部署作業 ➔ 編輯 ➔ 建立新版本 ➔ 部署」！"
+                    )
+            except Exception as e:
+                st.error(f"網路連線錯誤: {e}")
 
     module_wip_counts = {m: 0 for m in CASE_CENTER_MODULES}
     tool_wip_counts = {}
