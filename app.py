@@ -365,7 +365,6 @@ div[data-testid="stSelectbox"]:has(input[aria-label="ksr_tech_filter"]) div[data
 div[data-testid="stSelectbox"]:has(input[aria-label="ksr_shuttle_filter"]) div[data-baseweb="select"] > div,
 div[data-testid="stSelectbox"]:has(input[aria-label="bank_shuttle_filter"]) div[data-baseweb="select"] > div,
 div[data-testid="stSelectbox"]:has(input[aria-label="shipped_shuttle_filter"]) div[data-baseweb="select"] > div,
-div[data-testid="stSelectbox"]:has(input[aria-label="tool_history_filter"]) div[data-baseweb="select"] > div,
 .ksr-compact-filter div[data-baseweb="select"] > div {
     min-height: 32px !important;
     height: 32px !important;
@@ -593,7 +592,7 @@ def _trigger_silent_sheet_revalidation(sheet_name):
                     return
             _download_sheet_from_google.clear()
             fresh_df = _download_sheet_from_google(sheet_name)
-            if fresh_df is not None and not fresh_df.empty:
+            if fresh_df is not None and (not fresh_df.empty or len(fresh_df.columns) > 1):
                 with mgr["lock"]:
                     if mgr["pending_count"] == 0:
                         mgr["sheet_overrides"][sheet_name] = (time.time() - 30.0, fresh_df.copy())
@@ -854,9 +853,8 @@ def _download_sheet_from_google(sheet_name="route_template"):
                     matched_gid = v_gid
                     break
 
-        # 🎯 關鍵加速：若 `case_center` 分頁尚未在試算表中建立 (不在 gid_map 裡)，直接快取回傳空表！
-        # 避免每次點擊都因為拋出 Exception 不進快取而重複發送 4 次失敗的 HTTP 請求與 sleep 等待！
-        if clean_target.lower() == "case_center" and not matched_gid and len(gid_map) > 1:
+        # 🎯 關鍵加速：若選用分頁 (`case_center` / `SPC Viewer`) 尚未在試算表中建立，直接快取回傳空表
+        if clean_target.lower() in ("case_center", "spc viewer") and not matched_gid and len(gid_map) > 1:
             return pd.DataFrame()
 
         if matched_gid:
@@ -876,7 +874,7 @@ def _download_sheet_from_google(sheet_name="route_template"):
 
                 df_data = pd.read_csv(StringIO(response.text), dtype=str, na_filter=False)
                 if df_data.empty and len(df_data.columns) <= 1:
-                    if clean_target.lower() == "case_center":
+                    if clean_target.lower() in ("case_center", "spc viewer"):
                         return pd.DataFrame()
                     last_err = f"分頁 `{sheet_name}` 目前無資料或分頁名稱不符"
                     continue
@@ -887,10 +885,13 @@ def _download_sheet_from_google(sheet_name="route_template"):
                     if not any("action" == c or "action record" == c or "hold note" == c for c in cols_lower):
                         last_err = f"分頁 `{sheet_name}` 欄位結構不符: {cols_clean[:5]}"
                         continue
-                elif clean_target == "case_center":
+                elif clean_target.lower() == "case_center":
                     cols_lower = [c.lower() for c in cols_clean]
                     if not any("tool id" == c or "tool record" == c or "機台紀錄" == c for c in cols_lower):
-                        # 分頁尚未建立時回傳空表並寫入快取，絕不拋出例外拖慢後續互動！
+                        return pd.DataFrame()
+                elif clean_target.lower() == "spc viewer":
+                    cols_lower = [c.lower() for c in cols_clean]
+                    if not any(c in ("group", "pt_1", "wafer_id", "wafer id") for c in cols_lower):
                         return pd.DataFrame()
 
                 df_data.columns = cols_clean
@@ -899,13 +900,13 @@ def _download_sheet_from_google(sheet_name="route_template"):
                     df_data[col] = df_data[col].replace({"nan": "", "NaN": "", "None": ""})
                 return df_data
             else:
-                if clean_target.lower() == "case_center" and response.status_code in [400, 404]:
+                if clean_target.lower() in ("case_center", "spc viewer") and response.status_code in [400, 404]:
                     return pd.DataFrame()
                 last_err = f"Google 伺服器回傳 HTTP {response.status_code}"
         except Exception as e:
             last_err = f"網路連線逾時或異常 ({e})"
 
-    if clean_target.lower() == "case_center":
+    if clean_target.lower() in ("case_center", "spc viewer"):
         return pd.DataFrame()
     raise RuntimeError(last_err)
 
@@ -913,7 +914,7 @@ def prefetch_all_sheets_parallel():
     """首次載入或按下 Refresh 時，使用多執行緒同時平行下載尚未有本地即時快取的分頁"""
     _discover_sheet_gid_map()
     targets = [
-        sh for sh in ("route_template", "wafer_status", "case_center")
+        sh for sh in ("route_template", "wafer_status", "case_center", "SPC Viewer")
         if get_optimistic_sheet_df(sh) is None
     ]
     if not targets:
@@ -975,11 +976,11 @@ def _apply_optimistic_route_and_log_patch(
 
             act_u = str(action_name or "").strip().upper()
             if fco_col in df_r.columns and act_u:
-                if act_u in ("CHECK OUT", "KICK OFF"):
+                if act_u == "CHECK OUT":
                     df_r.loc[row_mask, fco_col] = now_str
                 elif act_u == "HOLD":
                     df_r.loc[row_mask, fco_col] = "HOLD"
-                elif act_u in ("UNHOLD", "UNSCRAP"):
+                elif act_u in ("UNHOLD", "UNSCRAP", "KICK OFF"):
                     df_r.loc[row_mask, fco_col] = ""
                 elif act_u == "BANK":
                     df_r.loc[row_mask, fco_col] = "BANK"
@@ -1691,6 +1692,171 @@ def build_process_flow_svgs():
 # 2. 將所有彈出視窗與局部刷新區塊定義在全域
 # =========================================================================
 
+def extract_row_spc_group(row_dict):
+    for k, v in (row_dict or {}).items():
+        if str(k).strip().lower() in ("spc group", "spc_group"):
+            val = str(v or "").strip()
+            if val and val.lower() not in ("nan", "none"):
+                return val
+    return ""
+
+def lookup_existing_spc_5pts(spc_group, wafer_id):
+    if not spc_group or not wafer_id:
+        return ("", "", "", "", "")
+    df_spc, _ = fetch_route_data_via_csv("SPC Viewer")
+    if df_spc is None or df_spc.empty:
+        return ("", "", "", "", "")
+    g_col = next((c for c in df_spc.columns if str(c).strip().lower() == "group"), "Group")
+    w_col = next((c for c in df_spc.columns if str(c).strip().lower() in ("wafer_id", "wafer id")), "Wafer_ID")
+    if g_col not in df_spc.columns or w_col not in df_spc.columns:
+        return ("", "", "", "", "")
+    sub = df_spc[
+        (df_spc[g_col].astype(str).str.strip().str.upper() == str(spc_group).strip().upper())
+        & (df_spc[w_col].astype(str).str.strip().str.upper() == str(wafer_id).strip().upper())
+    ]
+    if sub.empty:
+        return ("", "", "", "", "")
+    last_r = sub.iloc[-1]
+    return tuple(str(last_r.get(f"Pt_{i}", "")).strip() for i in range(1, 6))
+
+def compute_spc_5pt_metrics(raw_pts):
+    """解析 [Center, Top, Left, Bottom, Right] 五點量測值，5 點皆有效時回傳 (pts_float_list, avg_str, unif_str)"""
+    vals = []
+    for p in (raw_pts or []):
+        s = str(p or "").strip().replace(",", "")
+        if not s:
+            return None
+        try:
+            vals.append(float(s))
+        except ValueError:
+            return None
+    if len(vals) != 5:
+        return None
+    avg_v = sum(vals) / 5.0
+    unif_v = ((max(vals) - min(vals)) / (2.0 * abs(avg_v)) * 100.0) if abs(avg_v) > 1e-12 else 0.0
+    avg_str = f"{avg_v:.2f}".rstrip("0").rstrip(".")
+    unif_str = f"{unif_v:.2f}"
+    return vals, avg_str, unif_str
+
+def _upsert_local_spc_viewer_df(spc_group, time_str, wafer_id, pts_5, avg_str, unif_str, recipe_str):
+    std_cols = ["Group", "Time", "Wafer_ID", "Pt_1", "Pt_2", "Pt_3", "Pt_4", "Pt_5", "Avg", "Unif", "Recipe"]
+    df_cur, _ = fetch_route_data_via_csv("SPC Viewer")
+    if df_cur is None or df_cur.empty:
+        df_s = pd.DataFrame(columns=std_cols)
+    else:
+        df_s = df_cur.copy()
+        for sc in std_cols:
+            if sc not in df_s.columns:
+                df_s[sc] = ""
+    g_col = next((c for c in df_s.columns if str(c).strip().lower() == "group"), "Group")
+    t_col = next((c for c in df_s.columns if str(c).strip().lower() == "time"), "Time")
+    w_col = next((c for c in df_s.columns if str(c).strip().lower() in ("wafer_id", "wafer id")), "Wafer_ID")
+    r_col = next((c for c in df_s.columns if str(c).strip().lower() == "recipe"), "Recipe")
+    avg_col = next((c for c in df_s.columns if str(c).strip().lower() == "avg"), "Avg")
+    unif_col = next((c for c in df_s.columns if str(c).strip().lower() == "unif"), "Unif")
+
+    mask = (
+        (df_s[g_col].astype(str).str.strip().str.upper() == str(spc_group).strip().upper())
+        & (df_s[w_col].astype(str).str.strip().str.upper() == str(wafer_id).strip().upper())
+    )
+    row_vals = {
+        g_col: str(spc_group).strip(),
+        t_col: str(time_str).strip(),
+        w_col: str(wafer_id).strip(),
+        "Pt_1": f"{pts_5[0]:g}" if isinstance(pts_5[0], float) else str(pts_5[0]),
+        "Pt_2": f"{pts_5[1]:g}" if isinstance(pts_5[1], float) else str(pts_5[1]),
+        "Pt_3": f"{pts_5[2]:g}" if isinstance(pts_5[2], float) else str(pts_5[2]),
+        "Pt_4": f"{pts_5[3]:g}" if isinstance(pts_5[3], float) else str(pts_5[3]),
+        "Pt_5": f"{pts_5[4]:g}" if isinstance(pts_5[4], float) else str(pts_5[4]),
+        avg_col: str(avg_str),
+        unif_col: str(unif_str),
+        r_col: str(recipe_str).strip(),
+    }
+    if mask.any():
+        for k_col, v_col in row_vals.items():
+            if k_col in df_s.columns:
+                df_s.loc[mask, k_col] = v_col
+    else:
+        nr = {c: row_vals.get(c, "") for c in df_s.columns}
+        df_s = pd.concat([df_s, pd.DataFrame([nr])], ignore_index=True)
+    set_optimistic_sheet_df("SPC Viewer", df_s)
+
+def render_spc_5pt_expander(spc_group_val, tw_id, ts_no, key_prefix, target_data_aria_label):
+    """在填有 SPC Group 的站點彈出視窗內，渲染可收放的 5 點量測欄位 (Center/Top/Left/Bottom/Right)，並自動將平均填入 SPC data"""
+    if not spc_group_val:
+        return None
+    ex_pts = lookup_existing_spc_5pts(spc_group_val, tw_id)
+    has_existing = any(bool(x) for x in ex_pts)
+    with st.expander(f"📐 SPC 5-Point Measurement (SPC Group: {spc_group_val})", expanded=has_existing):
+        st.caption("填寫 5 點量測數值（依序對應 `SPC Viewer` 工作表之 `Pt_1`～`Pt_5`），填滿 5 點後平均值將自動帶入 `SPC data`：")
+        p_cols = st.columns(5)
+        labels = [
+            ("Center", ex_pts[0]),
+            ("Top", ex_pts[1]),
+            ("Left", ex_pts[2]),
+            ("Bottom", ex_pts[3]),
+            ("Right", ex_pts[4]),
+        ]
+        pt_inputs = []
+        for idx_p, (lbl_p, def_v) in enumerate(labels):
+            with p_cols[idx_p]:
+                val_p = st.text_input(
+                    lbl_p,
+                    value=def_v,
+                    key=f"{key_prefix}_pt{idx_p+1}_{tw_id}_{ts_no}",
+                    placeholder=f"Pt_{idx_p+1}",
+                )
+                pt_inputs.append(val_p)
+
+        calc_res = compute_spc_5pt_metrics(pt_inputs)
+        if calc_res is not None:
+            _, avg_s, unif_s = calc_res
+            st.info(f"📊 **5 點平均 (Avg)：`{avg_s}`** ｜ **Uniformity：`{unif_s}%`**（送出後自動更新 `SPC data` 並寫入 `SPC Viewer` 工作表）")
+
+        target_lbl_json = json.dumps(target_data_aria_label)
+        components.html(
+            f"""
+            <script>
+            (function() {{
+                const pWin = window.parent;
+                const pDoc = pWin.document;
+                const targetAria = {target_lbl_json};
+                const ptLabels = ["Center", "Top", "Left", "Bottom", "Right"];
+                function getDlg() {{
+                    return pDoc.querySelector('div[role="dialog"]') || pDoc.querySelector('[data-testid="stDialog"]') || pDoc;
+                }}
+                function bindLiveAvg() {{
+                    const dlg = getDlg();
+                    const ptInputs = ptLabels.map(l => dlg.querySelector('input[aria-label="' + l + '"]')).filter(Boolean);
+                    const spcInput = dlg.querySelector('input[aria-label="' + targetAria + '"]');
+                    if (ptInputs.length !== 5 || !spcInput) return;
+                    ptInputs.forEach(inp => {{
+                        if (inp.__spcAvgBound) return;
+                        inp.__spcAvgBound = true;
+                        inp.addEventListener('input', () => {{
+                            const nums = ptInputs.map(el => parseFloat((el.value || '').replace(/,/g, '').trim()));
+                            if (nums.every(n => !isNaN(n))) {{
+                                const avg = nums.reduce((a, b) => a + b, 0) / 5.0;
+                                const avgStr = String(Math.round(avg * 100) / 100);
+                                const prev = spcInput.value;
+                                const proto = pWin.HTMLInputElement ? pWin.HTMLInputElement.prototype : HTMLInputElement.prototype;
+                                Object.getOwnPropertyDescriptor(proto, 'value').set.call(spcInput, avgStr);
+                                if (spcInput._valueTracker) spcInput._valueTracker.setValue(prev);
+                                spcInput.dispatchEvent(new (pWin.InputEvent || Event)('input', {{ bubbles: true }}));
+                                spcInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            }}
+                        }});
+                    }});
+                }}
+                bindLiveAvg();
+                setInterval(bindLiveAvg, 250);
+            }})();
+            </script>
+            """,
+            height=0,
+        )
+    return pt_inputs
+
 @make_auto_dismiss_dialog(" ", width="large")
 def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     safe_ts_no = clean_step(ts_no)
@@ -1733,6 +1899,8 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
         edit_cp = st.text_input("Check Point", value=target_row_dict.get("Check point", ""))
     
     spc_data = st.text_input("**Data**")
+    spc_group_ongoing = extract_row_spc_group(target_row_dict)
+    spc_5pts_ongoing = render_spc_5pt_expander(spc_group_ongoing, tw_id, safe_ts_no, "og_spc", "**Data**")
     result_image = st.file_uploader("**Result Image**", type=["png", "jpg", "jpeg"], key=f"img_{tw_id}_{safe_ts_no}")
     
     st.markdown("---")
@@ -1787,6 +1955,8 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
             "w_id": tw_id, 
             "s_no": safe_ts_no,
             "spc": spc_data, 
+            "spc_group": spc_group_ongoing,
+            "spc_5pts": spc_5pts_ongoing,
             "img": result_image, 
             "jump_step": jump_target, 
             "comment": comment,
@@ -1905,7 +2075,10 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         st.markdown("**Action Record**")
         hn_col_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ["action record", "hold note", "hold_note"]), "Hold Note")
         edit_hold_note = st.text_input("Update Action Record:", value=str(target_row_dict.get(hn_col_key, "")).strip(), label_visibility="collapsed")
-    
+
+    spc_group_hist = extract_row_spc_group(target_row_dict)
+    spc_5pts_hist = render_spc_5pt_expander(spc_group_hist, tw_id, clean_step(ts_no), "hist_spc", "Update SPC Data:")
+
     st.markdown("**Result Image**")
     result_image = st.file_uploader("Upload new image to overwrite", type=["png", "jpg", "jpeg"], key=f"hist_img_{tw_id}_{ts_no}")
     
@@ -1951,6 +2124,8 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "w_id": tw_id,
             "s_no": ts_no,
             "spc": spc_data,
+            "spc_group": spc_group_hist,
+            "spc_5pts": spc_5pts_hist,
             "hold_note": edit_hold_note,
             "hn_col_name": hn_col_key,
             "img": result_image,
@@ -5888,112 +6063,8 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
 
 
 # =========================================================================
-# 2.9 Tool History 機台過貨歷史組裝與極簡篩選區塊 (無 Icon / 無備註文字)
+# 2.9 SPC Viewer 互動式管制圖、5 點平滑熱力 Wafer Map 與 Data Summary 引擎
 # =========================================================================
-def _is_valid_timestamp_str(val):
-    s = str(val).strip()
-    if not s:
-        return False
-    if s.upper() in ["NAN", "NONE", "BANK", "HOLD", "INPR", "SCRP", "SKIP"]:
-        return False
-    return bool(re.search(r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}", s))
-
-def build_tool_history_records(df_route, df_logs):
-    if df_route is None or df_route.empty:
-        return []
-
-    w_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-    s_col = next((c for c in df_route.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-    d_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
-    m_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
-    t_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
-    f_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
-
-    if w_col not in df_route.columns or f_col not in df_route.columns:
-        return []
-
-    # 整理每片晶圓的第 1 站 Kick-off 時間 (來自 wafer_status 的 KICK OFF 動作，供 Step 1 作為下貨時間)
-    kickoff_map = {}
-    if df_logs is not None and not df_logs.empty:
-        lw_cols = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
-        la_col = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
-        lt_col = next((c for c in df_logs.columns if "check out" in str(c).lower()), "Check out Time")
-        if lw_cols and la_col in df_logs.columns and lt_col in df_logs.columns:
-            lw_c = lw_cols[0]
-            for wv, av, tv in zip(df_logs[lw_c].tolist(), df_logs[la_col].tolist(), df_logs[lt_col].tolist()):
-                if str(av).strip().upper() == "KICK OFF" and _is_valid_timestamp_str(tv):
-                    kickoff_map[str(wv).strip().upper()] = str(tv).strip()
-
-    mod_norm = {m.upper(): m for m in CASE_CENTER_MODULES}
-    tool_default_mod = {tid.upper(): mod for mod, tid, _ in CASE_CENTER_TOOLS}
-
-    w_list = df_route[w_col].tolist()
-    s_list = df_route[s_col].tolist() if s_col in df_route.columns else [""] * len(w_list)
-    d_list = df_route[d_col].tolist() if d_col in df_route.columns else [""] * len(w_list)
-    m_list = df_route[m_col].tolist() if m_col in df_route.columns else [""] * len(w_list)
-    t_list = df_route[t_col].tolist() if t_col in df_route.columns else [""] * len(w_list)
-    f_list = df_route[f_col].tolist()
-
-    wafer_buckets = {}
-    for idx, wid_raw in enumerate(w_list):
-        wid_s = str(wid_raw).strip()
-        if wid_s:
-            wafer_buckets.setdefault(wid_s, []).append(idx)
-
-    records = []
-    for wid_s, idxs in wafer_buckets.items():
-        prev_co_time = kickoff_map.get(wid_s.upper(), "")
-        for i in idxs:
-            co_raw = str(f_list[i]).strip()
-            if not _is_valid_timestamp_str(co_raw):
-                # SKIP 不重置上一站完成時間，使跳站後的下一站能正確接續上一有效站的完成時間作為下貨時間
-                if co_raw.upper() != "SKIP":
-                    prev_co_time = ""
-                continue
-
-            raw_tool = str(t_list[i]).strip()
-            canon_tool = _match_route_tool_to_canonical(raw_tool)
-            if not canon_tool:
-                prev_co_time = co_raw
-                continue
-
-            raw_mod = str(m_list[i]).strip()
-            canon_mod = mod_norm.get(raw_mod.upper(), raw_mod)
-            if not canon_mod:
-                canon_mod = tool_default_mod.get(canon_tool.upper(), "")
-
-            step_clean = clean_step(s_list[i])
-            desc_clean = str(d_list[i]).strip()
-            in_time = prev_co_time if prev_co_time else (co_raw if step_clean == "1" else "")
-
-            records.append({
-                "Module": canon_mod,
-                "機台": canon_tool,
-                "Wafer ID": wid_s,
-                "Step": step_clean,
-                "Step Description": desc_clean,
-                "下貨時間": in_time,
-                "過貨時間": co_raw,
-            })
-            prev_co_time = co_raw
-
-    def _ts_sort_key(rec):
-        s = str(rec.get("過貨時間", "")).strip()
-        m = re.match(r"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?", s)
-        if m:
-            return (
-                int(m.group(1)),
-                int(m.group(2)),
-                int(m.group(3)),
-                int(m.group(4) or 0),
-                int(m.group(5) or 0),
-                int(m.group(6) or 0),
-            )
-        return (0, 0, 0, 0, 0, 0)
-
-    records.sort(key=_ts_sort_key, reverse=True)
-    return records
-
 def _tool_numeric_sort_key(t_name):
     s = str(t_name).strip()
     m = re.match(r"^([A-Za-z]+)[-\s]*(\d+)(?:[-\s]*(\d+))?", s)
@@ -6005,46 +6076,573 @@ def _tool_numeric_sort_key(t_name):
     return (2, s.upper(), 0, 0, s.upper())
 
 @optional_fragment
-def render_tool_history_fragment(history_records):
-    std_tools = []
-    for _, tid, _ in CASE_CENTER_TOOLS:
-        if tid not in std_tools:
-            std_tools.append(tid)
-    for r in history_records:
-        t_val = r["機台"]
-        if t_val and t_val not in std_tools:
-            std_tools.append(t_val)
+def render_spc_viewer_fragment(df_route, df_spc):
+    # 1. 彙整母表 (route_template) 與 SPC Viewer 工作表中已命名的 SPC Group 及其規格上下限
+    group_specs = {}
+    if df_route is not None and not df_route.empty:
+        sg_col = next((c for c in df_route.columns if str(c).strip().lower() in ("spc group", "spc_group")), None)
+        tgt_col = next((c for c in df_route.columns if str(c).strip().lower() == "target"), None)
+        ucl_col = next((c for c in df_route.columns if str(c).strip().lower() == "ucl"), None)
+        lcl_col = next((c for c in df_route.columns if str(c).strip().lower() == "lcl"), None)
+        mod_col = next((c for c in df_route.columns if "module" in str(c).lower()), None)
+        tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), None)
+        rec_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), None)
+        desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), None)
 
-    std_tools = sorted(std_tools, key=_tool_numeric_sort_key)
-    tool_options = ["All Tools"] + std_tools
+        if sg_col:
+            for _, r in df_route.iterrows():
+                g_name = str(r.get(sg_col, "")).strip()
+                if not g_name or g_name.lower() in ("nan", "none"):
+                    continue
+                info = group_specs.setdefault(
+                    g_name,
+                    {"target": None, "ucl": None, "lcl": None, "module": "", "tool": "", "recipe": "", "desc": ""},
+                )
+                for k_sp, col_sp in (("target", tgt_col), ("ucl", ucl_col), ("lcl", lcl_col)):
+                    if col_sp and info[k_sp] is None:
+                        raw_num = str(r.get(col_sp, "")).strip().replace(",", "")
+                        if raw_num:
+                            try:
+                                info[k_sp] = float(raw_num)
+                            except ValueError:
+                                pass
+                for k_meta, col_meta in (("module", mod_col), ("tool", tool_col), ("recipe", rec_col), ("desc", desc_col)):
+                    if col_meta and not info[k_meta]:
+                        mv = str(r.get(col_meta, "")).strip()
+                        if mv and mv.lower() not in ("nan", "none"):
+                            info[k_meta] = mv
 
-    _, th_col_filter = st.columns([6.4, 1.6], vertical_alignment="bottom")
-    with th_col_filter:
-        st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
-        selected_tool = st.selectbox(
-            "tool_history_filter",
-            options=tool_options,
-            index=0,
-            label_visibility="collapsed",
+    if df_spc is not None and not df_spc.empty:
+        g_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "group"), "Group")
+        if g_col_s in df_spc.columns:
+            for gv in df_spc[g_col_s].tolist():
+                gs = str(gv).strip()
+                if gs and gs.lower() not in ("nan", "none"):
+                    group_specs.setdefault(
+                        gs,
+                        {"target": None, "ucl": None, "lcl": None, "module": "", "tool": "", "recipe": "", "desc": ""},
+                    )
+
+    sorted_groups = sorted(group_specs.keys(), key=lambda x: x.upper())
+    placeholder_opt = "-- 請選擇 SPC Group --"
+
+    sp_h1, sp_h2, sp_h3 = st.columns([2.6, 4.0, 1.4], vertical_alignment="bottom")
+    with sp_h1:
+        st.markdown(
+            "<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.35rem;'>TSRI SPC Viewer System</div>",
+            unsafe_allow_html=True,
         )
-        st.markdown('</div>', unsafe_allow_html=True)
+    with sp_h2:
+        selected_grp = st.selectbox(
+            "SPC Group",
+            options=[placeholder_opt] + sorted_groups,
+            index=0,
+            key="spc_viewer_group_select",
+        )
+    with sp_h3:
+        if st.button("Refresh Data", use_container_width=True, key="spc_viewer_refresh"):
+            clear_all_caches_and_overrides()
+            st.rerun()
 
-    filtered = (
-        history_records
-        if selected_tool == "All Tools"
-        else [r for r in history_records if r["機台"] == selected_tool]
+    # Default 不顯示圖表與摘要，待使用者選取特定 SPC Group 後才展開
+    if selected_grp == placeholder_opt:
+        return
+
+    spec_info = group_specs.get(
+        selected_grp,
+        {"target": None, "ucl": None, "lcl": None, "module": "", "tool": "", "recipe": "", "desc": ""},
     )
 
-    df_th = pd.DataFrame(
-        filtered,
-        columns=["Module", "機台", "Wafer ID", "Step", "Step Description", "下貨時間", "過貨時間"],
-    )
-    st.dataframe(
-        df_th,
-        use_container_width=True,
-        hide_index=True,
-        height=560,
-    )
+    # 讀取該 SPC Group 於 SPC Viewer 工作表之所有量測資料
+    records = []
+    if df_spc is not None and not df_spc.empty:
+        g_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "group"), "Group")
+        t_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "time"), "Time")
+        w_col_s = next((c for c in df_spc.columns if str(c).strip().lower() in ("wafer_id", "wafer id")), "Wafer_ID")
+        r_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "recipe"), "Recipe")
+        avg_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "avg"), "Avg")
+        unif_col_s = next((c for c in df_spc.columns if str(c).strip().lower() == "unif"), "Unif")
+
+        if g_col_s in df_spc.columns and w_col_s in df_spc.columns:
+            sub_df = df_spc[df_spc[g_col_s].astype(str).str.strip().str.upper() == selected_grp.upper()]
+            for row_order, (_, row) in enumerate(sub_df.iterrows()):
+                wid_v = str(row.get(w_col_s, "")).strip()
+                if not wid_v:
+                    continue
+                pts_v = []
+                for i in range(1, 6):
+                    pt_raw = str(row.get(f"Pt_{i}", "")).strip().replace(",", "")
+                    try:
+                        pts_v.append(float(pt_raw))
+                    except ValueError:
+                        pts_v.append(None)
+                valid_pts = [p for p in pts_v if p is not None]
+                try:
+                    avg_v = float(str(row.get(avg_col_s, "")).strip().replace(",", ""))
+                except ValueError:
+                    avg_v = (sum(valid_pts) / len(valid_pts)) if valid_pts else None
+                if avg_v is None:
+                    continue
+                raw_unif = str(row.get(unif_col_s, "")).strip().replace("%", "").replace(",", "")
+                try:
+                    unif_v = float(raw_unif)
+                except ValueError:
+                    unif_v = (
+                        ((max(valid_pts) - min(valid_pts)) / (2.0 * abs(avg_v)) * 100.0)
+                        if (len(valid_pts) == 5 and abs(avg_v) > 1e-12)
+                        else 0.0
+                    )
+
+                tm_raw = str(row.get(t_col_s, "")).strip()
+                dt_parsed = _ppt_parse_dt(tm_raw)
+                sort_ts = dt_parsed.timestamp() if dt_parsed else 0.0
+                rec_str = str(row.get(r_col_s, "")).strip() or spec_info.get("recipe", "")
+                records.append({
+                    "wafer_id": wid_v,
+                    "time": tm_raw,
+                    "sort_ts": sort_ts,
+                    "row_order": row_order,
+                    "pts": [round(p, 3) if p is not None else round(avg_v, 3) for p in pts_v],
+                    "has_5pts": (len(valid_pts) == 5),
+                    "avg": round(avg_v, 2),
+                    "unif": round(unif_v, 2),
+                    "recipe": rec_str,
+                })
+
+    meta_badges = []
+    if spec_info.get("module"):
+        meta_badges.append(f"<b>Module:</b> {html_lib.escape(spec_info['module'])}")
+    if spec_info.get("tool"):
+        meta_badges.append(f"<b>Tool:</b> {html_lib.escape(spec_info['tool'])}")
+    if spec_info.get("recipe"):
+        meta_badges.append(f"<b>Recipe:</b> {html_lib.escape(spec_info['recipe'])}")
+    if spec_info.get("target") is not None:
+        meta_badges.append(f"<span style='color:#198754;'><b>Target:</b> {spec_info['target']:g}</span>")
+    if spec_info.get("ucl") is not None:
+        meta_badges.append(f"<span style='color:#dc3545;'><b>UCL:</b> {spec_info['ucl']:g}</span>")
+    if spec_info.get("lcl") is not None:
+        meta_badges.append(f"<span style='color:#dc3545;'><b>LCL:</b> {spec_info['lcl']:g}</span>")
+    if meta_badges:
+        st.markdown(
+            f"<div style='background:#f8f9fa; border:1px solid #e9ecef; border-radius:6px; padding:7px 14px; "
+            f"font-size:13px; color:#495057; margin:4px 0 8px 0; display:flex; gap:18px; flex-wrap:wrap;'>"
+            f"{'<span>｜</span>'.join(meta_badges)}</div>",
+            unsafe_allow_html=True,
+        )
+
+    if not records:
+        st.info(
+            f"目前 `SPC Viewer` 工作表中尚無 `{selected_grp}` 的量測資料。"
+            f"請於 **Ongoing Wafer** 過站視窗或 **Wafer History ➔ Edit Data** 展開 `SPC 5-Point Measurement` 填寫/補登 5 點數據。"
+        )
+        return
+
+    records.sort(key=lambda r: (0 if r["sort_ts"] > 0 else 1, r["sort_ts"], r["row_order"]))
+    payload_json = json.dumps({"group": selected_grp, "specs": spec_info, "records": records}, ensure_ascii=False)
+
+    spc_html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <meta charset="utf-8">
+    <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+    <style>
+        * {{ box-sizing: border-box; font-family: 'Microsoft JhengHei', sans-serif; }}
+        body {{ margin: 0; padding: 2px; background: transparent; color: #212529; }}
+        .sub-tab-bar {{
+            border-bottom: 1px solid #dee2e6; margin-bottom: 10px; display: flex; gap: 18px;
+        }}
+        .sub-tab-active {{
+            color: #d93025; font-weight: bold; font-size: 13.5px; padding: 6px 4px 8px 4px;
+            border-bottom: 2.5px solid #d93025; display: inline-block;
+        }}
+        .ctrl-bar {{
+            display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+            padding: 6px 4px; gap: 12px; margin-bottom: 6px;
+        }}
+        .y-custom-box {{ display: none; gap: 8px; align-items: center; flex-wrap: wrap; margin-left: 10px; }}
+        .y-custom-box.show {{ display: inline-flex; }}
+        .num-in {{ width: 90px; padding: 4px 7px; border: 1px solid #ced4da; border-radius: 5px; font-size: 13px; }}
+        .chart-card {{
+            border: 1px solid #e9ecef; border-radius: 6px; background: #ffffff;
+            padding: 6px 8px 2px 8px;
+        }}
+        .wm-header {{
+            display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+            margin: 18px 0 8px 0; font-size: 18px; font-weight: bold;
+        }}
+        .wid-select {{
+            font-family: Consolas, monospace; font-size: 15px; font-weight: bold; color: #198754;
+            padding: 3px 10px; border: 1px solid #ced4da; border-radius: 5px; background: #f8f9fa; cursor: pointer;
+        }}
+        .pts-bar {{ display: flex; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }}
+        .mode-pill-active {{
+            background: #b02a37; color: #ffffff; font-weight: bold; font-size: 13px;
+            padding: 6px 34px; border-radius: 6px; border: 1px solid #b02a37;
+        }}
+        .mode-pill-muted {{
+            background: #f8f9fa; color: #adb5bd; font-size: 13px;
+            padding: 6px 34px; border-radius: 6px; border: 1px solid #e9ecef;
+        }}
+        .bottom-grid {{
+            display: grid; grid-template-columns: minmax(340px, 1fr) minmax(360px, 1.15fr);
+            gap: 24px; align-items: center; margin-top: 4px;
+        }}
+        @media (max-width: 860px) {{ .bottom-grid {{ grid-template-columns: 1fr; }} }}
+        .wm-canvas-wrap {{ display: flex; justify-content: center; align-items: center; gap: 14px; padding: 6px; }}
+        table.sum-tbl {{ width: 100%; border-collapse: collapse; font-size: 13.5px; background: #fff; border: 1px solid #dee2e6; }}
+        table.sum-tbl th {{
+            background: #f8f9fa; color: #6c757d; text-align: left; padding: 9px 14px;
+            border-bottom: 1px solid #dee2e6; border-right: 1px solid #eef0f2; font-weight: 600;
+        }}
+        table.sum-tbl td {{
+            padding: 8px 14px; border-bottom: 1px solid #eef0f2; border-right: 1px solid #eef0f2; color: #212529;
+        }}
+    </style>
+    </head>
+    <body>
+        <div class="sub-tab-bar">
+            <span class="sub-tab-active">📈 SPC Chart &amp; Wafer Map</span>
+        </div>
+
+        <div class="ctrl-bar">
+            <div style="display:flex; align-items:center; flex-wrap:wrap;">
+                <label style="cursor:pointer; font-size:13px; color:#495057; display:inline-flex; align-items:center; gap:6px;">
+                    <input type="checkbox" id="chk_y_custom" onchange="toggleYCustom()"> ⚙️ 自訂縱軸範圍與間距
+                </label>
+                <div id="y_custom_inputs" class="y-custom-box">
+                    <span style="font-size:12.5px; color:#495057;">Min:</span>
+                    <input type="number" id="y_min_in" class="num-in" step="any" oninput="drawSpcChart()">
+                    <span style="font-size:12.5px; color:#495057;">Max:</span>
+                    <input type="number" id="y_max_in" class="num-in" step="any" oninput="drawSpcChart()">
+                    <span style="font-size:12.5px; color:#495057;">間距:</span>
+                    <input type="number" id="y_dtick_in" class="num-in" step="any" oninput="drawSpcChart()">
+                </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:14px; font-size:13px;">
+                <span style="font-weight:600; color:#495057;">X-axis :</span>
+                <label style="cursor:pointer; display:inline-flex; align-items:center; gap:4px;">
+                    <input type="radio" name="xaxis_mode" value="wafer" checked onchange="drawSpcChart()"> By Wafer ID
+                </label>
+                <label style="cursor:pointer; display:inline-flex; align-items:center; gap:4px;">
+                    <input type="radio" name="xaxis_mode" value="time" onchange="drawSpcChart()"> By Time
+                </label>
+            </div>
+        </div>
+
+        <div class="chart-card">
+            <div id="spc_plot_div" style="width:100%; height:310px;"></div>
+        </div>
+
+        <div class="wm-header">
+            <span>🗺️ Wafer Map — Current Wafer ID :</span>
+            <select id="cur_wid_sel" class="wid-select" onchange="selectWaferIdx(parseInt(this.value, 10))"></select>
+        </div>
+        <div style="font-size:12.5px; color:#495057; margin-bottom:6px;">📍 選擇量測點位圖模式：</div>
+        <div class="pts-bar">
+            <span class="mode-pill-active">5pts</span>
+            <span class="mode-pill-muted">9pts</span>
+            <span class="mode-pill-muted">17pts</span>
+            <span class="mode-pill-muted">49pts</span>
+        </div>
+
+        <div class="bottom-grid">
+            <div class="wm-canvas-wrap">
+                <canvas id="wafer_canvas" width="330" height="330"></canvas>
+                <canvas id="cbar_canvas" width="72" height="330"></canvas>
+            </div>
+            <div>
+                <div id="sum_title" style="font-size:18px; font-weight:bold; margin-bottom:10px;"></div>
+                <table class="sum-tbl">
+                    <thead><tr><th style="width:42%;">ME Data</th><th>實測數值</th></tr></thead>
+                    <tbody id="sum_tbody"></tbody>
+                </table>
+            </div>
+        </div>
+
+    <script>
+    const DATA = {payload_json};
+    const RECS = DATA.records || [];
+    const SPECS = DATA.specs || {{}};
+    let curIdx = Math.max(0, RECS.length - 1);
+
+    // 預先精確求逆之 8x5 Thin-Plate Spline (TPS) 內插矩陣，對應固定座標:
+    // Pt_1 Center (0,0), Pt_2 Top (0,0.68), Pt_3 Left (-0.68,0), Pt_4 Bottom (0,-0.68), Pt_5 Right (0.68,0)
+    const TPS_COORDS = [
+        [0.0,  0.0],
+        [0.0,  0.68],
+        [-0.68, 0.0],
+        [0.0, -0.68],
+        [0.68, 0.0]
+    ];
+    const TPS_MINV = [
+        [ 1.0400050756, -0.2600012689, -0.2600012689, -0.2600012689, -0.2600012689],
+        [-0.2600012689,  0.2600012689, -0.1300006344,  0.2600012689, -0.1300006344],
+        [-0.2600012689, -0.1300006344,  0.2600012689, -0.1300006344,  0.2600012689],
+        [-0.2600012689,  0.2600012689, -0.1300006344,  0.2600012689, -0.1300006344],
+        [-0.2600012689, -0.1300006344,  0.2600012689, -0.1300006344,  0.2600012689],
+        [ 0.6290711010,  0.0927322248,  0.0927322248,  0.0927322248,  0.0927322248],
+        [ 0.0,           0.0,          -0.7352941176,  0.0,           0.7352941176],
+        [ 0.0,           0.7352941176,  0.0,          -0.7352941176,  0.0         ]
+    ];
+
+    const selEl = document.getElementById('cur_wid_sel');
+    RECS.forEach((r, idx) => {{
+        const opt = document.createElement('option');
+        opt.value = String(idx);
+        opt.textContent = r.wafer_id;
+        if (idx === curIdx) opt.selected = true;
+        selEl.appendChild(opt);
+    }});
+
+    window.toggleYCustom = function() {{
+        const on = document.getElementById('chk_y_custom').checked;
+        document.getElementById('y_custom_inputs').classList.toggle('show', on);
+        drawSpcChart();
+    }};
+
+    window.selectWaferIdx = function(idx) {{
+        if (idx < 0 || idx >= RECS.length) return;
+        curIdx = idx;
+        selEl.value = String(idx);
+        drawSpcChart();
+        drawWaferAndSummary();
+    }};
+
+    // 標準 Matplotlib / MATLAB Jet 色階表 (深藍 -> 青 -> 綠 -> 黃 -> 紅 -> 深紅)
+    function jetColor(t) {{
+        t = Math.max(0.0, Math.min(1.0, t));
+        let r, g, b;
+        if (t < 0.125) {{
+            r = 0.0; g = 0.0; b = 0.5 + 4.0 * t;
+        }} else if (t < 0.375) {{
+            r = 0.0; g = 4.0 * (t - 0.125); b = 1.0;
+        }} else if (t < 0.625) {{
+            r = 4.0 * (t - 0.375); g = 1.0; b = 1.0 - 4.0 * (t - 0.375);
+        }} else if (t < 0.875) {{
+            r = 1.0; g = 1.0 - 4.0 * (t - 0.625); b = 0.0;
+        }} else {{
+            r = 1.0 - 4.0 * (t - 0.875); g = 0.0; b = 0.0;
+        }}
+        return [
+            Math.round(Math.max(0, Math.min(1, r)) * 255),
+            Math.round(Math.max(0, Math.min(1, g)) * 255),
+            Math.round(Math.max(0, Math.min(1, b)) * 255)
+        ];
+    }}
+
+    function fmtNum(v, dec=2) {{
+        if (v === null || v === undefined || isNaN(v)) return '—';
+        return Number(v).toLocaleString('en-US', {{ minimumFractionDigits: 0, maximumFractionDigits: dec }});
+    }}
+
+    window.drawSpcChart = function() {{
+        if (typeof Plotly === 'undefined') return;
+        const byTime = document.querySelector('input[name="xaxis_mode"]:checked').value === 'time';
+        const xVals = RECS.map((r, i) => byTime ? ((r.time ? r.time + ' (' + r.wafer_id + ')' : r.wafer_id)) : r.wafer_id);
+        const yVals = RECS.map(r => r.avg);
+
+        const sizes = RECS.map((_, i) => (i === curIdx ? 10 : 5.5));
+        const colors = RECS.map(r => {{
+            if ((SPECS.ucl !== null && r.avg > SPECS.ucl) || (SPECS.lcl !== null && r.avg < SPECS.lcl)) return '#dc3545';
+            return '#0000ff';
+        }});
+
+        const traces = [{{
+            x: xVals,
+            y: yVals,
+            mode: 'lines+markers',
+            name: 'Avg',
+            line: {{ color: '#0000ff', width: 2 }},
+            marker: {{ size: sizes, color: colors }},
+            text: RECS.map(r => `Wafer: ${{r.wafer_id}}<br>Avg: ${{fmtNum(r.avg, 2)}}<br>Unif: ${{r.unif.toFixed(2)}} %<br>Time: ${{r.time || 'N/A'}}`),
+            hoverinfo: 'text'
+        }}];
+
+        const shapes = [];
+        if (SPECS.ucl !== null) {{
+            shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.ucl, y1: SPECS.ucl, line: {{ color: '#ff0000', width: 1.8, dash: 'dot' }} }});
+        }}
+        if (SPECS.target !== null) {{
+            shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.target, y1: SPECS.target, line: {{ color: '#198754', width: 1.6 }} }});
+        }}
+        if (SPECS.lcl !== null) {{
+            shapes.push({{ type: 'line', xref: 'paper', x0: 0, x1: 1, y0: SPECS.lcl, y1: SPECS.lcl, line: {{ color: '#ff0000', width: 1.8, dash: 'dot' }} }});
+        }}
+
+        const yAxisCfg = {{ title: '量測值', gridcolor: '#e9ecef', zeroline: false }};
+        if (document.getElementById('chk_y_custom').checked) {{
+            const yMin = parseFloat(document.getElementById('y_min_in').value);
+            const yMax = parseFloat(document.getElementById('y_max_in').value);
+            const yDt = parseFloat(document.getElementById('y_dtick_in').value);
+            if (!isNaN(yMin) && !isNaN(yMax) && yMax > yMin) yAxisCfg.range = [yMin, yMax];
+            if (!isNaN(yDt) && yDt > 0) yAxisCfg.dtick = yDt;
+        }} else {{
+            const allRef = yVals.concat([SPECS.ucl, SPECS.target, SPECS.lcl].filter(v => v !== null && v !== undefined));
+            const mn = Math.min(...allRef);
+            const mx = Math.max(...allRef);
+            const pad = (mx - mn) > 0 ? (mx - mn) * 0.12 : (Math.abs(mx) * 0.1 || 10);
+            yAxisCfg.range = [mn - pad, mx + pad];
+        }}
+
+        const layout = {{
+            margin: {{ l: 58, r: 22, t: 16, b: 82 }},
+            xaxis: {{
+                title: byTime ? '量測時間 (Time)' : '晶圓批次 (Wafer ID)',
+                tickangle: -45,
+                type: 'category',
+                gridcolor: '#f1f3f5'
+            }},
+            yaxis: yAxisCfg,
+            shapes: shapes,
+            showlegend: false,
+            hovermode: 'closest',
+            plot_bgcolor: '#ffffff',
+            paper_bgcolor: '#ffffff'
+        }};
+
+        const plotEl = document.getElementById('spc_plot_div');
+        Plotly.react(plotEl, traces, layout, {{ responsive: true, displaylogo: false }});
+        if (!plotEl.__clickBound) {{
+            plotEl.__clickBound = true;
+            plotEl.on('plotly_click', function(ev) {{
+                if (ev && ev.points && ev.points.length > 0) {{
+                    selectWaferIdx(ev.points[0].pointNumber);
+                }}
+            }});
+        }}
+    }};
+
+    function drawWaferAndSummary() {{
+        const rec = RECS[curIdx];
+        if (!rec) return;
+        const pts = rec.pts;
+        const zMin = Math.min(...pts);
+        const zMax = Math.max(...pts);
+        const zSpan = (zMax - zMin) > 1e-9 ? (zMax - zMin) : 1.0;
+
+        // 計算 Thin-Plate Spline 係數 [w0..w4, a0, a1, a2]
+        const cf = new Array(8).fill(0.0);
+        for (let r = 0; r < 8; r++) {{
+            let s = 0.0;
+            for (let c = 0; c < 5; c++) s += TPS_MINV[r][c] * pts[c];
+            cf[r] = s;
+        }}
+
+        const cv = document.getElementById('wafer_canvas');
+        const ctx = cv.getContext('2d');
+        const W = cv.width, H = cv.height;
+        const cx = W / 2, cy = H / 2, R = 148;
+        ctx.clearRect(0, 0, W, H);
+
+        const imgData = ctx.createImageData(W, H);
+        const data = imgData.data;
+        const flatField = (zMax - zMin) <= 1e-9;
+
+        for (let py = 0; py < H; py++) {{
+            const ny = (cy - py) / R;
+            for (let px = 0; px < W; px++) {{
+                const nx = (px - cx) / R;
+                if (nx * nx + ny * ny <= 1.0) {{
+                    let norm = 0.5;
+                    if (!flatField) {{
+                        let zVal = cf[5] + cf[6] * nx + cf[7] * ny;
+                        for (let k = 0; k < 5; k++) {{
+                            const dx = nx - TPS_COORDS[k][0];
+                            const dy = ny - TPS_COORDS[k][1];
+                            const d2 = dx * dx + dy * dy;
+                            if (d2 > 1e-12) zVal += cf[k] * d2 * Math.log(d2);
+                        }}
+                        norm = (zVal - zMin) / zSpan;
+                    }}
+                    const rgb = jetColor(norm);
+                    const idx = (py * W + px) * 4;
+                    data[idx] = rgb[0];
+                    data[idx + 1] = rgb[1];
+                    data[idx + 2] = rgb[2];
+                    data[idx + 3] = 255;
+                }}
+            }}
+        }}
+        ctx.putImageData(imgData, 0, 0);
+
+        // 繪製黑色圓形晶圓外框與底部 Notch (^)
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, R, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(cx - 7, cy + R - 1);
+        ctx.lineTo(cx, cy + R - 11);
+        ctx.lineTo(cx + 7, cy + R - 1);
+        ctx.lineWidth = 2.0;
+        ctx.stroke();
+
+        // 標繪 5 點量測點位與數值標籤
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'center';
+        for (let k = 0; k < 5; k++) {{
+            const px = cx + TPS_COORDS[k][0] * R;
+            const py = cy - TPS_COORDS[k][1] * R;
+            ctx.fillStyle = '#000000';
+            ctx.beginPath();
+            ctx.arc(px, py, 3.4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillText(String(Math.round(pts[k] * 100) / 100), px, py - 9);
+        }}
+
+        // 繪製右側 Colorbar
+        const cb = document.getElementById('cbar_canvas');
+        const cbx = cb.getContext('2d');
+        cbx.clearRect(0, 0, cb.width, cb.height);
+        const barX = 4, barY = 14, barW = 18, barH = 302;
+        for (let y = 0; y < barH; y++) {{
+            const t = 1.0 - (y / (barH - 1));
+            const rgb = jetColor(t);
+            cbx.fillStyle = `rgb(${{rgb[0]}},${{rgb[1]}},${{rgb[2]}})`;
+            cbx.fillRect(barX, barY + y, barW, 1);
+        }}
+        cbx.strokeStyle = '#495057';
+        cbx.lineWidth = 0.9;
+        cbx.strokeRect(barX, barY, barW, barH);
+        cbx.fillStyle = '#495057';
+        cbx.font = '11px sans-serif';
+        cbx.textAlign = 'left';
+        const nTicks = 8;
+        for (let ti = 0; ti <= nTicks; ti++) {{
+            const frac = ti / nTicks;
+            const ty = barY + (1.0 - frac) * barH;
+            const tv = zMin + frac * (zMax - zMin);
+            const lbl = Math.abs(tv) >= 1000 ? ((Math.round(tv / 100) / 10) + 'k') : String(Math.round(tv * 10) / 10);
+            cbx.fillText(lbl, barX + barW + 6, ty + 3.5);
+        }}
+
+        // 更新右側 Data Summary 表格
+        document.getElementById('sum_title').innerHTML =
+            `📊 <code style="background:#f8f9fa;border:1px solid #e9ecef;padding:2px 8px;border-radius:5px;color:#198754;">${{rec.wafer_id}}</code> Data Summary`;
+        const ptLabels = ['Pt_1 (Center)', 'Pt_2 (Top)', 'Pt_3 (Left)', 'Pt_4 (Bottom)', 'Pt_5 (Right)'];
+        const rowsHtml = [
+            `<tr><td>Recipe</td><td>${{rec.recipe || '—'}}</td></tr>`,
+            ...ptLabels.map((nm, i) => `<tr><td>${{nm}}</td><td>${{String(Math.round(pts[i] * 100) / 100)}}</td></tr>`),
+            `<tr style="font-weight:bold;"><td>Avg</td><td>${{Number(rec.avg).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`,
+            `<tr style="font-weight:bold;"><td>Uniformity</td><td>${{rec.unif.toFixed(2)}} %</td></tr>`
+        ];
+        document.getElementById('sum_tbody').innerHTML = rowsHtml.join('');
+    }}
+
+    if (typeof Plotly !== 'undefined') {{
+        drawSpcChart();
+    }} else {{
+        window.addEventListener('load', drawSpcChart);
+    }}
+    drawWaferAndSummary();
+    </script>
+    </body>
+    </html>
+    """
+    components.html(spc_html, height=860, scrolling=False)
 
 # =========================================================================
 # 2.95 Upload New Wafer 直接內嵌式「拖曳排序 + 插入步驟 + 全欄位編輯器」
@@ -6563,7 +7161,7 @@ all_tabs = st.tabs([
     "📊 Wafer Overview", 
     "📈 Key Stage Report (KSR)",
     "🛠️ Case Center",
-    "Tool History"
+    "📉 SPC Viewer"
 ])
 
 # =========================================================================
@@ -6609,7 +7207,39 @@ with all_tabs[0]:
                 safe_val = new_v_str if new_v_str != "" else " "
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(f_name)}&new_value={requests.utils.quote(safe_val)}")
 
+        spc_grp_pa = str(pa.get("spc_group") or "").strip()
+        spc_metrics_pa = compute_spc_5pt_metrics(pa.get("spc_5pts")) if spc_grp_pa else None
         new_spc_val = str(pa["spc"]).strip()
+        spc_payload_og = None
+
+        if spc_metrics_pa is not None:
+            pts_f_pa, avg_auto_pa, unif_auto_pa = spc_metrics_pa
+            if not new_spc_val:
+                new_spc_val = avg_auto_pa
+            _upsert_local_spc_viewer_df(
+                spc_group=spc_grp_pa,
+                time_str=now_str,
+                wafer_id=pa["w_id"],
+                pts_5=pts_f_pa,
+                avg_str=avg_auto_pa,
+                unif_str=unif_auto_pa,
+                recipe_str=pa["recipe"],
+            )
+            spc_payload_og = {
+                "action": "update_spc_viewer",
+                "group": spc_grp_pa,
+                "time": now_str,
+                "wafer_id": str(pa["w_id"]).strip(),
+                "pt_1": pts_f_pa[0],
+                "pt_2": pts_f_pa[1],
+                "pt_3": pts_f_pa[2],
+                "pt_4": pts_f_pa[3],
+                "pt_5": pts_f_pa[4],
+                "avg": float(avg_auto_pa),
+                "unif": float(unif_auto_pa),
+                "recipe": str(pa["recipe"]).strip(),
+            }
+
         if new_spc_val:
             if "SPC data" in pa["orig_row"]:
                 local_col_updates["SPC data"] = new_spc_val
@@ -6683,8 +7313,8 @@ with all_tabs[0]:
             spc_val=new_spc_val,
         )
 
-        if urls_to_send or raw_img_bytes:
-            def _bg_ongoing_job(u_list=list(urls_to_send), img_b=raw_img_bytes, ew=enc_w_id, es=enc_s_no):
+        if urls_to_send or raw_img_bytes or spc_payload_og is not None:
+            def _bg_ongoing_job(u_list=list(urls_to_send), img_b=raw_img_bytes, ew=enc_w_id, es=enc_s_no, spc_pl=spc_payload_og):
                 final_urls = list(u_list)
                 if img_b is not None:
                     try:
@@ -6696,12 +7326,19 @@ with all_tabs[0]:
                                 final_urls.insert(0, f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(img_url)}")
                     except Exception:
                         pass
-                return _run_sequential_gas_urls(final_urls)
+                err_out = _run_sequential_gas_urls(final_urls) if final_urls else ""
+                if spc_pl is not None:
+                    r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
+                    if not (r_spc.status_code == 200 and "Success" in r_spc.text):
+                        err_spc = f"SPC Viewer 寫入失敗 ({r_spc.status_code}): {r_spc.text[:140]}"
+                        err_out = f"{err_out} | {err_spc}".strip(" |")
+                return err_out
 
+            aff_sheets_og = ("route_template", "wafer_status", "SPC Viewer") if spc_payload_og is not None else ("route_template", "wafer_status")
             enqueue_background_cloud_job(
                 f"{pa['w_id']} Step {pa['s_no']} ({act})",
                 _bg_ongoing_job,
-                affected_sheets=("route_template", "wafer_status"),
+                affected_sheets=aff_sheets_og,
             )
 
         old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
@@ -6854,7 +7491,44 @@ with all_tabs[1]:
             img_mime = getattr(pa["img"], "type", "") or "image/png"
             local_col_updates["Result"] = f"data:{img_mime};base64,{base64.b64encode(raw_img_bytes).decode('ascii')}"
 
+        tw_tz_h = datetime.timezone(datetime.timedelta(hours=8))
+        now_h_str = datetime.datetime.now(tw_tz_h).strftime("%Y-%m-%d %H:%M:%S")
+        spc_grp_h = str(pa.get("spc_group") or "").strip()
+        spc_metrics_h = compute_spc_5pt_metrics(pa.get("spc_5pts")) if spc_grp_h else None
+
         new_spc = str(pa["spc"]).strip()
+        spc_payload_hist = None
+        if spc_metrics_h is not None:
+            pts_f_h, avg_auto_h, unif_auto_h = spc_metrics_h
+            orig_spc_prev = str(pa["orig_row"].get("SPC data", "")).strip()
+            if not new_spc or new_spc == orig_spc_prev:
+                new_spc = avg_auto_h
+            cand_fco_t = str(pa.get("fco") or "").strip()
+            rec_time_h = cand_fco_t if _ppt_parse_dt(cand_fco_t) is not None else now_h_str
+            _upsert_local_spc_viewer_df(
+                spc_group=spc_grp_h,
+                time_str=rec_time_h,
+                wafer_id=pa["w_id"],
+                pts_5=pts_f_h,
+                avg_str=avg_auto_h,
+                unif_str=unif_auto_h,
+                recipe_str=pa["recipe"],
+            )
+            spc_payload_hist = {
+                "action": "update_spc_viewer",
+                "group": spc_grp_h,
+                "time": rec_time_h,
+                "wafer_id": str(pa["w_id"]).strip(),
+                "pt_1": pts_f_h[0],
+                "pt_2": pts_f_h[1],
+                "pt_3": pts_f_h[2],
+                "pt_4": pts_f_h[3],
+                "pt_5": pts_f_h[4],
+                "avg": float(avg_auto_h),
+                "unif": float(unif_auto_h),
+                "recipe": str(pa["recipe"]).strip(),
+            }
+
         for col_name in ["SPC data", "Comments", "備註"]:
             if col_name in pa["orig_row"]:
                 orig_val = str(pa["orig_row"].get(col_name, "")).strip()
@@ -6875,12 +7549,13 @@ with all_tabs[1]:
                 safe_val = new_v_str if new_v_str != "" else " "
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(f_name)}&new_value={requests.utils.quote(safe_val)}")
 
-        if urls_to_send or raw_img_bytes:
-            _apply_optimistic_route_and_log_patch(
-                w_id=pa["w_id"],
-                s_no=pa["s_no"],
-                col_updates=local_col_updates,
-            )
+        if urls_to_send or raw_img_bytes or spc_payload_hist is not None:
+            if local_col_updates:
+                _apply_optimistic_route_and_log_patch(
+                    w_id=pa["w_id"],
+                    s_no=pa["s_no"],
+                    col_updates=local_col_updates,
+                )
 
             # 若使用者修改了 Action Record，亦同步覆寫本地 wafer_status 該站點紀錄，使歷史表格立即呈現新文字
             hn_key_edited = pa.get("hn_col_name")
@@ -6899,7 +7574,7 @@ with all_tabs[1]:
                             df_l_cp.loc[m_log, lh_col] = local_col_updates[hn_key_edited]
                             set_optimistic_sheet_df("wafer_status", df_l_cp)
 
-            def _bg_hist_edit_job(u_list=list(urls_to_send), img_b=raw_img_bytes, ew=enc_w_id, es=enc_s_no):
+            def _bg_hist_edit_job(u_list=list(urls_to_send), img_b=raw_img_bytes, ew=enc_w_id, es=enc_s_no, spc_pl=spc_payload_hist):
                 final_urls = list(u_list)
                 if img_b is not None:
                     try:
@@ -6911,14 +7586,21 @@ with all_tabs[1]:
                                 final_urls.insert(0, f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(img_url)}")
                     except Exception:
                         pass
-                return _run_sequential_gas_urls(final_urls)
+                err_out = _run_sequential_gas_urls(final_urls) if final_urls else ""
+                if spc_pl is not None:
+                    r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
+                    if not (r_spc.status_code == 200 and "Success" in r_spc.text):
+                        err_spc = f"SPC Viewer 補登失敗 ({r_spc.status_code}): {r_spc.text[:140]}"
+                        err_out = f"{err_out} | {err_spc}".strip(" |")
+                return err_out
 
+            aff_sheets_h = ("route_template", "wafer_status", "SPC Viewer") if spc_payload_hist is not None else ("route_template", "wafer_status")
             enqueue_background_cloud_job(
                 f"History Edit {pa['w_id']} Step {pa['s_no']}",
                 _bg_hist_edit_job,
-                affected_sheets=("route_template", "wafer_status"),
+                affected_sheets=aff_sheets_h,
             )
-            st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 歷史資料（背景同步試算表中）"
+            st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 資料（背景同步試算表中）"
             st.rerun()
         else:
             st.session_state._instant_toast_msg = "未偵測到欄位變更"
@@ -8339,12 +9021,11 @@ with all_tabs[6]:
 
 
 # =========================================================================
-# 頁籤 8: Tool History (極簡機台過貨歷史查詢：僅機台篩選選單 + 5 欄明細表)
+# 📉 頁籤 8: SPC Viewer (依 SPC Group 分類篩選顯示管制圖、5 點 Wafer Map 與 Data Summary)
 # =========================================================================
 with all_tabs[7]:
-    df_route_th, _ = fetch_route_data_via_csv("route_template")
-    df_logs_th, _ = fetch_route_data_via_csv("wafer_status")
-    tool_hist_records = build_tool_history_records(df_route_th, df_logs_th)
-    render_tool_history_fragment(tool_hist_records)
+    df_route_spc, _ = fetch_route_data_via_csv("route_template")
+    df_spc_sheet, _ = fetch_route_data_via_csv("SPC Viewer")
+    render_spc_viewer_fragment(df_route_spc, df_spc_sheet)
 
 # === END OF APP.PY ===
