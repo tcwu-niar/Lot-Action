@@ -5341,9 +5341,21 @@ def render_shipped_wafers_fragment(all_shipped_data):
             filtered_shipped_data = [sd for sd in all_shipped_data if sd["_Shuttle_Key"] == tgt_sh_key]
 
         if filtered_shipped_data:
-            df_shipped = pd.DataFrame(filtered_shipped_data).drop(columns=["_Shuttle_Key", "_Lot_Tag", "_Lot_Sort"])
-            df_shipped["經過時間"] = pd.to_numeric(df_shipped["經過時間"], errors="coerce")
-            df_shipped = df_shipped.sort_values(by="經過時間", ascending=True, na_position="last").reset_index(drop=True)
+            df_raw_sh = pd.DataFrame(filtered_shipped_data)
+            df_raw_sh["經過時間"] = pd.to_numeric(df_raw_sh["經過時間"], errors="coerce")
+            if "_Ship_TS" not in df_raw_sh.columns:
+                df_raw_sh["_Ship_TS"] = pd.to_datetime(df_raw_sh["出貨日"], errors="coerce").map(
+                    lambda d: d.timestamp() if pd.notna(d) else float("inf")
+                )
+            # 依出貨時間由早到晚排序 (同日再依實際簽出時間與 Lot/Wafer ID 排序)
+            df_sorted_by_ship = df_raw_sh.sort_values(
+                by=["_Ship_TS", "出貨日", "_Lot_Sort", "ID (Wafer)"],
+                ascending=[True, True, True, True],
+                na_position="last",
+            ).reset_index(drop=True)
+
+            drop_internal_cols = [c for c in ["_Shuttle_Key", "_Lot_Tag", "_Lot_Sort", "_Ship_TS"] if c in df_sorted_by_ship.columns]
+            df_shipped = df_sorted_by_ship.drop(columns=drop_internal_cols)
 
             tw_tz_sh = datetime.timezone(datetime.timedelta(hours=8))
             today_tw_sh = datetime.datetime.now(tw_tz_sh).date()
@@ -5367,8 +5379,8 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
             styled_shipped = df_shipped.style.apply(_style_this_week_shipped, axis=1)
 
-            # 左右並排：左側維持緊湊剛好包覆 8 欄的表格寬度，右側放置 Wafer ID vs 經過時間 Chart，高度自動對齊
-            panel_h = min(max(len(df_shipped) * 35 + 42, 300), 480)
+            # 左右並排：左側維持緊湊剛好包覆 8 欄的表格寬度，右側放置帶有圓點的折線圖 (依出貨時間排序)
+            panel_h = min(max(len(df_shipped) * 35 + 42, 310), 480)
             sh_tbl_col, sh_chart_col = st.columns([4.75, 5.25], gap="medium")
 
             with sh_tbl_col:
@@ -5387,7 +5399,7 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
             with sh_chart_col:
                 chart_rows = []
-                for _, r_sh in df_shipped.iterrows():
+                for _, r_sh in df_sorted_by_ship.iterrows():
                     el_val = r_sh.get("經過時間")
                     if pd.notna(el_val):
                         chart_rows.append({
@@ -5446,7 +5458,7 @@ def render_shipped_wafers_fragment(all_shipped_data):
                     <body>
                         <div class="sh-chart-card">
                             <div class="sh-chart-hdr">
-                                <span style="font-weight: 700; color: #212529;">📊 Shipped Wafers 經過時間</span>
+                                <span style="font-weight: 700; color: #212529;">📈 Shipped Wafers 經過時間</span>
                                 <span id="sh_stat_badge" style="font-size: 12px; color: #495057; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 12px; padding: 2px 10px;"></span>
                             </div>
                             <div id="sh_plot_div"></div>
@@ -5472,27 +5484,27 @@ def render_shipped_wafers_fragment(all_shipped_data):
                         const yDays = ITEMS.map(d => d.days);
                         const maxY = Math.max(...yDays, AVG_V, 10);
 
-                        const barColors = ITEMS.map(d => d.this_wk ? '#0d6efd' : '#4dabf7');
-                        const barBorders = ITEMS.map(d => d.this_wk ? '#0a58ca' : '#1c7ed6');
+                        const ptColors = ITEMS.map(d => d.this_wk ? '#ff8c00' : '#0d6efd');
+                        const ptBorders = ITEMS.map(d => d.this_wk ? '#d9480f' : '#0a58ca');
+                        const ptSizes = ITEMS.map(d => d.this_wk ? 9.5 : 8);
 
-                        const traceBar = {{
+                        const traceLine = {{
                             x: xWids,
                             y: yDays,
-                            type: 'bar',
-                            width: ITEMS.length <= 4 ? 0.38 : (ITEMS.length <= 8 ? 0.52 : undefined),
+                            type: 'scatter',
+                            mode: 'lines+markers',
+                            line: {{ color: '#0d6efd', width: 2.2 }},
                             marker: {{
-                                color: barColors,
-                                line: {{ color: barBorders, width: 1.2 }}
+                                symbol: 'circle',
+                                size: ptSizes,
+                                color: ptColors,
+                                line: {{ color: ptBorders, width: 1.4 }}
                             }},
-                            text: yDays.map(v => v + ' 天'),
-                            textposition: 'outside',
-                            textfont: {{ size: 11.5, color: '#212529' }},
-                            cliponaxis: false,
                             hovertext: ITEMS.map(d =>
                                 `<b>${{esc(d.wid)}}</b> (${{esc(d.shuttle)}})` +
                                 `<br>Tech.: ${{esc(d.tech || '—')}} ｜ Owner: ${{esc(d.owner || '—')}}` +
                                 `<br>團隊: ${{esc(d.team || '—')}}` +
-                                `<br>下線日期: ${{esc(d.ko || '—')}} ➔ 出貨日: ${{esc(d.ship || '—')}}` +
+                                `<br>下線日期: ${{esc(d.ko || '—')}} ➔ 出貨日: <b>${{esc(d.ship || '—')}}</b>` +
                                 `<br>經過時間: <b>${{d.days}} 天</b>`
                             ),
                             hoverinfo: 'text',
@@ -5513,20 +5525,20 @@ def render_shipped_wafers_fragment(all_shipped_data):
                         }}
 
                         const layout = {{
-                            margin: {{ l: 58, r: 18, t: 22, b: ITEMS.length > 5 ? 86 : 62 }},
+                            margin: {{ l: 58, r: 22, t: 18, b: ITEMS.length > 5 ? 88 : 64 }},
                             xaxis: {{
-                                title: {{ text: 'Wafer ID', standoff: 14, font: {{ size: 12.5 }} }},
+                                title: {{ text: 'Wafer ID (依出貨時間排序)', standoff: 14, font: {{ size: 12.5 }} }},
                                 type: 'category',
                                 categoryorder: 'array',
                                 categoryarray: xWids,
                                 tickangle: ITEMS.length > 5 ? -35 : 0,
                                 tickfont: {{ size: 11.5 }},
                                 automargin: true,
-                                gridcolor: '#f8f9fa'
+                                gridcolor: '#f1f3f5'
                             }},
                             yaxis: {{
                                 title: {{ text: '經過時間 (天)', standoff: 10, font: {{ size: 12.5 }} }},
-                                range: [0, maxY * 1.18],
+                                range: [0, maxY * 1.16],
                                 automargin: true,
                                 gridcolor: '#eef0f2',
                                 zeroline: true,
@@ -5541,7 +5553,7 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
                         Plotly.react(
                             document.getElementById('sh_plot_div'),
-                            [traceBar],
+                            [traceLine],
                             layout,
                             {{ responsive: true, displaylogo: false }}
                         );
@@ -9366,7 +9378,188 @@ with all_tabs[3]:
             
             if summary_data:
                 df_summary = pd.DataFrame(summary_data)
-                st.dataframe(df_summary, hide_index=True, use_container_width=True)
+                sw_panel_h = min(max(len(df_summary) * 35 + 44, 340), 480)
+                sw_tbl_col, sw_chart_col = st.columns([4.75, 5.25], gap="medium")
+
+                with sw_tbl_col:
+                    st.dataframe(
+                        df_summary,
+                        hide_index=True,
+                        use_container_width=True,
+                        height=sw_panel_h,
+                    )
+
+                with sw_chart_col:
+                    stock_chart_items = []
+                    max_single_bar = 0
+                    for s_it in summary_data:
+                        sh_nm = str(s_it.get("Shuttle Name", "")).strip()
+                        lot_nm = str(s_it.get("Lot ID", "")).strip()
+                        x_lbl = f"{sh_nm}<br>({lot_nm})" if lot_nm else sh_nm
+                        v_stock = int(s_it.get("Bank (入庫)", 0) or 0)
+                        v_wip = int(s_it.get("INPR (在製中)", 0) or 0)
+                        v_ship = int(s_it.get("Shipped (已出貨)", 0) or 0)
+                        max_single_bar = max(max_single_bar, v_stock, v_wip, v_ship)
+                        stock_chart_items.append({
+                            "x_label": x_lbl,
+                            "shuttle": sh_nm,
+                            "lot": lot_nm,
+                            "owner": str(s_it.get("Owner", "")).strip(),
+                            "team": str(s_it.get("團隊", "")).strip(),
+                            "stock": v_stock,
+                            "wip": v_wip,
+                            "ship": v_ship,
+                            "total": int(s_it.get("Total (總計)", 0) or 0),
+                        })
+
+                    # Y 軸刻度對齊參考圖：間距為 2，上限為大於最大值之偶數 (至少 12)
+                    y_top_even = max(12, ((max_single_bar // 2) + 1) * 2)
+                    stock_payload_json = json.dumps(
+                        {"items": stock_chart_items, "y_max": y_top_even},
+                        ensure_ascii=False,
+                    )
+
+                    shuttle_stock_html = f"""
+                    <!DOCTYPE html>
+                    <html>
+                    <head>
+                    <meta charset="utf-8">
+                    <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+                    <style>
+                        * {{ box-sizing: border-box; font-family: 'Microsoft JhengHei', sans-serif; }}
+                        html, body {{ margin: 0; padding: 0; background: transparent; overflow: hidden; }}
+                        .stk-card {{
+                            width: 100%;
+                            height: {sw_panel_h}px;
+                            border: 1px solid #e6eaf1;
+                            border-radius: 8px;
+                            background: #ffffff;
+                            padding: 6px 10px 4px 10px;
+                            display: flex;
+                            flex-direction: column;
+                        }}
+                        #stk_plot_div {{
+                            width: 100%;
+                            flex: 1;
+                            min-height: 0;
+                        }}
+                    </style>
+                    </head>
+                    <body>
+                        <div class="stk-card">
+                            <div id="stk_plot_div"></div>
+                        </div>
+                    <script>
+                    const STK_DATA = {stock_payload_json};
+                    const ROWS = STK_DATA.items || [];
+                    const Y_MAX = STK_DATA.y_max || 12;
+
+                    function esc(s) {{
+                        return String(s || '')
+                            .replace(/&/g, '&amp;')
+                            .replace(/</g, '&lt;')
+                            .replace(/>/g, '&gt;');
+                    }}
+
+                    function drawStockChart() {{
+                        if (typeof Plotly === 'undefined') return;
+                        const xLabels = ROWS.map(r => r.x_label);
+
+                        const makeHover = (r, catName, val) =>
+                            `<b>${{esc(r.shuttle)}}</b> ${{r.lot ? '(' + esc(r.lot) + ')' : ''}}` +
+                            `<br>Owner: ${{esc(r.owner || '—')}} ｜ 團隊: ${{esc(r.team || '—')}}` +
+                            `<br>${{catName}}: <b>${{val}} 片</b> (Total: ${{r.total}} 片)`;
+
+                        const traceStock = {{
+                            x: xLabels,
+                            y: ROWS.map(r => r.stock),
+                            name: 'Stock',
+                            type: 'bar',
+                            marker: {{ color: '#9999ff' }},
+                            hovertext: ROWS.map(r => makeHover(r, 'Stock (Bank 入庫)', r.stock)),
+                            hoverinfo: 'text'
+                        }};
+
+                        const traceWip = {{
+                            x: xLabels,
+                            y: ROWS.map(r => r.wip),
+                            name: 'WIP',
+                            type: 'bar',
+                            marker: {{ color: '#00b050' }},
+                            hovertext: ROWS.map(r => makeHover(r, 'WIP (INPR 在製中)', r.wip)),
+                            hoverinfo: 'text'
+                        }};
+
+                        const traceShip = {{
+                            x: xLabels,
+                            y: ROWS.map(r => r.ship),
+                            name: 'Ship',
+                            type: 'bar',
+                            marker: {{ color: '#ffc000' }},
+                            hovertext: ROWS.map(r => makeHover(r, 'Ship (已出貨)', r.ship)),
+                            hoverinfo: 'text'
+                        }};
+
+                        const layout = {{
+                            title: {{
+                                text: 'Active interposer  Lot wafer stock',
+                                x: 0.5,
+                                xanchor: 'center',
+                                font: {{ size: 19, color: '#595959', family: 'Calibri, Microsoft JhengHei, sans-serif' }}
+                            }},
+                            barmode: 'group',
+                            bargap: 0.34,
+                            bargroupgap: 0.14,
+                            margin: {{ l: 38, r: 16, t: 46, b: 74 }},
+                            xaxis: {{
+                                type: 'category',
+                                categoryorder: 'array',
+                                categoryarray: xLabels,
+                                tickangle: 0,
+                                tickfont: {{ size: 11, color: '#595959' }},
+                                automargin: true,
+                                showgrid: false,
+                                linecolor: '#d9d9d9'
+                            }},
+                            yaxis: {{
+                                range: [0, Y_MAX],
+                                dtick: 2,
+                                tickfont: {{ size: 12, color: '#595959' }},
+                                gridcolor: '#d9d9d9',
+                                zeroline: true,
+                                zerolinecolor: '#d9d9d9'
+                            }},
+                            legend: {{
+                                orientation: 'h',
+                                x: 0.5,
+                                xanchor: 'center',
+                                y: -0.22,
+                                yanchor: 'top',
+                                font: {{ size: 12.5, color: '#595959' }}
+                            }},
+                            hovermode: 'closest',
+                            plot_bgcolor: '#ffffff',
+                            paper_bgcolor: '#ffffff'
+                        }};
+
+                        Plotly.react(
+                            document.getElementById('stk_plot_div'),
+                            [traceStock, traceWip, traceShip],
+                            layout,
+                            {{ responsive: true, displaylogo: false }}
+                        );
+                    }}
+
+                    if (typeof Plotly !== 'undefined') {{
+                        drawStockChart();
+                    }} else {{
+                        window.addEventListener('load', drawStockChart);
+                    }}
+                    </script>
+                    </body>
+                    </html>
+                    """
+                    components.html(shuttle_stock_html, height=sw_panel_h + 4, scrolling=False)
             else:
                 st.info("尚無有效的 Shuttle 統計資料。")
         else:
@@ -9510,10 +9703,20 @@ with all_tabs[4]:
                 est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
 
                 actual_ship_date_str = ""
+                actual_ship_ts = float("inf")
                 for rev_idx in range(len(w_group) - 1, -1, -1):
-                    cand_dt = normalize_date_str(w_group.iloc[rev_idx].get(fco_col, ""), allow_fallback_text=False)
+                    raw_rev_fco = w_group.iloc[rev_idx].get(fco_col, "")
+                    cand_dt = normalize_date_str(raw_rev_fco, allow_fallback_text=False)
                     if cand_dt:
                         actual_ship_date_str = cand_dt
+                        dt_p_ship = _ppt_parse_dt(raw_rev_fco)
+                        if dt_p_ship is not None:
+                            actual_ship_ts = dt_p_ship.timestamp()
+                        else:
+                            try:
+                                actual_ship_ts = pd.to_datetime(cand_dt).timestamp()
+                            except Exception:
+                                actual_ship_ts = float("inf")
                         break
 
                 is_due_soon = False
@@ -9646,6 +9849,7 @@ with all_tabs[4]:
                         "_Shuttle_Key": sh_key,
                         "_Lot_Tag": lot_tag,
                         "_Lot_Sort": lot_sort,
+                        "_Ship_TS": actual_ship_ts,
                         "Owner": rep_owner,
                         "團隊": rep_team,
                         "ID (Wafer)": str(wid).strip(),
