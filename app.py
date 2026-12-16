@@ -3767,7 +3767,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
             })
         upcoming_flags_ppt = []
 
-        # 擷取目前站點與下一站機台 (供 UP 機況列表)，並同步掃描 5 站內 (扣除量測站點與 SKIP) 之 DACT / PM 插旗與受影響 Wafer
+        # 擷取目前站點與下一站機台 (供 UP 機況列表)，並同步掃描同一製程 Section 內 (扣除量測站點與 SKIP) 之 DACT / PM 插旗與受影響 Wafer
         if not has_scrap:
             raw_curr_tool = _match_route_tool_to_canonical(act_row.get(tool_col, ""))
             curr_is_me = _is_me_station(act_row, raw_curr_tool)
@@ -3803,43 +3803,44 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                     next_tool_watch[watch_t]["wafers"].append(wid_s)
                 next_tool_watch[watch_t]["roles"].add(role_lbl)
 
-            # 掃描未來 5 個非量測製程站內是否遇到 DACT 或 PM 機台 (同一片晶圓對同一機台僅於首次遇到站點插旗)
-            steps_ahead_ppt = 0
+            # 只要停機/保養機台 (DACT / PM) 位於目前有貨站點的同一個製程 Section 即插旗
+            # 優先標示當站及同 Section 後續未過站點；若該機台僅位於同 Section 前段已過站點亦一併插旗
             seen_fl_tools_ppt = set()
-            for look_i in range(wip_idx, total_rows):
+            same_sec_indices_ppt = list(range(wip_idx, total_rows)) + list(range(wip_idx - 1, -1, -1))
+            for look_i in same_sec_indices_ppt:
                 r_look = w_grp.iloc[look_i]
                 fco_look = str(r_look.get(fco_col, "")).strip().upper()
-                if look_i > wip_idx and fco_look == "SKIP":
+                if look_i != wip_idx and fco_look == "SKIP":
+                    continue
+                raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
+                if _ppt_get_section_name(raw_look_step, is_15_eff) != curr_sec_name:
                     continue
                 canon_t = _match_route_tool_to_canonical(r_look.get(tool_col, ""))
                 if not canon_t or _is_me_station(r_look, canon_t):
                     continue
-                if look_i > wip_idx:
-                    steps_ahead_ppt += 1
-                if steps_ahead_ppt > 5:
-                    break
                 c_info_fl = case_down_map.get(canon_t.upper(), {})
                 st_fl = c_info_fl.get("state") or ("DACT" if c_info_fl.get("had_downtime") else "UP")
                 if st_fl in ("DACT", "PM") and canon_t.upper() not in seen_fl_tools_ppt:
                     seen_fl_tools_ppt.add(canon_t.upper())
-                    raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
                     upcoming_flags_ppt.append({
                         "tool_id": canon_t,
                         "tool_state": st_fl,
                         "flag_step": raw_look_step,
                         "flag_x_pos": _ppt_step_to_x_pos(raw_look_step, is_15_eff),
+                        "section": curr_sec_name,
                     })
-                    if canon_t not in next_tool_watch:
-                        next_tool_watch[canon_t] = {
-                            "tool": canon_t,
-                            "state": st_fl,
-                            "note": c_info_fl.get("note", ""),
-                            "wafers": [],
-                            "roles": set(),
-                        }
-                    if wid_s not in next_tool_watch[canon_t]["wafers"]:
-                        next_tool_watch[canon_t]["wafers"].append(wid_s)
-                    next_tool_watch[canon_t]["roles"].add("5站內受影響")
+                    if look_i >= wip_idx:
+                        if canon_t not in next_tool_watch:
+                            next_tool_watch[canon_t] = {
+                                "tool": canon_t,
+                                "state": st_fl,
+                                "note": c_info_fl.get("note", ""),
+                                "wafers": [],
+                                "roles": set(),
+                            }
+                        if wid_s not in next_tool_watch[canon_t]["wafers"]:
+                            next_tool_watch[canon_t]["wafers"].append(wid_s)
+                        next_tool_watch[canon_t]["roles"].add("同區間受影響")
 
         w_rec = {
             "wid": wid_s,
@@ -4325,16 +4326,22 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
             sorted_bars[idx_b]["draw_x"] = sorted_bars[idx_b - 1]["draw_x"] + 0.18
 
     step_draw_x_map = {b["step"]: b["draw_x"] for b in sorted_bars}
+    step_sec_draw_x_map = {(b["step"], b["section"]): b["draw_x"] for b in sorted_bars}
 
-    # 彙整線上 WIP 晶圓 5 站內 (扣除量測站點) DACT / PM 機台插旗點與防重疊分層
+    # 彙整線上 WIP 晶圓同製程 Section 內 (扣除量測站點) DACT / PM 機台插旗點與防重疊分層
     ppt_flag_map = {}
     for w in ksr_wip_list:
         for fl in w.get("upcoming_flags", []):
-            fk = (fl["flag_step"], fl["tool_id"], fl["tool_state"])
+            fl_sec = fl.get("section") or w.get("section", "")
+            fk = (fl["flag_step"], fl_sec, fl["tool_id"], fl["tool_state"])
             if fk not in ppt_flag_map:
-                fx_in = step_draw_x_map.get(fl["flag_step"], to_in_x(fl["flag_x_pos"]))
+                fx_in = step_sec_draw_x_map.get(
+                    (fl["flag_step"], fl_sec),
+                    step_draw_x_map.get(fl["flag_step"], to_in_x(fl["flag_x_pos"])),
+                )
                 ppt_flag_map[fk] = {
                     "step": fl["flag_step"],
+                    "section": fl_sec,
                     "tool_id": fl["tool_id"],
                     "state": fl["tool_state"],
                     "draw_x": fx_in,
@@ -5802,8 +5809,8 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
             '<span style="color: #009944;">■ 綠: Normal Run</span>　'
             '<span style="color: #92278f;">■ 紫: Hold Wafer</span><br>'
             '<span style="color: #d9534f;">■ 紅: 報廢 (SCRP)</span>　'
-            '<span style="color: #ff6b6b;">┃ 淺紅線: 5站內 DACT</span>　'
-            '<span style="color: #e6a800;">┃ 黃線: 5站內 PM</span>'
+            '<span style="color: #ff6b6b;">┃ 淺紅線: 同區間 DACT</span>　'
+            '<span style="color: #e6a800;">┃ 黃線: 同區間 PM</span>'
             '</div>',
             unsafe_allow_html=True
         )
@@ -5888,18 +5895,59 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
     def to_px_x(vx):
         return pad_l + (vx / 100.0) * (svg_w - pad_l - pad_r)
 
-    # 彙整當前篩選條件下所有線上 WIP 晶圓 5 站內 (扣除量測站點) 遇到的 DACT / PM 機台插旗點
+    sections_meta = [
+        ("sec_frontside", "Frontside Process", S_POS["fs_s"], S_POS["w2w_s"]),
+        ("sec_w2w", "W2W Bonding & Grinding", S_POS["w2w_s"], S_POS["etch_s"]),
+        ("sec_etch", "TSV Etch Process", S_POS["etch_s"], S_POS["ecp_s"]),
+        ("sec_cu_ecp", "TSV Cu ECP Process", S_POS["ecp_s"], S_POS["tpad_s"]),
+        ("sec_cu_pad", "T-Pad Process", S_POS["tpad_s"], S_POS["bump_s"]),
+        ("sec_bump", "Bump Process", S_POS["bump_s"], S_POS["dice_s"]),
+        ("sec_dicing", "Dicing Process", S_POS["dice_s"], S_POS["end"]),
+    ]
+    sec_bounds_map = {s_name: (sx1, sx2) for _, s_name, sx1, sx2 in sections_meta}
+
+    min_bar_gap = 14.0
+    bar_w = 9.0
+
+    for r in raw_records:
+        r["draw_px"] = to_px_x(r["x_pos"])
+
+    for sec_name, (sb1, sb2) in sec_bounds_map.items():
+        grp_recs = [r for r in raw_records if r["Section"] == sec_name]
+        if len(grp_recs) <= 1:
+            continue
+        left_lim = to_px_x(sb1) + bar_w / 2.0 + 2.0
+        right_lim = to_px_x(sb2) - bar_w / 2.0 - 2.0
+        for idx_g in range(1, len(grp_recs)):
+            if grp_recs[idx_g]["draw_px"] - grp_recs[idx_g - 1]["draw_px"] < min_bar_gap:
+                grp_recs[idx_g]["draw_px"] = grp_recs[idx_g - 1]["draw_px"] + min_bar_gap
+        if grp_recs[-1]["draw_px"] > right_lim:
+            grp_recs[-1]["draw_px"] = right_lim
+            for idx_g in range(len(grp_recs) - 2, -1, -1):
+                if grp_recs[idx_g + 1]["draw_px"] - grp_recs[idx_g]["draw_px"] < min_bar_gap:
+                    grp_recs[idx_g]["draw_px"] = max(left_lim, grp_recs[idx_g + 1]["draw_px"] - min_bar_gap)
+
+    bar_sec_px_map = {(r["Step"], r["Section"]): r["draw_px"] for r in raw_records}
+    bar_step_px_map = {r["Step"]: r["draw_px"] for r in raw_records}
+
+    # 彙整當前篩選條件下所有線上 WIP 晶圓同製程 Section 內 (扣除量測站點) 遇到的 DACT / PM 機台插旗點
     flag_map = {}
     for rec_item in filtered_ksr_records:
         for fl in rec_item.get("Upcoming_Flags", []):
-            fk = (fl["flag_step"], fl["tool_id"], fl["tool_state"])
+            fl_sec = fl.get("section") or rec_item.get("Section", "")
+            fk = (fl["flag_step"], fl_sec, fl["tool_id"], fl["tool_state"])
             if fk not in flag_map:
+                snapped_px = bar_sec_px_map.get(
+                    (fl["flag_step"], fl_sec),
+                    bar_step_px_map.get(fl["flag_step"], to_px_x(fl["flag_x_pos"])),
+                )
                 flag_map[fk] = {
                     "step": fl["flag_step"],
                     "step_lbl": fl["flag_step_label"],
+                    "section": fl_sec,
                     "tool_id": fl["tool_id"],
                     "state": fl["tool_state"],
-                    "px": to_px_x(fl["flag_x_pos"]),
+                    "px": snapped_px,
                     "wafers": [],
                 }
             w_tag = f"{rec_item['Wafer ID']} (目前 Step {rec_item['Step']})"
@@ -5933,17 +5981,6 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
     svg_h = 355.0 + top_flag_offset
     max_bar_area_h = 160.0
     unit_h = max_bar_area_h / float(max_cnt)
-
-    sections_meta = [
-        ("sec_frontside", "Frontside Process", S_POS["fs_s"], S_POS["w2w_s"]),
-        ("sec_w2w", "W2W Bonding & Grinding", S_POS["w2w_s"], S_POS["etch_s"]),
-        ("sec_etch", "TSV Etch Process", S_POS["etch_s"], S_POS["ecp_s"]),
-        ("sec_cu_ecp", "TSV Cu ECP Process", S_POS["ecp_s"], S_POS["tpad_s"]),
-        ("sec_cu_pad", "T-Pad Process", S_POS["tpad_s"], S_POS["bump_s"]),
-        ("sec_bump", "Bump Process", S_POS["bump_s"], S_POS["dice_s"]),
-        ("sec_dicing", "Dicing Process", S_POS["dice_s"], S_POS["end"]),
-    ]
-    sec_bounds_map = {s_name: (sx1, sx2) for _, s_name, sx1, sx2 in sections_meta}
 
     is_tsv10_only = (selected_tech_opt == "TSV1.0")
     if selected_tech_opt == "TSV1.0":
@@ -6005,27 +6042,6 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
                 ("92/116", S_POS["end"]),
             ]
 
-    min_bar_gap = 14.0
-    bar_w = 9.0
-
-    for r in raw_records:
-        r["draw_px"] = to_px_x(r["x_pos"])
-
-    for sec_name, (sb1, sb2) in sec_bounds_map.items():
-        grp_recs = [r for r in raw_records if r["Section"] == sec_name]
-        if len(grp_recs) <= 1:
-            continue
-        left_lim = to_px_x(sb1) + bar_w / 2.0 + 2.0
-        right_lim = to_px_x(sb2) - bar_w / 2.0 - 2.0
-        for idx_g in range(1, len(grp_recs)):
-            if grp_recs[idx_g]["draw_px"] - grp_recs[idx_g - 1]["draw_px"] < min_bar_gap:
-                grp_recs[idx_g]["draw_px"] = grp_recs[idx_g - 1]["draw_px"] + min_bar_gap
-        if grp_recs[-1]["draw_px"] > right_lim:
-            grp_recs[-1]["draw_px"] = right_lim
-            for idx_g in range(len(grp_recs) - 2, -1, -1):
-                if grp_recs[idx_g + 1]["draw_px"] - grp_recs[idx_g]["draw_px"] < min_bar_gap:
-                    grp_recs[idx_g]["draw_px"] = max(left_lim, grp_recs[idx_g + 1]["draw_px"] - min_bar_gap)
-
     last_tier_px = [-999.0, -999.0]
     for r in raw_records:
         px = r["draw_px"]
@@ -6081,7 +6097,7 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
             svg_parts.append(f'<line x1="{px:.1f}" y1="{base_y - 6:.1f}" x2="{px:.1f}" y2="{base_y + 6:.1f}" stroke="#999999" stroke-width="1.5" />')
             svg_parts.append(f'<text x="{px:.1f}" y="{base_y + 23:.1f}" text-anchor="middle" font-size="12.5" fill="#999999" font-family="sans-serif">{b_lbl}</text>')
 
-    # 繪製 5 站內 (扣除量測站點) DACT (淺紅色實線) / PM (黃色實線) 插旗與線上方註記
+    # 繪製同製程 Section 內 (扣除量測站點) DACT (淺紅色實線) / PM (黃色實線) 插旗與線上方註記
     for fl_obj in sorted_flags:
         f_px = fl_obj["px"]
         is_dact_fl = (fl_obj["state"] == "DACT")
@@ -6093,7 +6109,8 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
         lbl_y = 14.0 + fl_obj["tier"] * 20.0
         line_top_y = lbl_y + 8.5
         lbl_escaped = html_lib.escape(fl_obj["label"])
-        tip_escaped = html_lib.escape(f"Step {fl_obj['step']} ({fl_obj['label']}) — 影響晶圓: {', '.join(fl_obj['wafers'])}")
+        sec_prefix = f"{fl_obj['section']} ｜ " if fl_obj.get("section") else ""
+        tip_escaped = html_lib.escape(f"{sec_prefix}Step {fl_obj['step']} ({fl_obj['label']}) — 同區間在製晶圓: {', '.join(fl_obj['wafers'])}")
         box_w = max(72.0, len(fl_obj["label"]) * 7.2 + 16.0)
 
         svg_parts.append(
@@ -10721,34 +10738,36 @@ with all_tabs[5]:
                         status_cat = "Normal Run"
                         bar_color = "#009944"
 
-                    # 掃描此在製晶圓未來 5 站內 (扣除量測站點與 SKIP 站點) 是否會遇到 DACT 或 PM 機台 (同晶圓同機台僅於首遇站點插旗)
+                    curr_sec_ksr = get_section_name_by_tech(step_str, is_15_effective)
+
+                    # 只要停機/保養機台 (DACT / PM) 位於目前有貨站點的同一個製程 Section 即插旗 (扣除量測站點與 SKIP 站點)
+                    # 優先標示當站及同 Section 後續未過站點；若該機台僅位於同 Section 前段已過站點亦一併插旗
                     upcoming_flags = []
                     if fco_status != "SCRP" and ksr_tool_state_map:
-                        steps_ahead = 0
                         seen_fl_tools_web = set()
-                        for look_i in range(wip_idx, total_steps):
+                        same_sec_indices_web = list(range(wip_idx, total_steps)) + list(range(wip_idx - 1, -1, -1))
+                        for look_i in same_sec_indices_web:
                             r_look = w_group.iloc[look_i]
                             fco_look = str(r_look.get(fco_col, "")).strip().upper()
-                            if look_i > wip_idx and fco_look == "SKIP":
+                            if look_i != wip_idx and fco_look == "SKIP":
+                                continue
+                            raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
+                            if get_section_name_by_tech(raw_look_step, is_15_effective) != curr_sec_ksr:
                                 continue
                             canon_t = _match_route_tool_to_canonical(r_look.get(tool_col, ""))
                             mod_v = str(r_look.get(mod_col, "")).strip()
                             if is_me_measurement_step(mod_v, canon_t):
                                 continue
-                            if look_i > wip_idx:
-                                steps_ahead += 1
-                            if steps_ahead > 5:
-                                break
                             if canon_t and canon_t.upper() in ksr_tool_state_map and canon_t.upper() not in seen_fl_tools_web:
                                 seen_fl_tools_web.add(canon_t.upper())
                                 t_st = ksr_tool_state_map[canon_t.upper()]
-                                raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
                                 upcoming_flags.append({
                                     "tool_id": canon_t,
                                     "tool_state": t_st,
                                     "flag_step": raw_look_step,
                                     "flag_step_label": format_step_label(raw_look_step),
                                     "flag_x_pos": step_to_x_pos_by_tech(raw_look_step, is_15_effective),
+                                    "section": curr_sec_ksr,
                                 })
 
                     lot_tag = extract_lot_id_tag(wid)
@@ -10762,7 +10781,7 @@ with all_tabs[5]:
                         "Lot_Sort": lot_num_sort,
                         "Step": step_str,
                         "Step_Label": axis_lbl,
-                        "Section": get_section_name_by_tech(step_str, is_15_effective),
+                        "Section": curr_sec_ksr,
                         "Status": status_cat,
                         "Color": bar_color,
                         "Hold_Note": hold_note_str,
