@@ -2928,47 +2928,115 @@ def build_spc_group_specs_and_records(df_route, df_spc):
 
     return group_specs, records_by_group
 
-def build_et3aei_bias_records(records_by_group):
+SPC_BIAS_CONFIG_MAP = {
+    "BSTSV_ET3AEI": {
+        "minuend": "BSTSV_CVD2",
+        "subtrahend": "BSTSV_ET3AEI",
+        "minuend_short": "CVD2",
+        "subtrahend_short": "ET3AEI",
+        "formula_full": "(BSTSV_CVD2) - (BSTSV_ET3AEI)",
+        "formula_short": "CVD2 - ET3AEI",
+        "primary_group": "BSTSV_ET3AEI",
+    },
+    "BSTSV_CVD2": {
+        "minuend": "BSTSV_CVD2",
+        "subtrahend": "BSTSV_CVD1",
+        "minuend_short": "CVD2",
+        "subtrahend_short": "CVD1",
+        "formula_full": "(BSTSV_CVD2) - (BSTSV_CVD1)",
+        "formula_short": "CVD2 - CVD1",
+        "primary_group": "BSTSV_CVD2",
+    },
+}
+
+def get_spc_bias_config(group_name):
+    """回傳指定 SPC Group 的 Bias 計算設定；若該群組不支援 Bias Chart 則回傳 None"""
+    g_up = str(group_name or "").strip().upper()
+    if g_up in SPC_BIAS_CONFIG_MAP:
+        return dict(SPC_BIAS_CONFIG_MAP[g_up])
+    if g_up == "CVD2":
+        return {
+            "minuend": "CVD2",
+            "subtrahend": "CVD1",
+            "minuend_short": "CVD2",
+            "subtrahend_short": "CVD1",
+            "formula_full": "(CVD2) - (CVD1)",
+            "formula_short": "CVD2 - CVD1",
+            "primary_group": "CVD2",
+        }
+    return None
+
+def _find_matching_spc_group_key(records_by_group, target_name):
+    """不分大小寫尋找對應的 SPC Group 名稱（自動相容有無 BSTSV_ 前綴，例如 BSTSV_CVD1 / CVD1）"""
+    if not records_by_group or not target_name:
+        return None
+    t_up = str(target_name).strip().upper()
+    exact = next((k for k in records_by_group.keys() if k.strip().upper() == t_up), None)
+    if exact:
+        return exact
+    stripped = t_up.replace("BSTSV_", "")
+    alt_candidates = {stripped, f"BSTSV_{stripped}"}
+    for k in records_by_group.keys():
+        if k.strip().upper() in alt_candidates:
+            return k
+    for k in records_by_group.keys():
+        ku = k.strip().upper()
+        if ku.endswith(f"_{stripped}"):
+            return k
+    return None
+
+def build_spc_bias_records(records_by_group, group_name):
     """
-    計算 BSTSV_ET3AEI Bias Chart 資料：(BSTSV_CVD2) - (BSTSV_ET3AEI)
-    若某片 Wafer 在 BSTSV_ET3AEI 或 BSTSV_CVD2 任一邊沒有量測紀錄，則不做計算亦不進點。
+    通用 SPC Bias & Bias Range 計算引擎：Bias = (minuend) - (subtrahend)
+    - BSTSV_ET3AEI: (BSTSV_CVD2) - (BSTSV_ET3AEI)
+    - BSTSV_CVD2  : (BSTSV_CVD2) - (BSTSV_CVD1)
+    若某片 Wafer 在任一邊沒有量測紀錄，則不做計算亦不進點。
     """
-    if not records_by_group:
-        return []
-    et3_key = next((k for k in records_by_group.keys() if k.strip().upper() == "BSTSV_ET3AEI"), None)
-    cvd2_key = next((k for k in records_by_group.keys() if k.strip().upper() == "BSTSV_CVD2"), None)
-    if not et3_key or not cvd2_key:
+    cfg = get_spc_bias_config(group_name)
+    if not cfg or not records_by_group:
         return []
 
-    et3_list = records_by_group.get(et3_key, [])
-    cvd2_list = records_by_group.get(cvd2_key, [])
-    if not et3_list or not cvd2_list:
+    min_key = _find_matching_spc_group_key(records_by_group, cfg["minuend"])
+    sub_key = _find_matching_spc_group_key(records_by_group, cfg["subtrahend"])
+    prim_key = _find_matching_spc_group_key(records_by_group, cfg["primary_group"]) or min_key
+    if not min_key or not sub_key:
         return []
 
-    cvd2_map = {}
-    for rc in cvd2_list:
-        w_u = str(rc.get("wafer_id", "")).strip().upper()
-        if w_u and rc.get("avg") is not None:
-            cvd2_map[w_u] = rc
+    min_list = records_by_group.get(min_key, [])
+    sub_list = records_by_group.get(sub_key, [])
+    prim_list = records_by_group.get(prim_key, [])
+    if not min_list or not sub_list or not prim_list:
+        return []
+
+    other_is_minuend = (prim_key.strip().upper() != min_key.strip().upper())
+    other_list = min_list if other_is_minuend else sub_list
+    other_map = {}
+    for ro in other_list:
+        w_u = str(ro.get("wafer_id", "")).strip().upper()
+        if w_u and ro.get("avg") is not None:
+            other_map[w_u] = ro
 
     bias_records = []
-    for row_idx, re_item in enumerate(et3_list):
-        w_raw = str(re_item.get("wafer_id", "")).strip()
+    for row_idx, rp_item in enumerate(prim_list):
+        w_raw = str(rp_item.get("wafer_id", "")).strip()
         w_u = w_raw.upper()
-        if not w_u or re_item.get("avg") is None:
+        if not w_u or rp_item.get("avg") is None:
             continue
-        rc_item = cvd2_map.get(w_u)
-        if rc_item is None or rc_item.get("avg") is None:
+        ro_item = other_map.get(w_u)
+        if ro_item is None or ro_item.get("avg") is None:
             # 任一站沒有量測則跳過，不做計算也不進點
             continue
 
-        et3_avg = float(re_item["avg"])
-        cvd2_avg = float(rc_item["avg"])
-        bias_avg = round(cvd2_avg - et3_avg, 2)
+        r_min = ro_item if other_is_minuend else rp_item
+        r_sub = rp_item if other_is_minuend else ro_item
 
-        both_5pts = bool(re_item.get("has_5pts") and rc_item.get("has_5pts"))
-        if both_5pts and len(re_item.get("pts", [])) == 5 and len(rc_item.get("pts", [])) == 5:
-            bias_pts = [round(float(pc) - float(pe), 3) for pe, pc in zip(re_item["pts"], rc_item["pts"])]
+        min_avg = float(r_min["avg"])
+        sub_avg = float(r_sub["avg"])
+        bias_avg = round(min_avg - sub_avg, 2)
+
+        both_5pts = bool(r_min.get("has_5pts") and r_sub.get("has_5pts"))
+        if both_5pts and len(r_min.get("pts", [])) == 5 and len(r_sub.get("pts", [])) == 5:
+            bias_pts = [round(float(pm) - float(ps), 3) for pm, ps in zip(r_min["pts"], r_sub["pts"])]
             bias_range = round(max(bias_pts) - min(bias_pts), 2)
             bias_unif = (
                 round(((max(bias_pts) - min(bias_pts)) / (2.0 * abs(bias_avg)) * 100.0), 2)
@@ -2980,12 +3048,12 @@ def build_et3aei_bias_records(records_by_group):
             bias_range = 0.0
             bias_unif = 0.0
 
-        dt_et3 = re_item.get("dt_obj")
-        dt_cvd2 = rc_item.get("dt_obj")
-        valid_dts = [d for d in (dt_et3, dt_cvd2) if d is not None]
+        dt_prim = rp_item.get("dt_obj")
+        dt_other = ro_item.get("dt_obj")
+        valid_dts = [d for d in (dt_prim, dt_other) if d is not None]
         pair_latest_dt = max(valid_dts) if valid_dts else None
-        disp_dt = dt_et3 if dt_et3 is not None else dt_cvd2
-        tm_disp = re_item.get("time") or rc_item.get("time") or ""
+        disp_dt = dt_prim if dt_prim is not None else dt_other
+        tm_disp = rp_item.get("time") or ro_item.get("time") or ""
         sort_ts = disp_dt.timestamp() if disp_dt is not None else 0.0
 
         bias_records.append({
@@ -2999,15 +3067,22 @@ def build_et3aei_bias_records(records_by_group):
             "avg": bias_avg,
             "range": bias_range,
             "unif": bias_unif,
-            "et3_avg": round(et3_avg, 2),
-            "cvd2_avg": round(cvd2_avg, 2),
-            "recipe": re_item.get("recipe", ""),
-            "prev_tool": re_item.get("prev_tool", ""),
-            "prev_recipe": re_item.get("prev_recipe", ""),
+            "minuend_name": min_key,
+            "subtrahend_name": sub_key,
+            "minuend_short": cfg["minuend_short"],
+            "subtrahend_short": cfg["subtrahend_short"],
+            "minuend_avg": round(min_avg, 2),
+            "subtrahend_avg": round(sub_avg, 2),
+            "recipe": rp_item.get("recipe", ""),
+            "prev_tool": rp_item.get("prev_tool", ""),
+            "prev_recipe": rp_item.get("prev_recipe", ""),
         })
 
     bias_records.sort(key=lambda r: (0 if r["sort_ts"] > 0 else 1, r["sort_ts"], r["row_order"]))
     return bias_records
+
+def build_et3aei_bias_records(records_by_group):
+    return build_spc_bias_records(records_by_group, "BSTSV_ET3AEI")
 
 def _ppt_format_tech_label(tech_str, is_15):
     cat = normalize_tech_category(tech_str, is_15)
@@ -5058,24 +5133,34 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 font_size=10.5,
             )
 
-        # 若 BSTSV_ET3AEI 與 BSTSV_CVD2 配對後本週有新進 Bias 點位，自動附加 BSTSV_ET3AEI Bias Chart 專頁
-        bias_all_recs = build_et3aei_bias_records(spc_recs_map)
-        bias_new_idxs = [
-            i_b for i_b, rb in enumerate(bias_all_recs)
-            if rb.get("dt_obj") is not None and rb["dt_obj"] > cutoff_dt
-        ]
-        if bias_all_recs and bias_new_idxs:
-            et3_k_ppt = next((k for k in spc_specs_map.keys() if k.strip().upper() == "BSTSV_ET3AEI"), "BSTSV_ET3AEI")
-            et3_spec_ppt = spc_specs_map.get(et3_k_ppt, {})
+        # 若支援 Bias Chart 的群組 (如 BSTSV_CVD2、BSTSV_ET3AEI) 本週有新進配對點位，自動附加 Bias Chart + Bias Range Chart 專頁
+        for bias_grp_target in ("BSTSV_CVD2", "BSTSV_ET3AEI"):
+            b_cfg_ppt = get_spc_bias_config(bias_grp_target)
+            if not b_cfg_ppt:
+                continue
+            bias_all_recs = build_spc_bias_records(spc_recs_map, bias_grp_target)
+            bias_new_idxs = [
+                i_b for i_b, rb in enumerate(bias_all_recs)
+                if rb.get("dt_obj") is not None and rb["dt_obj"] > cutoff_dt
+            ]
+            if not (bias_all_recs and bias_new_idxs):
+                continue
+
+            matched_g_ppt = _find_matching_spc_group_key(spc_specs_map, bias_grp_target) or bias_grp_target
+            b_spec_ppt = spc_specs_map.get(matched_g_ppt, {})
+            min_act_nm = bias_all_recs[-1].get("minuend_name") or b_cfg_ppt["minuend"]
+            sub_act_nm = bias_all_recs[-1].get("subtrahend_name") or b_cfg_ppt["subtrahend"]
+            formula_full_ppt = f"({min_act_nm}) - ({sub_act_nm})"
+            formula_short_ppt = b_cfg_ppt["formula_short"]
 
             s_bias = prs.slides.add_slide(blank_layout)
             _ppt_add_tsri_logo(s_bias)
 
-            leg_b = s_bias.shapes.add_textbox(Inches(0.12), Inches(0.08), Inches(3.40), Inches(0.85))
+            leg_b = s_bias.shapes.add_textbox(Inches(0.12), Inches(0.08), Inches(3.45), Inches(0.85))
             tf_lb = leg_b.text_frame
             tf_lb.margin_left = tf_lb.margin_top = 0
             for l_i, (l_t, l_c) in enumerate([
-                ("● 紫點: 歷史 Bias (CVD2 - ET3AEI)", (112, 72, 232)),
+                (f"● 紫/青點: 歷史 Bias & Bias Range ({formula_short_ppt})", (112, 72, 232)),
                 ("● 橘色圓點: 本週新進點", (230, 119, 0)),
                 ("※ 僅計入兩站皆有量測之 Wafer", (73, 80, 87)),
             ]):
@@ -5089,7 +5174,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
             p_tb = tb_tb.text_frame.paragraphs[0]
             p_tb.alignment = PP_ALIGN.CENTER
             r_tb = p_tb.add_run()
-            r_tb.text = f"Weekly SPC Bias Chart — {et3_k_ppt}"
+            r_tb.text = f"Weekly SPC Bias Chart — {matched_g_ppt}"
             _ppt_set_run_font(r_tb, font_size=26, bold=True, color=(192, 0, 0))
 
             div_b = s_bias.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.02), Inches(13.333), Inches(1.02))
@@ -5117,14 +5202,14 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
             p_ibb = tf_ibb.paragraphs[0]
 
             latest_b_rec = bias_all_recs[bias_new_idxs[-1]]
-            b_prev_t = latest_b_rec.get("prev_tool") or et3_spec_ppt.get("prev_tool", "")
-            b_prev_r = latest_b_rec.get("prev_recipe") or et3_spec_ppt.get("prev_recipe", "")
-            b_segs = [("計算公式: (BSTSV_CVD2) - (BSTSV_ET3AEI)", (112, 72, 232), True)]
+            b_prev_t = latest_b_rec.get("prev_tool") or b_spec_ppt.get("prev_tool", "")
+            b_prev_r = latest_b_rec.get("prev_recipe") or b_spec_ppt.get("prev_recipe", "")
+            b_segs = [(f"計算公式: {formula_full_ppt}", (112, 72, 232), True)]
             if b_prev_t or b_prev_r:
                 b_pr_disp = f"{b_prev_t} ({b_prev_r})" if (b_prev_t and b_prev_r) else (b_prev_t or b_prev_r)
                 b_segs.append((f"前一站製程: {b_pr_disp}", (11, 114, 133), True))
-            if et3_spec_ppt.get("tool"):
-                b_me_disp = f"{et3_spec_ppt['tool']}" + (f" ({et3_spec_ppt['recipe']})" if et3_spec_ppt.get("recipe") else "")
+            if b_spec_ppt.get("tool"):
+                b_me_disp = f"{b_spec_ppt['tool']}" + (f" ({b_spec_ppt['recipe']})" if b_spec_ppt.get("recipe") else "")
                 b_segs.append((f"量測站點: {b_me_disp}", (73, 80, 87), False))
 
             for s_idx, (seg_txt, seg_rgb, seg_b) in enumerate(b_segs):
@@ -5155,7 +5240,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 box_t=1.54,
                 box_w=8.62,
                 box_h=2.82,
-                chart_title="Bias Chart (BSTSV_CVD2 - BSTSV_ET3AEI)",
+                chart_title=f"Bias Chart ({min_act_nm} - {sub_act_nm})",
                 title_rgb=(112, 72, 232),
                 categories_list=b_cats,
                 vals_tuple=b_mean_tuple,
@@ -5171,7 +5256,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 box_t=4.48,
                 box_w=8.62,
                 box_h=2.82,
-                chart_title="Range Chart (Bias Max - Min)",
+                chart_title="Bias Range Chart (Max - Min)",
                 title_rgb=(11, 114, 133),
                 categories_list=b_cats,
                 vals_tuple=b_range_tuple,
@@ -5217,10 +5302,10 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 pt_tag = f" [{nr['prev_tool']}]" if nr.get("prev_tool") else ""
                 _ppt_add_sub_line(
                     tf_cb,
-                    f"- {nr['wafer_id']}{pt_tag}: Bias={nr['avg']:g} ({nr['cvd2_avg']:g} - {nr['et3_avg']:g})",
+                    f"- {nr['wafer_id']}{pt_tag}: Bias={nr['avg']:g}, R={nr.get('range', 0.0):g} ({nr['minuend_avg']:g} - {nr['subtrahend_avg']:g})",
                     color=(33, 37, 41),
                     bold=False,
-                    font_size=9.2,
+                    font_size=9.0,
                 )
 
             p_spb = tf_cb.add_paragraph()
@@ -7205,8 +7290,13 @@ def render_spc_viewer_fragment(df_route, df_spc):
             key="spc_viewer_group_select",
         )
 
-    is_et3aei_grp = (str(selected_grp).strip().upper() == "BSTSV_ET3AEI")
-    chart_type_opts = ["Mean Chart", "Range Chart", "Bias Chart"] if is_et3aei_grp else ["Mean Chart", "Range Chart"]
+    bias_cfg = get_spc_bias_config(selected_grp)
+    has_bias_support = (bias_cfg is not None)
+    chart_type_opts = (
+        ["Mean Chart", "Range Chart", "Bias Chart", "Bias Range Chart"]
+        if has_bias_support
+        else ["Mean Chart", "Range Chart"]
+    )
     if st.session_state.get("spc_viewer_chart_type_select") not in chart_type_opts:
         st.session_state["spc_viewer_chart_type_select"] = "Mean Chart"
 
@@ -7226,7 +7316,9 @@ def render_spc_viewer_fragment(df_route, df_spc):
         return
 
     is_range_chart = (selected_chart_type == "Range Chart")
-    is_bias_chart = (selected_chart_type == "Bias Chart" and is_et3aei_grp)
+    is_bias_chart = (selected_chart_type == "Bias Chart" and has_bias_support)
+    is_bias_range_chart = (selected_chart_type == "Bias Range Chart" and has_bias_support)
+    is_any_bias_mode = (is_bias_chart or is_bias_range_chart)
 
     spec_info = group_specs.get(
         selected_grp,
@@ -7243,12 +7335,33 @@ def render_spc_viewer_fragment(df_route, df_spc):
         },
     )
 
-    if is_bias_chart:
-        raw_records = build_et3aei_bias_records(records_by_group)
+    if is_any_bias_mode:
+        raw_records = build_spc_bias_records(records_by_group, selected_grp)
     else:
         raw_records = records_by_group.get(selected_grp, [])
 
     records = [{k: v for k, v in r.items() if k != "dt_obj"} for r in raw_records]
+
+    bias_meta_obj = None
+    if has_bias_support and bias_cfg:
+        act_min = (
+            records[-1].get("minuend_name")
+            if records
+            else (_find_matching_spc_group_key(records_by_group, bias_cfg["minuend"]) or bias_cfg["minuend"])
+        )
+        act_sub = (
+            records[-1].get("subtrahend_name")
+            if records
+            else (_find_matching_spc_group_key(records_by_group, bias_cfg["subtrahend"]) or bias_cfg["subtrahend"])
+        )
+        bias_meta_obj = {
+            "minuend": act_min,
+            "subtrahend": act_sub,
+            "minuend_short": bias_cfg["minuend_short"],
+            "subtrahend_short": bias_cfg["subtrahend_short"],
+            "formula_full": f"({act_min}) - ({act_sub})",
+            "formula_short": bias_cfg["formula_short"],
+        }
 
     if not records:
         meta_badges = []
@@ -7266,8 +7379,14 @@ def render_spc_viewer_fragment(df_route, df_spc):
             meta_badges.append(f"<b>Tool:</b> {html_lib.escape(spec_info['tool'])}")
         if spec_info.get("recipe"):
             meta_badges.append(f"<b>Recipe:</b> {html_lib.escape(spec_info['recipe'])}")
-        if is_bias_chart:
-            meta_badges.append("<span style='color:#7048e8;'><b>Chart:</b> Bias = (BSTSV_CVD2) - (BSTSV_ET3AEI)</span>")
+        if is_bias_chart and bias_meta_obj:
+            meta_badges.append(
+                f"<span style='color:#7048e8;'><b>Chart:</b> Bias = {html_lib.escape(bias_meta_obj['formula_full'])}</span>"
+            )
+        elif is_bias_range_chart and bias_meta_obj:
+            meta_badges.append(
+                f"<span style='color:#0b7285;'><b>Chart:</b> Bias Range (Max - Min) ｜ Bias = {html_lib.escape(bias_meta_obj['formula_full'])}</span>"
+            )
         elif is_range_chart:
             meta_badges.append("<span style='color:#6c757d;'><b>Chart:</b> Range (Max - Min，暫不設定上下限)</span>")
         else:
@@ -7285,9 +7404,9 @@ def render_spc_viewer_fragment(df_route, df_spc):
                 f"{sep_html.join(meta_badges)}</div>",
                 unsafe_allow_html=True,
             )
-        if is_bias_chart:
+        if is_any_bias_mode and bias_meta_obj:
             st.info(
-                "目前尚無同時在 `BSTSV_ET3AEI` 與 `BSTSV_CVD2` 皆完成量測的 Wafer，因此暫不計算與進點。"
+                f"目前尚無同時在 `{bias_meta_obj['minuend']}` 與 `{bias_meta_obj['subtrahend']}` 皆完成量測的 Wafer，因此暫不計算與進點。"
             )
         else:
             st.info(
@@ -7300,11 +7419,20 @@ def render_spc_viewer_fragment(df_route, df_spc):
         k: spec_info.get(k)
         for k in ("target", "ucl", "lcl", "module", "tool", "recipe", "desc", "prev_tool", "prev_recipe")
     }
-    chart_mode_str = "bias" if is_bias_chart else ("range" if is_range_chart else "mean")
+    if is_bias_range_chart:
+        chart_mode_str = "bias_range"
+    elif is_bias_chart:
+        chart_mode_str = "bias"
+    elif is_range_chart:
+        chart_mode_str = "range"
+    else:
+        chart_mode_str = "mean"
+
     payload_json = json.dumps(
         {
             "group": selected_grp,
             "chart_mode": chart_mode_str,
+            "bias_meta": bias_meta_obj,
             "specs": clean_spec_json_obj,
             "records": records,
         },
@@ -7446,12 +7574,22 @@ def render_spc_viewer_fragment(df_route, df_spc):
     const DATA = {payload_json};
     const RECS = DATA.records || [];
     const SPECS = DATA.specs || {{}};
+    const BIAS_META = DATA.bias_meta || {{}};
     const IS_RANGE = (DATA.chart_mode === 'range');
-    const IS_BIAS = (DATA.chart_mode === 'bias');
-    const NO_LIMITS = (IS_RANGE || IS_BIAS);
+    const IS_BIAS_MEAN = (DATA.chart_mode === 'bias');
+    const IS_BIAS_RANGE = (DATA.chart_mode === 'bias_range');
+    const IS_ANY_BIAS = (IS_BIAS_MEAN || IS_BIAS_RANGE);
+    const IS_ANY_RANGE = (IS_RANGE || IS_BIAS_RANGE);
+    const NO_LIMITS = (IS_ANY_RANGE || IS_ANY_BIAS);
+    const BIAS_FORMULA_FULL = BIAS_META.formula_full || '(CVD2) - (CVD1)';
+    const BIAS_FORMULA_SHORT = BIAS_META.formula_short || 'CVD2 - CVD1';
+    const BIAS_MIN_NAME = BIAS_META.minuend || 'BSTSV_CVD2';
+    const BIAS_SUB_NAME = BIAS_META.subtrahend || 'BSTSV_CVD1';
+    const BIAS_MIN_SHORT = BIAS_META.minuend_short || 'CVD2';
+    const BIAS_SUB_SHORT = BIAS_META.subtrahend_short || 'CVD1';
     let curIdx = Math.max(0, RECS.length - 1);
 
-    // 切換 Mean Chart / Range Chart / Bias Chart 時自動保留先前點選的 Wafer ID 與 X 軸模式
+    // 切換 Mean Chart / Range Chart / Bias Chart / Bias Range Chart 時自動保留先前點選的 Wafer ID 與 X 軸模式
     try {{
         const savedWid = sessionStorage.getItem('spc_cur_wid_' + DATA.group);
         if (savedWid) {{
@@ -7467,8 +7605,10 @@ def render_spc_viewer_fragment(df_route, df_spc):
 
     const subTabEl = document.getElementById('sub_tab_lbl');
     if (subTabEl) {{
-        if (IS_BIAS) {{
-            subTabEl.textContent = '📈 SPC Bias Chart (BSTSV_CVD2 - BSTSV_ET3AEI) & Wafer Map';
+        if (IS_BIAS_MEAN) {{
+            subTabEl.textContent = `📈 SPC Bias Chart (${{BIAS_MIN_NAME}} - ${{BIAS_SUB_NAME}}) & Wafer Map`;
+        }} else if (IS_BIAS_RANGE) {{
+            subTabEl.textContent = `📈 SPC Bias Range Chart (Bias Max - Min ｜ ${{BIAS_FORMULA_SHORT}}) & Wafer Map`;
         }} else if (IS_RANGE) {{
             subTabEl.textContent = '📈 SPC Range Chart (Max - Min) & Wafer Map';
         }} else {{
@@ -7557,8 +7697,11 @@ def render_spc_viewer_fragment(df_route, df_spc):
         if (SPECS.module) badges.push(`<span><b>Module:</b> ${{escHtml(SPECS.module)}}</span>`);
         if (SPECS.tool) badges.push(`<span><b>Tool:</b> ${{escHtml(SPECS.tool)}}</span>`);
         if (SPECS.recipe) badges.push(`<span><b>Recipe:</b> ${{escHtml(SPECS.recipe)}}</span>`);
-        if (IS_BIAS) {{
-            badges.push(`<span style="color:#7048e8;"><b>Formula:</b> (BSTSV_CVD2) - (BSTSV_ET3AEI)</span>`);
+        if (IS_BIAS_MEAN) {{
+            badges.push(`<span style="color:#7048e8;"><b>Formula:</b> ${{escHtml(BIAS_FORMULA_FULL)}}</span>`);
+        }} else if (IS_BIAS_RANGE) {{
+            badges.push(`<span style="color:#0b7285;"><b>Chart:</b> Bias Range (Max - Min，暫不設定上下限)</span>`);
+            badges.push(`<span style="color:#7048e8;"><b>Bias Formula:</b> ${{escHtml(BIAS_FORMULA_FULL)}}</span>`);
         }} else if (IS_RANGE) {{
             badges.push(`<span style="color:#6c757d;"><b>Chart:</b> Range (Max - Min，暫不設定上下限)</span>`);
         }} else {{
@@ -7640,11 +7783,16 @@ def render_spc_viewer_fragment(df_route, df_spc):
 
     function buildHoverHtml(r, prefixTool) {{
         const head = prefixTool ? `<b>[${{escHtml(prefixTool)}}]</b> ${{escHtml(r.wafer_id)}}` : `Wafer: ${{escHtml(r.wafer_id)}}<br>前站機台: ${{escHtml(r.prev_tool || '—')}}`;
-        if (IS_BIAS) {{
+        if (IS_ANY_BIAS) {{
+            const minS = r.minuend_short || BIAS_MIN_SHORT;
+            const subS = r.subtrahend_short || BIAS_SUB_SHORT;
+            const biasBold = IS_BIAS_MEAN ? `<b>${{fmtNum(r.avg, 2)}}</b>` : `${{fmtNum(r.avg, 2)}}`;
+            const rngBold = IS_BIAS_RANGE ? `<b>${{fmtNum(r.range_val, 2)}}</b>` : `${{fmtNum(r.range_val, 2)}}`;
             return `${{head}}<br>前站 Recipe: ${{escHtml(r.prev_recipe || '—')}}` +
-                   `<br>Bias (CVD2 - ET3AEI): <b>${{fmtNum(r.avg, 2)}}</b>` +
-                   `<br>CVD2 Avg: ${{fmtNum(r.cvd2_avg, 2)}} ｜ ET3AEI Avg: ${{fmtNum(r.et3_avg, 2)}}` +
-                   `<br>Bias Range: ${{fmtNum(r.range_val, 2)}}<br>Time: ${{escHtml(r.time_disp || 'N/A')}}`;
+                   `<br>Bias (${{escHtml(minS)}} - ${{escHtml(subS)}}): ${{biasBold}}` +
+                   `<br>Bias Range (Max-Min): ${{rngBold}}` +
+                   `<br>${{escHtml(minS)}} Avg: ${{fmtNum(r.minuend_avg, 2)}} ｜ ${{escHtml(subS)}} Avg: ${{fmtNum(r.subtrahend_avg, 2)}}` +
+                   `<br>Time: ${{escHtml(r.time_disp || 'N/A')}}`;
         }}
         return `${{head}}<br>前站 Recipe: ${{escHtml(r.prev_recipe || '—')}}` +
                `<br>Mean (Avg): ${{fmtNum(r.avg, 2)}}<br>Range (Max-Min): ${{fmtNum(r.range_val, 2)}}` +
@@ -7660,8 +7808,8 @@ def render_spc_viewer_fragment(df_route, df_spc):
         const byTime = (modeVal === 'time');
         const byTool = (modeVal === 'tool');
 
-        const yValsAll = RECS.map(r => IS_RANGE ? r.range_val : r.avg);
-        const defaultLineCol = IS_BIAS ? '#7048e8' : (IS_RANGE ? '#0b7285' : '#0000ff');
+        const yValsAll = RECS.map(r => IS_ANY_RANGE ? r.range_val : r.avg);
+        const defaultLineCol = IS_BIAS_MEAN ? '#7048e8' : (IS_ANY_RANGE ? '#0b7285' : '#0000ff');
         const traces = [];
         const shapes = [];
         const annotations = [];
@@ -7684,7 +7832,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
                 y: yValsAll,
                 customdata: RECS.map((_, i) => i),
                 mode: 'lines+markers',
-                name: IS_BIAS ? 'Bias' : (IS_RANGE ? 'Range' : 'Mean'),
+                name: IS_BIAS_RANGE ? 'Bias Range' : (IS_BIAS_MEAN ? 'Bias' : (IS_RANGE ? 'Range' : 'Mean')),
                 line: {{ color: defaultLineCol, width: 2 }},
                 marker: {{ size: sizes, color: colors }},
                 text: RECS.map(r => buildHoverHtml(r, '')),
@@ -7717,7 +7865,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
 
                 items.forEach(it => {{
                     const xk = 'slot_' + slotCursor;
-                    const yPlot = IS_RANGE ? it.r.range_val : it.r.avg;
+                    const yPlot = IS_ANY_RANGE ? it.r.range_val : it.r.avg;
                     xKeys.push(xk);
                     tickTexts.push(it.r.wafer_id);
                     tX.push(xk);
@@ -7791,15 +7939,15 @@ def render_spc_viewer_fragment(df_route, df_spc):
             }}
         }}
 
-        const yTitleStr = IS_BIAS
-            ? 'Bias (CVD2 - ET3AEI)'
-            : (IS_RANGE ? 'Range (Max - Min)' : '量測值');
+        const yTitleStr = IS_BIAS_MEAN
+            ? `Bias (${{BIAS_FORMULA_SHORT}})`
+            : (IS_BIAS_RANGE ? 'Bias Range (Max - Min)' : (IS_RANGE ? 'Range (Max - Min)' : '量測值'));
 
         const yAxisCfg = {{
             title: {{ text: yTitleStr, standoff: 10 }},
             automargin: true,
             gridcolor: '#e9ecef',
-            zeroline: IS_BIAS,
+            zeroline: IS_BIAS_MEAN,
             zerolinecolor: '#ced4da'
         }};
         if (document.getElementById('chk_y_custom').checked) {{
@@ -7815,7 +7963,7 @@ def render_spc_viewer_fragment(df_route, df_spc):
             const mn = Math.min(...allRef);
             const mx = Math.max(...allRef);
             const pad = (mx - mn) > 0 ? (mx - mn) * 0.14 : (Math.abs(mx) * 0.15 || 10);
-            const lowerBound = (IS_RANGE && mn >= 0) ? Math.max(0, mn - pad) : (mn - pad);
+            const lowerBound = (IS_ANY_RANGE && mn >= 0) ? Math.max(0, mn - pad) : (mn - pad);
             yAxisCfg.range = [lowerBound, mx + pad];
         }}
 
@@ -8000,14 +8148,18 @@ def render_spc_viewer_fragment(df_route, df_spc):
             : (rec.prev_tool || rec.prev_recipe || '—');
 
         let rowsHtml = [];
-        if (IS_BIAS) {{
+        if (IS_ANY_BIAS) {{
+            const minNm = rec.minuend_name || BIAS_MIN_NAME;
+            const subNm = rec.subtrahend_name || BIAS_SUB_NAME;
+            const minSh = rec.minuend_short || BIAS_MIN_SHORT;
+            const subSh = rec.subtrahend_short || BIAS_SUB_SHORT;
             rowsHtml = [
                 `<tr><td>前一站製程機台 / Recipe</td><td>${{escHtml(prevProcStr)}}</td></tr>`,
                 `<tr><td>Time</td><td>${{escHtml(rec.time_disp || '—')}}</td></tr>`,
-                `<tr><td>BSTSV_CVD2 (Mean)</td><td>${{fmtNum(rec.cvd2_avg, 2)}}</td></tr>`,
-                `<tr><td>BSTSV_ET3AEI (Mean)</td><td>${{fmtNum(rec.et3_avg, 2)}}</td></tr>`,
+                `<tr><td>${{escHtml(minNm)}} (Mean)</td><td>${{fmtNum(rec.minuend_avg, 2)}}</td></tr>`,
+                `<tr><td>${{escHtml(subNm)}} (Mean)</td><td>${{fmtNum(rec.subtrahend_avg, 2)}}</td></tr>`,
                 ...ptLabels.map((nm, i) => `<tr><td>${{nm}} Bias</td><td>${{String(Math.round(pts[i] * 100) / 100)}}</td></tr>`),
-                `<tr style="font-weight:bold; color:#7048e8;"><td>Bias Avg (CVD2 - ET3AEI)</td><td>${{Number(rec.avg).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`,
+                `<tr style="font-weight:bold; color:#7048e8;"><td>Bias Avg (${{escHtml(minSh)}} - ${{escHtml(subSh)}})</td><td>${{Number(rec.avg).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`,
                 `<tr style="font-weight:bold; color:#0b7285;"><td>Bias Range (Max - Min)</td><td>${{Number(rec.range_val).toLocaleString('en-US', {{minimumFractionDigits: 2, maximumFractionDigits: 2}})}}</td></tr>`
             ];
         }} else {{
