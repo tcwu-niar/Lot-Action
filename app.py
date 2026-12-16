@@ -1836,6 +1836,130 @@ def extract_row_spc_group(row_dict):
                 return val
     return ""
 
+def _parse_first_float(raw_val):
+    """從欄位字串擷取數值 (支援逗號與常見單位前後綴)；無有效數字則回傳 None"""
+    s = str(raw_val or "").strip().replace(",", "")
+    if not s or s.lower() in ("nan", "none"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
+        if m:
+            try:
+                return float(m.group(0))
+            except ValueError:
+                return None
+    return None
+
+def is_wafer_check_row(row_dict):
+    """判定該站點是否為 Wafer Check 檢驗站點 (Step description 含 'wafer check')"""
+    if not row_dict:
+        return False
+    for k, v in row_dict.items():
+        if "description" in str(k).strip().lower():
+            return "wafer check" in str(v or "").strip().lower()
+    return False
+
+def evaluate_spc_result_value(spc_data_val, spc_group_val, target_val, ucl_val, lcl_val):
+    """
+    若 SPC data 有數值，且同時具備 SPC Group 以及 Target / UCL / LCL 規格，
+    自動判定回傳 'Pass' 或 'OOC'；若條件未齊全則回傳空字串 ''。
+    """
+    grp_s = str(spc_group_val or "").strip()
+    if not grp_s or grp_s.lower() in ("nan", "none"):
+        return ""
+    val_num = _parse_first_float(spc_data_val)
+    tgt_num = _parse_first_float(target_val)
+    ucl_num = _parse_first_float(ucl_val)
+    lcl_num = _parse_first_float(lcl_val)
+    if val_num is None or tgt_num is None or ucl_num is None or lcl_num is None:
+        return ""
+    if val_num > ucl_num or val_num < lcl_num:
+        return "OOC"
+    return "Pass"
+
+def resolve_row_spc_result(row_dict, spc_data_override=None, wafer_check_choice=None):
+    """綜合計算單一站點之 SPC Result ('Pass' / 'OOC' / 'Defect' / 原值)"""
+    if not row_dict:
+        return ""
+    fco_k = next((k for k in row_dict.keys() if "check out" in str(k).lower()), "Check out Time")
+    fco_u = str(row_dict.get(fco_k, "")).strip().upper()
+    if fco_u == "SKIP":
+        return ""
+
+    spc_k = next((k for k in row_dict.keys() if str(k).strip().lower() == "spc data"), "SPC data")
+    tgt_k = next((k for k in row_dict.keys() if str(k).strip().lower() == "target"), "Target")
+    ucl_k = next((k for k in row_dict.keys() if str(k).strip().lower() == "ucl"), "UCL")
+    lcl_k = next((k for k in row_dict.keys() if str(k).strip().lower() == "lcl"), "LCL")
+    res_k = next((k for k in row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
+
+    eff_spc_data = row_dict.get(spc_k, "") if spc_data_override is None else spc_data_override
+    spc_grp = extract_row_spc_group(row_dict)
+    auto_spc_res = evaluate_spc_result_value(
+        eff_spc_data,
+        spc_grp,
+        row_dict.get(tgt_k, ""),
+        row_dict.get(ucl_k, ""),
+        row_dict.get(lcl_k, ""),
+    )
+    if auto_spc_res:
+        return auto_spc_res
+
+    if wafer_check_choice in ("Pass", "Defect"):
+        return wafer_check_choice
+
+    existing_res = str(row_dict.get(res_k, "")).strip()
+    ex_u = existing_res.upper()
+    if ex_u == "PASS":
+        return "Pass"
+    if ex_u == "OOC":
+        return "OOC"
+    if ex_u == "DEFECT":
+        return "Defect"
+    return existing_res
+
+def enrich_route_df_spc_results(df_in):
+    """於顯示母表前自動對符合條件的站點填入即時計算之 SPC Result (Pass / OOC)，並統一大小寫顯示"""
+    if df_in is None or df_in.empty:
+        return df_in
+    df_out = df_in.copy()
+    res_col = next((c for c in df_out.columns if str(c).strip().lower() in ("spc result", "spc_result")), None)
+    if not res_col:
+        df_out["SPC Result"] = ""
+        res_col = "SPC Result"
+    for idx in df_out.index:
+        r_dict = df_out.loc[idx].to_dict()
+        computed = resolve_row_spc_result(r_dict)
+        if computed != str(df_out.at[idx, res_col]).strip():
+            df_out.at[idx, res_col] = computed
+    return df_out
+
+def make_route_row_styler(wip_row_idx, has_scrap, wip_is_hold, spc_res_col_name="SPC Result"):
+    """同時標示當站 WIP 列底色，並將 SPC Result 欄位中的 Pass 標為綠字粗體、OOC 與 Defect 標為紅字粗體"""
+    def _style_fn(row):
+        is_wip = (row.name == wip_row_idx and not has_scrap)
+        base_css = ""
+        if is_wip:
+            if wip_is_hold:
+                base_css = "background-color: #fff3cd; color: #856404; font-weight: bold;"
+            else:
+                base_css = "background-color: #d4edda; color: #155724; font-weight: bold;"
+        out_styles = []
+        for col_n in row.index:
+            cell_css = base_css
+            if str(col_n).strip().lower() in ("spc result", "spc_result"):
+                val_u = str(row[col_n] or "").strip().upper()
+                if val_u == "PASS":
+                    bg_part = "background-color: #fff3cd;" if (is_wip and wip_is_hold) else ("background-color: #d4edda;" if is_wip else "")
+                    cell_css = f"{bg_part} color: #198754; font-weight: bold;"
+                elif val_u in ("OOC", "DEFECT"):
+                    bg_part = "background-color: #fff3cd;" if (is_wip and wip_is_hold) else ("background-color: #ffe3e3;" if not is_wip else "background-color: #f8d7da;")
+                    cell_css = f"{bg_part} color: #dc3545; font-weight: bold;"
+            out_styles.append(cell_css)
+        return out_styles
+    return _style_fn
+
 def lookup_existing_spc_5pts(spc_group, wafer_id):
     if not spc_group or not wafer_id:
         return ("", "", "", "", "")
@@ -2038,6 +2162,23 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     spc_data = st.text_input("**Data**")
     spc_group_ongoing = extract_row_spc_group(target_row_dict)
     spc_5pts_ongoing = render_spc_5pt_expander(spc_group_ongoing, tw_id, safe_ts_no, "og_spc", "**Data**")
+
+    is_wc_ongoing = is_wafer_check_row(target_row_dict)
+    wc_result_ongoing = None
+    if is_wc_ongoing:
+        spc_res_k_og = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
+        prev_wc_og = str(target_row_dict.get(spc_res_k_og, "")).strip().upper()
+        def_wc_idx_og = 1 if prev_wc_og == "DEFECT" else 0
+        st.markdown("**🔍 Wafer Check Result** *(未特別選擇將自動預設為 Pass)*")
+        wc_result_ongoing = st.radio(
+            "Wafer Check Result",
+            options=["Pass", "Defect"],
+            index=def_wc_idx_og,
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"og_wc_res_{tw_id}_{safe_ts_no}",
+        )
+
     result_image = st.file_uploader("**Result Image**", type=["png", "jpg", "jpeg"], key=f"img_{tw_id}_{safe_ts_no}")
     
     st.markdown("---")
@@ -2094,6 +2235,8 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
             "spc": spc_data, 
             "spc_group": spc_group_ongoing,
             "spc_5pts": spc_5pts_ongoing,
+            "is_wafer_check": is_wc_ongoing,
+            "wafer_check_res": wc_result_ongoing,
             "img": result_image, 
             "jump_step": jump_target, 
             "comment": comment,
@@ -2161,6 +2304,10 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                     if hn_col_hist and hn_col_hist not in final_cols:
                         final_cols.append(hn_col_hist)
                                 
+                    display_route = enrich_route_df_spc_results(display_route)
+                    spc_res_col_og = next((c for c in display_route.columns if str(c).strip().lower() in ("spc result", "spc_result")), None)
+                    if spc_res_col_og and spc_res_col_og not in final_cols:
+                        final_cols.append(spc_res_col_og)
                     display_route_show = display_route[final_cols]
                     col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片")}
                     for col_name in display_route_show.columns:
@@ -2170,14 +2317,10 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                         elif c_lower in ["step description", "recipe"]:
                             col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
-                    def highlight_wip_row(row):
-                        if row.name == wip_row_idx and not has_scrap_h:
-                            if wip_is_hold:
-                                return ['background-color: #fff3cd; color: #856404; font-weight: bold;'] * len(row)
-                            return ['background-color: #d4edda; color: #155724; font-weight: bold;'] * len(row)
-                        return [''] * len(row)
-                    
-                    styled_display_route = display_route_show.style.apply(highlight_wip_row, axis=1)
+                    styled_display_route = display_route_show.style.apply(
+                        make_route_row_styler(wip_row_idx, has_scrap_h, wip_is_hold, spc_res_col_og or "SPC Result"),
+                        axis=1,
+                    )
                     st.dataframe(styled_display_route, use_container_width=True, hide_index=True, column_config=col_cfg)
                 else:
                     st.info("No history found for this wafer.")
@@ -2215,6 +2358,22 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
 
     spc_group_hist = extract_row_spc_group(target_row_dict)
     spc_5pts_hist = render_spc_5pt_expander(spc_group_hist, tw_id, clean_step(ts_no), "hist_spc", "Update SPC Data:")
+
+    is_wc_hist = is_wafer_check_row(target_row_dict)
+    wc_result_hist = None
+    if is_wc_hist:
+        spc_res_k_h = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
+        prev_wc_h = str(target_row_dict.get(spc_res_k_h, "")).strip().upper()
+        def_wc_idx_h = 1 if prev_wc_h == "DEFECT" else 0
+        st.markdown("**🔍 Wafer Check Result** *(未特別選擇將自動預設為 Pass)*")
+        wc_result_hist = st.radio(
+            "Wafer Check Result",
+            options=["Pass", "Defect"],
+            index=def_wc_idx_h,
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"hist_wc_res_{tw_id}_{clean_step(ts_no)}",
+        )
 
     st.markdown("**Result Image**")
     result_image = st.file_uploader("Upload new image to overwrite", type=["png", "jpg", "jpeg"], key=f"hist_img_{tw_id}_{ts_no}")
@@ -2263,6 +2422,8 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "spc": spc_data,
             "spc_group": spc_group_hist,
             "spc_5pts": spc_5pts_hist,
+            "is_wafer_check": is_wc_hist,
+            "wafer_check_res": wc_result_hist,
             "hold_note": edit_hold_note,
             "hn_col_name": hn_col_key,
             "img": result_image,
@@ -2330,14 +2491,11 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
         elif c_lower in ["step description", "recipe"]:
             col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
-    def highlight_wip_row(row):
-        if row.name == wip_row_idx and not has_scrap:
-            if wip_is_hold:
-                return ['background-color: #fff3cd; color: #856404; font-weight: bold;'] * len(row)
-            return ['background-color: #d4edda; color: #155724; font-weight: bold;'] * len(row)
-        return [''] * len(row)
-
-    styled_display_route = display_route_show.style.apply(highlight_wip_row, axis=1)
+    spc_res_col_frag = next((c for c in display_route_show.columns if str(c).strip().lower() in ("spc result", "spc_result")), "SPC Result")
+    styled_display_route = display_route_show.style.apply(
+        make_route_row_styler(wip_row_idx, has_scrap, wip_is_hold, spc_res_col_frag),
+        axis=1,
+    )
 
     selected_route_row = st.dataframe(
         styled_display_route, 
@@ -7187,7 +7345,7 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         }
         table.cc-mod-sum-table {
             width: 100%;
-            min-width: 1040px;
+            min-width: 1140px;
             border-collapse: collapse;
             font-family: 'Microsoft JhengHei', 'Segoe UI', sans-serif;
             font-size: 13.5px;
@@ -7309,9 +7467,11 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
             <thead>
                 <tr>
                     <th style="width: 38px; text-align: center; padding: 8px 6px;"></th>
-                    <th style="width: 92px;">Module</th>
-                    <th style="width: 108px;">當站Wafer數</th>
-                    <th style="width: 155px;">本週停機</th>
+                    <th style="width: 86px;">Module</th>
+                    <th style="width: 102px;">當站Wafer數</th>
+                    <th style="width: 148px;">本週停機</th>
+                    <th style="width: 86px; text-align: center;">SPC OOC</th>
+                    <th style="width: 96px; text-align: center;">Defect Case</th>
                     <th class="cc-th-status">模組機台狀態</th>
                 </tr>
             </thead>
@@ -7323,6 +7483,10 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         m_nm = str(m_row["Module"])
         wip_cnt = int(m_row.get("當站Wafer數", 0))
         down_str = str(m_row.get("本週停機", "")).strip()
+        ooc_cnt = int(m_row.get("SPC OOC", 0))
+        def_cnt = int(m_row.get("Defect Case", 0))
+        ooc_details = m_row.get("_ooc_details", [])
+        def_details = m_row.get("_defect_details", [])
         is_sel = (m_nm == sel_mod_curr)
         has_active_dact = bool(m_row.get("_has_active_dact", False))
 
@@ -7337,6 +7501,25 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         else:
             down_td_cls = sel_td_cls
             down_style = sel_td_style
+
+        if ooc_cnt > 0:
+            ooc_td_cls = " class='cc-ms-down-td'"
+            ooc_bg = "#e7f1ff" if is_sel else "#fff5f5"
+            ooc_style = f"text-align:center; font-variant-numeric:tabular-nums; background-color:{ooc_bg}; color:#c92a2a; font-weight:bold;"
+        else:
+            ooc_td_cls = sel_td_cls
+            ooc_style = f"text-align:center; font-variant-numeric:tabular-nums; {sel_td_style}"
+
+        if def_cnt > 0:
+            def_td_cls = " class='cc-ms-down-td'"
+            def_bg = "#e7f1ff" if is_sel else "#fff5f5"
+            def_style = f"text-align:center; font-variant-numeric:tabular-nums; background-color:{def_bg}; color:#c92a2a; font-weight:bold;"
+        else:
+            def_td_cls = sel_td_cls
+            def_style = f"text-align:center; font-variant-numeric:tabular-nums; {sel_td_style}"
+
+        ooc_tip_attr = f" title='{html_lib.escape('SPC OOC 明細：' + '；'.join(ooc_details))}'" if ooc_details else ""
+        def_tip_attr = f" title='{html_lib.escape('Defect Case 明細：' + '；'.join(def_details))}'" if def_details else ""
 
         pills_html_list = []
         for t_pill in m_row.get("_tool_pills", []):
@@ -7370,6 +7553,8 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
             f"<td{sel_td_cls} style='{sel_td_style}'>{html_lib.escape(m_nm)}</td>"
             f"<td{sel_td_cls} style='text-align:right; font-variant-numeric:tabular-nums; {sel_td_style}'>{wip_cnt}</td>"
             f"<td{down_td_cls} style='{down_style}'>{html_lib.escape(down_str)}</td>"
+            f"<td{ooc_td_cls}{ooc_tip_attr} style='{ooc_style}'>{ooc_cnt}</td>"
+            f"<td{def_td_cls}{def_tip_attr} style='{def_style}'>{def_cnt}</td>"
             f"<td><div class='cc-pill-grid'>{''.join(pills_html_list)}</div></td>"
             f"</tr>"
         )
@@ -7390,6 +7575,26 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
             f"（點擊下方任一機台列或快速編輯按鈕，即可彈出 NotePad 視窗更新機況、停機時數、機台紀錄、Others 與 Ctrl+V 貼上截圖）</span></div>",
             unsafe_allow_html=True,
         )
+
+        active_mod_row = next((mr for mr in module_summary_rows if str(mr.get("Module")) == active_mod), None)
+        if active_mod_row:
+            act_ooc_list = active_mod_row.get("_ooc_details", [])
+            act_def_list = active_mod_row.get("_defect_details", [])
+            if act_ooc_list or act_def_list:
+                case_alert_lines = []
+                if act_ooc_list:
+                    items_ooc_html = "、".join(f"<code>{html_lib.escape(x)}</code>" for x in act_ooc_list)
+                    case_alert_lines.append(f"<div>🔴 <b>SPC OOC ({len(act_ooc_list)} 件)：</b>{items_ooc_html}</div>")
+                if act_def_list:
+                    items_def_html = "、".join(f"<code>{html_lib.escape(x)}</code>" for x in act_def_list)
+                    case_alert_lines.append(f"<div>🟠 <b>Defect Case ({len(act_def_list)} 件)：</b>{items_def_html}</div>")
+                st.markdown(
+                    "<div style='background:#fff5f5; border-left:4px solid #dc3545; border-radius:6px; "
+                    "padding:8px 14px; margin-bottom:10px; font-size:13px; line-height:1.7; color:#212529;'>"
+                    + "".join(case_alert_lines)
+                    + "</div>",
+                    unsafe_allow_html=True,
+                )
 
         sub_tools = tool_detail_map.get(active_mod, [])
 
@@ -9225,6 +9430,42 @@ with all_tabs[0]:
                 local_col_updates["備註"] = new_spc_val
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=備註&new_value={requests.utils.quote(new_spc_val)}")
 
+        # 自動計算 SPC Result (Pass / OOC) 或寫入 Wafer Check 判定結果 (Pass / Defect，未選預設 Pass)
+        spc_res_col_og_save = next(
+            (k for k in pa["orig_row"].keys() if str(k).strip().lower() in ("spc result", "spc_result")),
+            "SPC Result" if "SPC Result" in pa["orig_row"] else None,
+        )
+        eff_spc_for_eval_og = new_spc_val if new_spc_val else str(pa["orig_row"].get("SPC data", "")).strip()
+        tgt_k_og = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "target"), "Target")
+        ucl_k_og = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "ucl"), "UCL")
+        lcl_k_og = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "lcl"), "LCL")
+        auto_spc_res_og = evaluate_spc_result_value(
+            eff_spc_for_eval_og,
+            spc_grp_pa,
+            pa["orig_row"].get(tgt_k_og, ""),
+            pa["orig_row"].get(ucl_k_og, ""),
+            pa["orig_row"].get(lcl_k_og, ""),
+        )
+        new_spc_res_og = ""
+        if auto_spc_res_og:
+            new_spc_res_og = auto_spc_res_og
+        elif pa.get("is_wafer_check") and pa["name"] in ("Check out", "Key in data", "Hold", "Scrap"):
+            wc_pick_og = str(pa.get("wafer_check_res") or "Pass").strip()
+            if pa["name"] in ("Hold", "Scrap") and wc_pick_og != "Defect":
+                orig_res_prev = str(pa["orig_row"].get(spc_res_col_og_save or "SPC Result", "")).strip()
+                new_spc_res_og = orig_res_prev if orig_res_prev else "Pass"
+            else:
+                new_spc_res_og = "Defect" if wc_pick_og.upper() == "DEFECT" else "Pass"
+
+        if spc_res_col_og_save and new_spc_res_og:
+            orig_spc_res_v = str(pa["orig_row"].get(spc_res_col_og_save, "")).strip()
+            if new_spc_res_og != orig_spc_res_v:
+                local_col_updates[spc_res_col_og_save] = new_spc_res_og
+                urls_to_send.append(
+                    f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}"
+                    f"&column_name={requests.utils.quote(spc_res_col_og_save)}&new_value={requests.utils.quote(new_spc_res_og)}"
+                )
+
         enc_time = requests.utils.quote(now_str)
         raw_comment_str = str(pa.get("comment", "")).strip()
         enc_comment = requests.utils.quote(raw_comment_str)
@@ -9511,6 +9752,40 @@ with all_tabs[1]:
                     safe_val = new_spc if new_spc != "" else " "
                     urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(col_name)}&new_value={requests.utils.quote(safe_val)}")
 
+        # 歷史資料編輯時同步重新評估 SPC Result (Pass / OOC) 或更新 Wafer Check 判定 (Pass / Defect)
+        spc_res_col_h_save = next(
+            (k for k in pa["orig_row"].keys() if str(k).strip().lower() in ("spc result", "spc_result")),
+            "SPC Result" if "SPC Result" in pa["orig_row"] else None,
+        )
+        if spc_res_col_h_save:
+            tgt_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "target"), "Target")
+            ucl_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "ucl"), "UCL")
+            lcl_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "lcl"), "LCL")
+            auto_spc_res_h = evaluate_spc_result_value(
+                new_spc,
+                spc_grp_h,
+                pa["orig_row"].get(tgt_k_h, ""),
+                pa["orig_row"].get(ucl_k_h, ""),
+                pa["orig_row"].get(lcl_k_h, ""),
+            )
+            orig_spc_res_h = str(pa["orig_row"].get(spc_res_col_h_save, "")).strip()
+            desired_spc_res_h = orig_spc_res_h
+            if auto_spc_res_h:
+                desired_spc_res_h = auto_spc_res_h
+            elif spc_grp_h and not new_spc and orig_spc_res_h.upper() in ("PASS", "OOC"):
+                desired_spc_res_h = ""
+            elif pa.get("is_wafer_check"):
+                wc_pick_h = str(pa.get("wafer_check_res") or "Pass").strip()
+                desired_spc_res_h = "Defect" if wc_pick_h.upper() == "DEFECT" else "Pass"
+
+            if desired_spc_res_h != orig_spc_res_h:
+                local_col_updates[spc_res_col_h_save] = desired_spc_res_h
+                safe_res_v = desired_spc_res_h if desired_spc_res_h != "" else " "
+                urls_to_send.append(
+                    f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}"
+                    f"&column_name={requests.utils.quote(spc_res_col_h_save)}&new_value={requests.utils.quote(safe_res_v)}"
+                )
+
         fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"], "Check out Time": pa.get("fco", "")}
         if pa.get("hn_col_name") in pa["orig_row"]:
             fields[pa["hn_col_name"]] = pa.get("hold_note", "")
@@ -9612,6 +9887,7 @@ with all_tabs[1]:
             step_col_hist = next((c for c in display_route.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
             if step_col_hist in display_route.columns:
                 display_route[step_col_hist] = display_route[step_col_hist].apply(clean_step)
+            display_route = enrich_route_df_spc_results(display_route)
 
             original_display_route = display_route.copy()
 
@@ -11171,6 +11447,10 @@ with all_tabs[6]:
             pass
 
     module_wip_counts = {m: 0 for m in CASE_CENTER_MODULES}
+    module_ooc_counts = {m: 0 for m in CASE_CENTER_MODULES}
+    module_defect_counts = {m: 0 for m in CASE_CENTER_MODULES}
+    module_ooc_details = {m: [] for m in CASE_CENTER_MODULES}
+    module_defect_details = {m: [] for m in CASE_CENTER_MODULES}
     tool_wip_counts = {}
     tool_wip_wafers_map = {}
     for m, tid, _ in CASE_CENTER_TOOLS:
@@ -11185,6 +11465,12 @@ with all_tabs[6]:
         t_col = next((c for c in df_route_cc.columns if "tool" in str(c).lower()), "Process Tool")
         f_col = next((c for c in df_route_cc.columns if "check out" in str(c).lower()), "Check out Time")
         d_col = next((c for c in df_route_cc.columns if "description" in str(c).lower()), "Step description")
+        spc_d_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "spc data"), "")
+        spc_g_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ("spc group", "spc_group")), "")
+        tgt_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "target"), "")
+        ucl_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "ucl"), "")
+        lcl_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "lcl"), "")
+        spc_r_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ("spc result", "spc_result")), "")
 
         if w_col in df_route_cc.columns:
             w_list_cc = df_route_cc[w_col].tolist()
@@ -11193,6 +11479,39 @@ with all_tabs[6]:
             t_list_cc = df_route_cc[t_col].tolist() if t_col in df_route_cc.columns else [""] * len(w_list_cc)
             s_list_cc = df_route_cc[s_col].tolist() if s_col in df_route_cc.columns else [""] * len(w_list_cc)
             d_list_cc = df_route_cc[d_col].tolist() if d_col in df_route_cc.columns else [""] * len(w_list_cc)
+            spc_d_list = df_route_cc[spc_d_col].tolist() if spc_d_col and spc_d_col in df_route_cc.columns else [""] * len(w_list_cc)
+            spc_g_list = df_route_cc[spc_g_col].tolist() if spc_g_col and spc_g_col in df_route_cc.columns else [""] * len(w_list_cc)
+            tgt_list_cc = df_route_cc[tgt_c_cc].tolist() if tgt_c_cc and tgt_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+            ucl_list_cc = df_route_cc[ucl_c_cc].tolist() if ucl_c_cc and ucl_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+            lcl_list_cc = df_route_cc[lcl_c_cc].tolist() if lcl_c_cc and lcl_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+            spc_r_list = df_route_cc[spc_r_col].tolist() if spc_r_col and spc_r_col in df_route_cc.columns else [""] * len(w_list_cc)
+
+            def _resolve_case_module(wafer_idxs, pos_in_wafer):
+                """若異常發生於製程站點直接歸入該 Module；若發生於 ME 量測/檢驗站點則自動回溯前一個非量測、非 SKIP 製程站點之 Module"""
+                row_i = wafer_idxs[pos_in_wafer]
+                c_mod = mod_norm_lookup.get(str(m_list_cc[row_i]).strip().upper(), "")
+                if c_mod and c_mod != "ME":
+                    return c_mod
+                c_tool = _match_route_tool_to_canonical(str(t_list_cc[row_i]).strip())
+                if not c_mod and c_tool:
+                    for cm_cand, ctid_cand, _ in CASE_CENTER_TOOLS:
+                        if ctid_cand.upper() == c_tool.upper() and cm_cand != "ME":
+                            return cm_cand
+                for back_p in range(pos_in_wafer - 1, -1, -1):
+                    bi = wafer_idxs[back_p]
+                    if f_list_cc[bi] == "SKIP":
+                        continue
+                    bm_raw = str(m_list_cc[bi]).strip()
+                    bt_canon = _match_route_tool_to_canonical(str(t_list_cc[bi]).strip())
+                    if is_me_measurement_step(bm_raw, bt_canon):
+                        continue
+                    bm_norm = mod_norm_lookup.get(bm_raw.upper(), "")
+                    if bm_norm and bm_norm != "ME":
+                        return bm_norm
+                    for cm_cand, ctid_cand, _ in CASE_CENTER_TOOLS:
+                        if ctid_cand.upper() == bt_canon.upper() and cm_cand != "ME":
+                            return cm_cand
+                return c_mod or "ME"
 
             wafer_buckets = {}
             for idx_cc, wid_raw in enumerate(w_list_cc):
@@ -11201,6 +11520,37 @@ with all_tabs[6]:
                     wafer_buckets.setdefault(wid_s, []).append(idx_cc)
 
             for wid_s, idxs in wafer_buckets.items():
+                # 統計此晶圓各站點之 SPC OOC 與 Wafer Check Defect Case (忽略 SKIP 站點)
+                for pos_i, r_idx in enumerate(idxs):
+                    if f_list_cc[r_idx] == "SKIP":
+                        continue
+                    auto_ev = evaluate_spc_result_value(
+                        spc_d_list[r_idx],
+                        spc_g_list[r_idx],
+                        tgt_list_cc[r_idx],
+                        ucl_list_cc[r_idx],
+                        lcl_list_cc[r_idx],
+                    )
+                    saved_res_u = str(spc_r_list[r_idx] or "").strip().upper()
+                    eff_res_u = auto_ev.upper() if auto_ev else saved_res_u
+                    if eff_res_u == "OOC":
+                        attr_mod = _resolve_case_module(idxs, pos_i)
+                        if attr_mod in module_ooc_counts:
+                            module_ooc_counts[attr_mod] += 1
+                            st_lbl = clean_step(s_list_cc[r_idx])
+                            grp_lbl = str(spc_g_list[r_idx] or "").strip()
+                            val_lbl = str(spc_d_list[r_idx] or "").strip()
+                            tag_s = f"{wid_s} S{st_lbl}" + (f" [{grp_lbl}: {val_lbl}]" if grp_lbl else "")
+                            module_ooc_details[attr_mod].append(tag_s)
+                    elif eff_res_u == "DEFECT":
+                        attr_mod = _resolve_case_module(idxs, pos_i)
+                        if attr_mod in module_defect_counts:
+                            module_defect_counts[attr_mod] += 1
+                            st_lbl = clean_step(s_list_cc[r_idx])
+                            desc_lbl = str(d_list_cc[r_idx] or "").strip()
+                            tag_d = f"{wid_s} S{st_lbl}" + (f" ({desc_lbl})" if desc_lbl else "")
+                            module_defect_details[attr_mod].append(tag_d)
+
                 if any(f_list_cc[i] == "SCRP" for i in idxs):
                     continue
                 act_i = None
@@ -11295,6 +11645,10 @@ with all_tabs[6]:
             "Module": m_name,
             "當站Wafer數": module_wip_counts.get(m_name, 0),
             "本週停機": "、".join(down_badges) if down_badges else "",
+            "SPC OOC": module_ooc_counts.get(m_name, 0),
+            "Defect Case": module_defect_counts.get(m_name, 0),
+            "_ooc_details": module_ooc_details.get(m_name, []),
+            "_defect_details": module_defect_details.get(m_name, []),
             "_has_active_dact": any(p["state"] == "DACT" for p in module_tool_pills),
             "_tool_pills": module_tool_pills,
         })
