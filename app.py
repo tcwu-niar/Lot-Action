@@ -226,9 +226,76 @@ def is_me_measurement_step(mod_val, canon_tool_val):
         return True
     return str(canon_tool_val or "").strip().upper() in ME_TOOLS_UPPER_SET
 
+def is_abnormal_case_db_key(raw_tid):
+    """判斷 case_center 儲存鍵值是否為 SPC OOC Case 或 Defect Case 追蹤紀錄"""
+    s = str(raw_tid or "").strip().upper()
+    return s.startswith("CASE_OOC::") or s.startswith("CASE_DEF::")
+
+def make_abnormal_case_db_key(case_kind, wafer_id, step_no):
+    """產生 SPC OOC Case / Defect Case 在雲端 case_center 表中的唯一儲存鍵值"""
+    prefix = "CASE_OOC" if str(case_kind).strip().upper() == "OOC" else "CASE_DEF"
+    return f"{prefix}::{str(wafer_id).strip().upper()}::{clean_step(step_no)}"
+
+def normalize_case_track_status(raw_status):
+    s_u = str(raw_status or "").strip().upper()
+    if s_u == "ONGOING":
+        return "Ongoing"
+    if s_u in ("CLOSE", "CLOSED"):
+        return "Close"
+    return "Open"
+
+def pack_abnormal_case_record(case_status, feedback_text, defect_type=""):
+    """將 Case Status (Open/Ongoing/Close)、Defect Type 與 Feedback 圖文一併封裝入紀錄欄位，免改 GAS 即可永久保存"""
+    st_clean = normalize_case_track_status(case_status)
+    dt_clean = re.sub(r"[\[\]\r\n]", " ", str(defect_type or "").strip()).strip()
+    fb_clean = str(feedback_text or "")
+    while True:
+        m1 = re.match(r"^\s*\[CSTATE:[^\]]*\]\s*", fb_clean, flags=re.IGNORECASE)
+        if m1:
+            fb_clean = fb_clean[m1.end():]
+            continue
+        m2 = re.match(r"^\s*\[DTYPE:[^\]]*\]\s*", fb_clean, flags=re.IGNORECASE)
+        if m2:
+            fb_clean = fb_clean[m2.end():]
+            continue
+        break
+    fb_clean = fb_clean.strip()
+    hdr = f"[CSTATE:{st_clean}]" + (f"[DTYPE:{dt_clean}]" if dt_clean else "")
+    return f"{hdr}\n{fb_clean}" if fb_clean else hdr
+
+def unpack_abnormal_case_record(raw_record, explicit_status="", explicit_others=""):
+    """從雲端紀錄解析 Case Status (Open/Ongoing/Close)、Defect Type 與乾淨的 Feedback 文字/貼圖"""
+    rec = str(raw_record or "")
+    c_status = ""
+    exp_u = str(explicit_status or "").strip().upper()
+    if exp_u in ("OPEN", "ONGOING", "CLOSE", "CLOSED"):
+        c_status = normalize_case_track_status(exp_u)
+    d_type = str(explicit_others or "").strip()
+
+    while True:
+        m_st = re.match(r"^\s*\[CSTATE:([^\]]*)\]\s*", rec, flags=re.IGNORECASE)
+        if m_st:
+            if not c_status:
+                c_status = normalize_case_track_status(m_st.group(1))
+            rec = rec[m_st.end():]
+            continue
+        m_dt = re.match(r"^\s*\[DTYPE:([^\]]*)\]\s*", rec, flags=re.IGNORECASE)
+        if m_dt:
+            if not d_type:
+                d_type = m_dt.group(1).strip()
+            rec = rec[m_dt.end():]
+            continue
+        break
+
+    if not c_status:
+        c_status = "Open"
+    return c_status, d_type, rec.strip()
+
 def get_case_tool_db_key(tid, tname=""):
     """為共用機台編號之雙腔體設備 (如 SE-003 Sputter-Ti/Al 與 Sputter-Cu) 產生獨立雲端儲存鍵值，免改 GAS 即可分開紀錄"""
     tid_s = str(tid).strip()
+    if is_abnormal_case_db_key(tid_s):
+        return tid_s.upper()
     tid_u = tid_s.upper()
     tname_u = str(tname).strip().upper()
     if tid_u == "SE-003-CU" or (tid_u == "SE-003" and "CU" in tname_u and "TI" not in tname_u):
@@ -643,6 +710,9 @@ if "last_uploaded_file_sig" not in st.session_state:
 
 if "case_selected_module" not in st.session_state:
     st.session_state.case_selected_module = "LIT"
+
+if "case_center_view_mode" not in st.session_state:
+    st.session_state.case_center_view_mode = "機況"
 
 if "case_tool_table_ver" not in st.session_state:
     st.session_state.case_tool_table_ver = 0
@@ -3720,7 +3790,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         grouped_case_entries = {}
         for _, cr in df_case.iterrows():
             raw_tk = str(cr.get(tid_c, "")).strip().upper()
-            if not raw_tk:
+            if not raw_tk or is_abnormal_case_db_key(raw_tk):
                 continue
             phys_tk = map_case_db_key_to_physical_tid(raw_tk).upper()
             tname_v = str(cr.get(tname_c_col, "")).strip()
@@ -7262,9 +7332,584 @@ def _open_case_notepad_clean(mod_name, tool_id, tool_name, db_key, tool_wip_wafe
         case_db_map.get(db_key.upper(), {}),
     )
 
+def build_inline_spc_ooc_svg(spc_group_name, target_v, ucl_v, lcl_v, series_pts, focus_wid=""):
+    """為 SPC OOC Case 表格產生高解析純向量 SPC 管制圖 (含 UCL/Target/LCL 線，並將所有 OOC 點標記醒目紅點)"""
+    if not series_pts:
+        return "<span style='color:#adb5bd;'>尚無 SPC 圖表數據</span>"
+
+    # 若點數超過 18 點，保留包含目前 focus_wid 的最近區段以維持圖面清晰
+    max_pts = 18
+    pts = list(series_pts)
+    if len(pts) > max_pts:
+        f_idx = next(
+            (i for i, p in enumerate(pts) if str(p.get("wafer_id", "")).strip().upper() == str(focus_wid).strip().upper()),
+            len(pts) - 1,
+        )
+        start_i = max(0, min(len(pts) - max_pts, f_idx - max_pts + 4))
+        pts = pts[start_i : start_i + max_pts]
+
+    vals = [float(p["avg"]) for p in pts]
+    ref_vals = [float(v) for v in (target_v, ucl_v, lcl_v) if v is not None]
+    all_y = vals + ref_vals
+    y_min_raw, y_max_raw = min(all_y), max(all_y)
+    span_y = y_max_raw - y_min_raw
+    pad_y = span_y * 0.18 if span_y > 1e-9 else (abs(y_max_raw) * 0.15 or 5.0)
+    y_lo = y_min_raw - pad_y
+    y_hi = y_max_raw + pad_y
+    if y_hi <= y_lo:
+        y_hi = y_lo + 10.0
+
+    w_svg, h_svg = 390.0, 178.0
+    pl, pr, pt_pad, pb = 46.0, 48.0, 18.0, 32.0
+    pw = w_svg - pl - pr
+    ph = h_svg - pt_pad - pb
+
+    def _ty(v):
+        return pt_pad + (1.0 - (float(v) - y_lo) / (y_hi - y_lo)) * ph
+
+    n_p = len(pts)
+    def _tx(idx):
+        if n_p <= 1:
+            return pl + pw / 2.0
+        return pl + (idx / float(n_p - 1)) * pw
+
+    def _fmt_num(v):
+        fv = float(v)
+        if abs(fv) >= 1000 and abs(fv - round(fv)) < 1e-3:
+            return f"{int(round(fv))}"
+        return f"{fv:.2f}".rstrip("0").rstrip(".")
+
+    svg = [
+        f"<svg viewBox='0 0 {w_svg:.0f} {h_svg:.0f}' style='width:100%; max-width:410px; height:auto; display:block; "
+        f"background:#ffffff; border:1px solid #e9ecef; border-radius:6px;'>",
+        f"<rect x='{pl:.1f}' y='{pt_pad:.1f}' width='{pw:.1f}' height='{ph:.1f}' fill='#fcfcfd' stroke='#eef0f2' stroke-width='1'/>",
+    ]
+
+    # Y 軸格線與刻度
+    for step_i in range(4):
+        yv = y_lo + (step_i / 3.0) * (y_hi - y_lo)
+        py = _ty(yv)
+        svg.append(f"<line x1='{pl:.1f}' y1='{py:.1f}' x2='{pl+pw:.1f}' y2='{py:.1f}' stroke='#f1f3f5' stroke-width='1'/>")
+        svg.append(
+            f"<text x='{pl-5:.1f}' y='{py+3:.1f}' text-anchor='end' font-size='9.5' fill='#868e96' font-family='sans-serif'>"
+            f"{html_lib.escape(_fmt_num(yv))}</text>"
+        )
+
+    # UCL / Target / LCL 規格線
+    if ucl_v is not None:
+        yu = _ty(ucl_v)
+        svg.append(f"<line x1='{pl:.1f}' y1='{yu:.1f}' x2='{pl+pw:.1f}' y2='{yu:.1f}' stroke='#dc3545' stroke-width='1.3' stroke-dasharray='4,3'/>")
+        svg.append(
+            f"<text x='{pl+pw+3:.1f}' y='{yu+3:.1f}' text-anchor='start' font-size='9' font-weight='bold' fill='#dc3545' font-family='sans-serif'>"
+            f"UCL</text>"
+        )
+    if target_v is not None:
+        yt = _ty(target_v)
+        svg.append(f"<line x1='{pl:.1f}' y1='{yt:.1f}' x2='{pl+pw:.1f}' y2='{yt:.1f}' stroke='#198754' stroke-width='1.2'/>")
+        svg.append(
+            f"<text x='{pl+pw+3:.1f}' y='{yt+3:.1f}' text-anchor='start' font-size='9' font-weight='bold' fill='#198754' font-family='sans-serif'>"
+            f"TGT</text>"
+        )
+    if lcl_v is not None:
+        yl = _ty(lcl_v)
+        svg.append(f"<line x1='{pl:.1f}' y1='{yl:.1f}' x2='{pl+pw:.1f}' y2='{yl:.1f}' stroke='#dc3545' stroke-width='1.3' stroke-dasharray='4,3'/>")
+        svg.append(
+            f"<text x='{pl+pw+3:.1f}' y='{yl+3:.1f}' text-anchor='start' font-size='9' font-weight='bold' fill='#dc3545' font-family='sans-serif'>"
+            f"LCL</text>"
+        )
+
+    # 折線軌跡
+    if n_p >= 2:
+        poly_pts = " ".join(f"{_tx(i):.1f},{_ty(p['avg']):.1f}" for i, p in enumerate(pts))
+        svg.append(f"<polyline points='{poly_pts}' fill='none' stroke='#0d6efd' stroke-width='1.6'/>")
+
+    # 資料點 (OOC 標記紅點，正常點標記藍點) 與 X 軸重點標籤
+    focus_u = str(focus_wid or "").strip().upper()
+    last_x_lbl_px = -999.0
+    for idx_p, pt in enumerate(pts):
+        px = _tx(idx_p)
+        val_p = float(pt["avg"])
+        py = _ty(val_p)
+        wid_p = str(pt.get("wafer_id", "")).strip()
+        tm_p = str(pt.get("time", "")).strip()
+        is_ooc_pt = (ucl_v is not None and val_p > float(ucl_v)) or (lcl_v is not None and val_p < float(lcl_v))
+        is_focus_pt = (wid_p.upper() == focus_u)
+
+        tip_s = f"{wid_p} ｜ Val: {_fmt_num(val_p)} ({'OOC' if is_ooc_pt else 'Pass'})" + (f" ｜ {tm_p}" if tm_p else "")
+        if is_ooc_pt:
+            if is_focus_pt:
+                svg.append(f"<circle cx='{px:.1f}' cy='{py:.1f}' r='7.8' fill='#dc3545' fill-opacity='0.18' stroke='#dc3545' stroke-width='1.2'/>")
+            svg.append(
+                f"<g><title>{html_lib.escape(tip_s)}</title>"
+                f"<circle cx='{px:.1f}' cy='{py:.1f}' r='4.8' fill='#dc3545' stroke='#ffffff' stroke-width='1.3'/></g>"
+            )
+            if is_focus_pt or n_p <= 6:
+                lbl_y_off = py - 8.0 if py > pt_pad + 18.0 else py + 15.0
+                svg.append(
+                    f"<text x='{px:.1f}' y='{lbl_y_off:.1f}' text-anchor='middle' font-size='9.5' font-weight='bold' "
+                    f"fill='#c92a2a' font-family='sans-serif'>{html_lib.escape(_fmt_num(val_p))}</text>"
+                )
+        else:
+            svg.append(
+                f"<g><title>{html_lib.escape(tip_s)}</title>"
+                f"<circle cx='{px:.1f}' cy='{py:.1f}' r='3.5' fill='#0d6efd' stroke='#ffffff' stroke-width='1.1'/></g>"
+            )
+
+        # X 軸 Wafer ID 標籤 (確保 focus 點、首尾點與適當間距點清晰不重疊)
+        should_lbl = is_focus_pt or idx_p == 0 or idx_p == n_p - 1 or (px - last_x_lbl_px >= 62.0)
+        if should_lbl and (is_focus_pt or px - last_x_lbl_px >= 42.0):
+            short_w = wid_p[-9:] if len(wid_p) > 9 else wid_p
+            x_col = "#c92a2a" if is_ooc_pt else "#495057"
+            x_fw = "bold" if (is_focus_pt or is_ooc_pt) else "normal"
+            svg.append(
+                f"<text x='{px:.1f}' y='{h_svg-10:.1f}' text-anchor='middle' font-size='9' font-weight='{x_fw}' "
+                f"fill='{x_col}' font-family='sans-serif'>{html_lib.escape(short_w)}</text>"
+            )
+            last_x_lbl_px = px
+
+    svg.append("</svg>")
+    return "".join(svg)
+
+@make_auto_dismiss_dialog("📝 Case Feedback & Status 編輯視窗", width="large")
+def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
+    case_kind = str(case_item.get("case_kind", "OOC")).upper()
+    db_key = str(case_item["db_key"])
+    mod_name = str(case_item["Module"])
+    tool_id = str(case_item["Tool ID"])
+    tool_name = str(case_item["Tool Name"])
+    wid_s = str(case_item.get("wafer_id", ""))
+    step_s = str(case_item.get("step", ""))
+    desc_s = str(case_item.get("step_desc", ""))
+
+    kind_badge = "SPC OOC Case" if case_kind == "OOC" else "Defect Case"
+    icon_hdr = "📉" if case_kind == "OOC" else "🔍"
+    st.markdown(
+        f"<div style='font-size: 18px; font-weight: bold; color: #0d6efd; margin-bottom: 4px;'>"
+        f"{icon_hdr} [{html_lib.escape(mod_name)}] {html_lib.escape(tool_id)} — {html_lib.escape(tool_name)} ｜ {kind_badge}"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    upd_time = str(curr_saved_info.get("updated_at", "")).strip()
+    if upd_time:
+        st.caption(f"🕒 最後更新時間：{upd_time}")
+
+    if case_kind == "OOC":
+        grp_s = str(case_item.get("spc_group", ""))
+        val_s = str(case_item.get("spc_val", ""))
+        tgt_s = str(case_item.get("target_str", ""))
+        ucl_s = str(case_item.get("ucl_str", ""))
+        lcl_s = str(case_item.get("lcl_str", ""))
+        st.error(
+            f"📍 **異常站點：** `{wid_s}` — Step `{step_s}` ({desc_s}) ｜ "
+            f"**SPC Group：** `{grp_s}` ｜ **實測值：** `{val_s}` *(Target: {tgt_s} / UCL: {ucl_s} / LCL: {lcl_s})*"
+        )
+    else:
+        cp_s = str(case_item.get("check_point", "")).strip()
+        cp_part = f" ｜ **Check Point：** `{cp_s}`" if cp_s else ""
+        st.warning(f"📍 **檢驗異常站點：** `{wid_s}` — Step `{step_s}` ({desc_s}){cp_part}")
+
+    st.markdown("---")
+    status_opts = ["Open", "Ongoing", "Close"]
+    default_st = normalize_case_track_status(curr_saved_info.get("status", case_item.get("Status", "Open")))
+
+    if case_kind == "DEF":
+        c_st, c_dt = st.columns([1.2, 2.2], vertical_alignment="center")
+        with c_st:
+            picked_status = st.selectbox(
+                "🚦 Case Status",
+                options=status_opts,
+                index=status_opts.index(default_st),
+                key=f"abn_st_sel_{db_key}",
+            )
+        default_dtype = str(curr_saved_info.get("defect_type", "") or case_item.get("Defect Type", "")).strip()
+        with c_dt:
+            picked_dtype = st.text_input(
+                "🏷️ Defect Type (缺陷類型)",
+                value=default_dtype,
+                placeholder="例如：Chipping / Residue / Particle / Scratch / Bump Peeling...",
+                key=f"abn_dtype_in_{db_key}",
+            )
+    else:
+        picked_status = st.selectbox(
+            "🚦 Case Status",
+            options=status_opts,
+            index=status_opts.index(default_st),
+            key=f"abn_st_sel_{db_key}",
+        )
+        picked_dtype = ""
+
+    st.markdown("**📋 Feedback NotePad（Enter 換行即獨立成行；可直接按 `Ctrl+V` 貼上分析截圖，或反白文字套用顏色粗體）**")
+    fb_key = f"abn_fb_txt_{db_key}"
+    if fb_key not in st.session_state:
+        st.session_state[fb_key] = str(curr_saved_info.get("feedback", case_item.get("_raw_feedback", ""))).strip()
+
+    components.html(
+        r"""
+        <div id="cc_toolbar" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-family:'Microsoft JhengHei',sans-serif; padding:2px 0; user-select:none;">
+            <span style="font-size:12.5px; color:#495057; font-weight:bold;">標示樣式：</span>
+            <button type="button" data-open="**" data-close="**" data-sample="粗體文字" style="cursor:pointer; padding:4px 11px; border:1px solid #adb5bd; border-radius:5px; background:#f8f9fa; color:#212529; font-weight:900; font-size:13px;">B 粗體</button>
+            <button type="button" data-open="[red]" data-close="[/red]" data-sample="紅字重點" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#fff5f5; color:#d93025; font-weight:bold; font-size:13px;">🔴 紅字</button>
+            <button type="button" data-open="[blue]" data-close="[/blue]" data-sample="藍字進度" style="cursor:pointer; padding:4px 10px; border:1px solid #b6d4fe; border-radius:5px; background:#e7f1ff; color:#0d6efd; font-weight:bold; font-size:13px;">🔵 藍字</button>
+            <button type="button" data-open="[green]" data-close="[/green]" data-sample="綠字復歸" style="cursor:pointer; padding:4px 10px; border:1px solid #badbcc; border-radius:5px; background:#d1e7dd; color:#198754; font-weight:bold; font-size:13px;">🟢 綠字</button>
+            <button type="button" data-open="[orange]" data-close="[/orange]" data-sample="橘字注意" style="cursor:pointer; padding:4px 10px; border:1px solid #ffe69c; border-radius:5px; background:#fff3cd; color:#e65100; font-weight:bold; font-size:13px;">🟠 橘字</button>
+            <button type="button" data-open="[purple]" data-close="[/purple]" data-sample="紫字標記" style="cursor:pointer; padding:4px 10px; border:1px solid #e2d9f3; border-radius:5px; background:#f3f0ff; color:#8e24aa; font-weight:bold; font-size:13px;">🟣 紫字</button>
+            <button type="button" data-open="[bg-yellow]" data-close="[/bg-yellow]" data-sample="黃底高亮" style="cursor:pointer; padding:4px 10px; border:1px solid #ffecb5; border-radius:5px; background:#fff3cd; color:#664d03; font-weight:bold; font-size:13px;">🟨 黃底</button>
+            <button type="button" data-open="[bg-red]" data-close="[/bg-red]" data-sample="紅底警示" style="cursor:pointer; padding:4px 10px; border:1px solid #f5c2c7; border-radius:5px; background:#ffe3e3; color:#c92a2a; font-weight:bold; font-size:13px;">🟥 紅底</button>
+            <button type="button" data-action="clear" style="cursor:pointer; padding:4px 10px; border:1px solid #dee2e6; border-radius:5px; background:#ffffff; color:#6c757d; font-size:12.5px;">🧹 清除選取樣式</button>
+            <button type="button" data-action="del-img" style="cursor:pointer; padding:4px 10px; border:1px solid #ffc9c9; border-radius:5px; background:#fff5f5; color:#c92a2a; font-size:12.5px; font-weight:bold;">🖼️ 移除最後貼圖</button>
+            <span id="cc_paste_status" style="font-size:12px; color:#0b7285; background:#e3fafc; border:1px solid #99e9f2; border-radius:5px; padding:4px 9px; font-weight:600;">📋 截圖後在下方 Feedback 輸入框直接按 Ctrl+V 即可貼圖</span>
+        </div>
+        <script>
+        (function() {
+            const pWin = window.parent;
+            const pDoc = pWin.document;
+            let activeTa = null;
+            let savedRange = { start: 0, end: 0 };
+            const statusBadge = document.getElementById('cc_paste_status');
+
+            function getDialogTextareas() {
+                const dlg = pDoc.querySelector('div[role="dialog"]') || pDoc.querySelector('[data-testid="stDialog"]');
+                if (dlg) return Array.from(dlg.querySelectorAll('textarea'));
+                return Array.from(pDoc.querySelectorAll('textarea'));
+            }
+            function getActiveTextarea() {
+                const tas = getDialogTextareas();
+                if (!tas.length) return null;
+                if (activeTa && tas.includes(activeTa)) return activeTa;
+                activeTa = tas[0];
+                return activeTa;
+            }
+            function recordSelFor(ta) {
+                if (!ta) return;
+                activeTa = ta;
+                if (typeof ta.selectionStart === 'number' && typeof ta.selectionEnd === 'number') {
+                    savedRange = { start: ta.selectionStart, end: ta.selectionEnd };
+                }
+            }
+            function commitToStreamlit(ta, nextVal, newStart, newEnd) {
+                ta.focus();
+                const prevVal = ta.value;
+                const proto = pWin.HTMLTextAreaElement ? pWin.HTMLTextAreaElement.prototype : HTMLTextAreaElement.prototype;
+                const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+                if (desc && desc.set) desc.set.call(ta, nextVal);
+                else ta.value = nextVal;
+                if (ta._valueTracker) ta._valueTracker.setValue(prevVal);
+                const EvInput = pWin.InputEvent || pWin.Event || Event;
+                const EvBase = pWin.Event || Event;
+                ta.dispatchEvent(new EvInput('input', { bubbles: true, cancelable: true }));
+                ta.dispatchEvent(new EvBase('change', { bubbles: true, cancelable: true }));
+                ta.setSelectionRange(newStart, newEnd);
+                savedRange = { start: newStart, end: newEnd };
+                ta.dispatchEvent(new EvBase('blur', { bubbles: true }));
+                setTimeout(() => { ta.focus(); ta.setSelectionRange(newStart, newEnd); }, 20);
+            }
+            function insertPastedImageInline(blob, ta) {
+                if (statusBadge) {
+                    statusBadge.textContent = '⏳ 正在載入剪貼簿截圖...';
+                    statusBadge.style.background = '#fff3bf';
+                    statusBadge.style.color = '#e67700';
+                }
+                const caret = (ta && typeof ta.selectionStart === 'number') ? ta.selectionStart : (ta ? (ta.value || '').length : 0);
+                const reader = new FileReader();
+                reader.onload = function(ev) {
+                    const img = new Image();
+                    img.onload = function() {
+                        const maxDim = 860;
+                        let w = img.width, h = img.height;
+                        if (w > maxDim || h > maxDim) {
+                            if (w >= h) { h = Math.round(h * (maxDim / w)); w = maxDim; }
+                            else { w = Math.round(w * (maxDim / h)); h = maxDim; }
+                        }
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w; canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        ctx.fillStyle = '#FFFFFF';
+                        ctx.fillRect(0, 0, w, h);
+                        ctx.drawImage(img, 0, 0, w, h);
+                        let quality = 0.78;
+                        let dataUrl = canvas.toDataURL('image/jpeg', quality);
+                        while (dataUrl.length > 36000 && quality > 0.40) {
+                            quality -= 0.12;
+                            dataUrl = canvas.toDataURL('image/jpeg', quality);
+                        }
+                        const curVal = ta.value || '';
+                        const pos = Math.max(0, Math.min(caret, curVal.length));
+                        const before = curVal.substring(0, pos);
+                        const after = curVal.substring(pos);
+                        const leadNl = (before.length > 0 && !before.endsWith('\n')) ? '\n' : '';
+                        const trailNl = (after.length > 0 && !after.startsWith('\n')) ? '\n' : '';
+                        const imgMarkup = leadNl + '[img]' + dataUrl + '[/img]' + trailNl;
+                        const nextVal = before + imgMarkup + after;
+                        const nextPos = before.length + imgMarkup.length;
+                        commitToStreamlit(ta, nextVal, nextPos, nextPos);
+                        if (statusBadge) {
+                            statusBadge.textContent = '✅ 截圖已貼上！(可於下方預覽區檢視，按儲存即同步雲端)';
+                            statusBadge.style.background = '#d3f9d8';
+                            statusBadge.style.color = '#2b8a3e';
+                            setTimeout(() => {
+                                statusBadge.textContent = '📋 截圖後在下方 Feedback 輸入框直接按 Ctrl+V 即可貼圖';
+                                statusBadge.style.background = '#e3fafc';
+                                statusBadge.style.color = '#0b7285';
+                            }, 3500);
+                        }
+                    };
+                    img.src = ev.target.result;
+                };
+                reader.readAsDataURL(blob);
+            }
+            function handleClipboardPasteEvent(e, taTarget) {
+                const dlg = pDoc.querySelector('div[role="dialog"]') || pDoc.querySelector('[data-testid="stDialog"]');
+                if (!dlg) return;
+                const ta = taTarget || getActiveTextarea();
+                if (!ta) return;
+                const cd = e.clipboardData || (e.originalEvent && e.originalEvent.clipboardData);
+                if (!cd || !cd.items) return;
+                for (let i = 0; i < cd.items.length; i++) {
+                    const item = cd.items[i];
+                    if (item.type && item.type.indexOf('image') !== -1) {
+                        const blob = item.getAsFile();
+                        if (blob) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            insertPastedImageInline(blob, ta);
+                            return;
+                        }
+                    }
+                }
+            }
+            function attachTrackerAndPaste() {
+                const tas = getDialogTextareas();
+                tas.forEach((ta, idx) => {
+                    if (!ta.__ccSelTracked) {
+                        ta.__ccSelTracked = true;
+                        ['keyup', 'mouseup', 'select', 'click', 'input', 'focus'].forEach(ev => {
+                            ta.addEventListener(ev, () => recordSelFor(ta));
+                        });
+                        ta.addEventListener('paste', (e) => handleClipboardPasteEvent(e, ta));
+                        if (idx === 0 && !activeTa) recordSelFor(ta);
+                    }
+                });
+            }
+            attachTrackerAndPaste();
+            setInterval(attachTrackerAndPaste, 200);
+
+            function stripMarkup(seg) {
+                let out = seg;
+                for (let k = 0; k < 4; k++) {
+                    out = out.split('**').join('');
+                    ['b', 'B', 'red', 'RED', 'blue', 'BLUE', 'green', 'GREEN', 'orange', 'ORANGE', 'purple', 'PURPLE', 'bg-yellow', 'BG-YELLOW', 'bg-red', 'BG-RED'].forEach(t => {
+                        out = out.split('[' + t + ']').join('').split('[/' + t + ']').join('');
+                    });
+                }
+                return out;
+            }
+
+            document.querySelectorAll('#cc_toolbar button').forEach(btn => {
+                btn.addEventListener('mousedown', function(e) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const ta = getActiveTextarea();
+                    if (!ta) return;
+                    const act = btn.getAttribute('data-action');
+                    const val = ta.value || '';
+                    if (act === 'del-img') {
+                        const low = val.toLowerCase();
+                        const lastOpen = low.lastIndexOf('[img]');
+                        const lastClose = low.indexOf('[/img]', lastOpen + 5);
+                        if (lastOpen !== -1 && lastClose !== -1) {
+                            let cutStart = lastOpen, cutEnd = lastClose + 6;
+                            if (cutStart > 0 && val[cutStart - 1] === '\n') cutStart -= 1;
+                            const nextVal = val.substring(0, cutStart) + val.substring(cutEnd);
+                            commitToStreamlit(ta, nextVal, cutStart, cutStart);
+                        }
+                        return;
+                    }
+                    let start = (typeof ta.selectionStart === 'number') ? ta.selectionStart : savedRange.start;
+                    let end = (typeof ta.selectionEnd === 'number') ? ta.selectionEnd : savedRange.end;
+                    if (start === end && savedRange.end > savedRange.start) {
+                        start = savedRange.start; end = savedRange.end;
+                    }
+                    start = Math.max(0, Math.min(start, val.length));
+                    end = Math.max(start, Math.min(end, val.length));
+                    if (act === 'clear') {
+                        if (end > start) {
+                            const cleaned = stripMarkup(val.substring(start, end));
+                            commitToStreamlit(ta, val.substring(0, start) + cleaned + val.substring(end), start, start + cleaned.length);
+                        } else {
+                            const cleanedAll = stripMarkup(val);
+                            commitToStreamlit(ta, cleanedAll, 0, cleanedAll.length);
+                        }
+                        return;
+                    }
+                    const openTag = btn.getAttribute('data-open') || '';
+                    const closeTag = btn.getAttribute('data-close') || '';
+                    const sampleTxt = btn.getAttribute('data-sample') || '文字';
+                    const selected = (end > start) ? val.substring(start, end) : sampleTxt;
+                    const rep = openTag + selected + closeTag;
+                    commitToStreamlit(ta, val.substring(0, start) + rep + val.substring(end), start + openTag.length, start + openTag.length + selected.length);
+                });
+            });
+        })();
+        </script>
+        """,
+        height=78,
+    )
+
+    tw_tz_abn = datetime.timezone(datetime.timedelta(hours=8))
+    now_abn_stamp = datetime.datetime.now(tw_tz_abn).strftime("%m/%d %H:%M")
+    fb_placeholder = (
+        f"請輸入異常真因分析、處置進度與改善對策（支援 Enter 換行、顏色粗體與 Ctrl+V 直接貼上截圖）...\n"
+        f"範例：\n"
+        f"[{now_abn_stamp}] **[blue]原因調查中：確認前段製程參數與機台狀況[/blue]**\n"
+        f"[{now_abn_stamp}] **[green]對策完成並複測正常，予以結案 (Close)[/green]**"
+    )
+    fb_input = st.text_area(
+        "Feedback內容",
+        height=185,
+        placeholder=fb_placeholder,
+        label_visibility="collapsed",
+        key=fb_key,
+    )
+
+    components.html(
+        r"""
+        <div style="font-family:'Microsoft JhengHei',sans-serif;">
+            <div style="font-size:13px; font-weight:bold; color:#495057; margin-bottom:5px;">👁️ Feedback 表格顯示即時預覽：</div>
+            <div id="cc_abn_preview_box" style="border:1px solid #dee2e6; border-radius:6px; padding:10px 12px; background:#ffffff; line-height:1.75; font-size:13.5px; min-height:95px; max-height:215px; overflow-y:auto; color:#212529; word-break:break-word;"></div>
+        </div>
+        <script>
+        (function() {
+            const pDoc = window.parent.document;
+            const colorMap = {
+                'red': 'color:#d93025;',
+                'blue': 'color:#0d6efd;',
+                'green': 'color:#198754;',
+                'orange': 'color:#e65100;',
+                'purple': 'color:#8e24aa;',
+                'bg-yellow': 'background-color:#fff3cd; color:#664d03; padding:1px 6px; border-radius:4px; font-weight:600;',
+                'bg-red': 'background-color:#ffe3e3; color:#c92a2a; padding:1px 6px; border-radius:4px; font-weight:600;'
+            };
+            function escHtml(str) {
+                return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            }
+            function replaceImgTags(text) {
+                let res = text, guard = 0;
+                while (guard++ < 100) {
+                    const lower = res.toLowerCase();
+                    const i1 = lower.indexOf('[img]');
+                    if (i1 === -1) break;
+                    const i2 = lower.indexOf('[/img]', i1 + 5);
+                    if (i2 === -1) break;
+                    const urlStr = res.substring(i1 + 5, i2).trim();
+                    const lowUrl = urlStr.toLowerCase();
+                    let repHtml = urlStr;
+                    if (lowUrl.startsWith('https://') || lowUrl.startsWith('http://') || lowUrl.startsWith('data:image/')) {
+                        repHtml = "<div style='margin:6px 0;'><img src='" + urlStr + "' style='max-width:260px; max-height:175px; border-radius:6px; border:1px solid #ced4da; box-shadow:0 2px 5px rgba(0,0,0,0.08); display:inline-block;' /></div>";
+                    }
+                    res = res.substring(0, i1) + repHtml + res.substring(i2 + 6);
+                }
+                return res;
+            }
+            function replacePair(text, openStr, closeStr, htmlOpen, htmlClose) {
+                let res = text, guard = 0;
+                const lowOpen = openStr.toLowerCase(), lowClose = closeStr.toLowerCase();
+                while (guard++ < 200) {
+                    const lower = res.toLowerCase();
+                    const i1 = lower.indexOf(lowOpen);
+                    if (i1 === -1) break;
+                    const i2 = lower.indexOf(lowClose, i1 + openStr.length);
+                    if (i2 === -1) break;
+                    const inner = res.substring(i1 + openStr.length, i2);
+                    res = res.substring(0, i1) + htmlOpen + inner + htmlClose + res.substring(i2 + closeStr.length);
+                }
+                return res;
+            }
+            function renderRich(raw) {
+                let s = escHtml((raw || '').trim());
+                if (!s) return "<span style='color:#adb5bd;'>—</span>";
+                s = replaceImgTags(s);
+                for (let pass = 0; pass < 3; pass++) {
+                    s = replacePair(s, '**', '**', '<b>', '</b>');
+                    s = replacePair(s, '[b]', '[/b]', '<b>', '</b>');
+                    for (const [k, css] of Object.entries(colorMap)) {
+                        s = replacePair(s, '[' + k + ']', '[/' + k + ']', "<span style='" + css + "'>", '</span>');
+                    }
+                }
+                return s.split('\n').join('<br>');
+            }
+            const box = document.getElementById('cc_abn_preview_box');
+            let lastVal = null;
+            function syncPreview() {
+                const dlg = pDoc.querySelector('div[role="dialog"]') || pDoc.querySelector('[data-testid="stDialog"]');
+                const tas = dlg ? Array.from(dlg.querySelectorAll('textarea')) : Array.from(pDoc.querySelectorAll('textarea'));
+                if (tas.length >= 1 && box) {
+                    const c = tas[0].value || '';
+                    if (c !== lastVal) {
+                        lastVal = c;
+                        box.innerHTML = renderRich(c);
+                    }
+                }
+            }
+            syncPreview();
+            setInterval(syncPreview, 120);
+        })();
+        </script>
+        """,
+        height=245,
+    )
+
+    if st.button("💾 儲存 Case 狀態與 Feedback 至雲端 (Save to Cloud)", type="primary", use_container_width=True):
+        st.session_state.case_notepad_open = False
+        st.session_state.abnormal_case_save_action = {
+            "case_kind": case_kind,
+            "db_key": db_key,
+            "module": mod_name,
+            "tool_id": tool_id,
+            "tool_name": tool_name,
+            "wafer_id": wid_s,
+            "step": step_s,
+            "status": picked_status,
+            "defect_type": picked_dtype.strip() if case_kind == "DEF" else "",
+            "feedback": fb_input.strip(),
+        }
+        for k_cl in (fb_key, f"abn_st_sel_{db_key}", f"abn_dtype_in_{db_key}"):
+            st.session_state.pop(k_cl, None)
+        st.rerun()
+
+def _open_abnormal_case_dialog_clean(case_item, abnormal_case_db_map):
+    db_key = str(case_item["db_key"])
+    for k_pop in (f"abn_fb_txt_{db_key}", f"abn_st_sel_{db_key}", f"abn_dtype_in_{db_key}"):
+        st.session_state.pop(k_pop, None)
+    st.session_state.case_notepad_open = True
+    show_abnormal_case_feedback_dialog(
+        case_item,
+        abnormal_case_db_map.get(db_key.upper(), {}),
+    )
+
 @optional_fragment
-def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_wafers_map, case_db_map):
-    if st.session_state.case_notepad_open and "case_center_save_action" not in st.session_state:
+def render_case_center_fragment(
+    module_summary_rows,
+    tool_detail_map,
+    tool_wip_wafers_map,
+    case_db_map,
+    view_mode="機況",
+    ooc_cases_list=None,
+    defect_cases_list=None,
+    abnormal_case_db_map=None,
+):
+    if ooc_cases_list is None:
+        ooc_cases_list = []
+    if defect_cases_list is None:
+        defect_cases_list = []
+    if abnormal_case_db_map is None:
+        abnormal_case_db_map = {}
+
+    if (
+        st.session_state.case_notepad_open
+        and "case_center_save_action" not in st.session_state
+        and "abnormal_case_save_action" not in st.session_state
+    ):
         st.session_state.case_notepad_open = False
         st.session_state.case_tool_table_ver += 1
 
@@ -7282,8 +7927,9 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                 pill_lookup_map[pill_seq_idx] = (m_nm, t_list[offset_p])
             pill_seq_idx += 1
 
-    # 隱藏觸發按鈕池：使用純英數無底線標籤 (CCMOD-0 / CCPILL-0) 與無空白整數 key，徹底杜絕 Markdown 粗體/斜體吃字問題
+    # 隱藏觸發按鈕池：涵蓋 Module 切換、機台色塊、機況明細列、SPC OOC Case 列與 Defect Case 列點擊開啟
     clicked_from_pill = None
+    clicked_abnormal_case = None
     try:
         hidden_ctx = st.container(key="cc_hidden_triggers_box")
     except TypeError:
@@ -7308,6 +7954,22 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                     ver_cur = st.session_state.case_tool_table_ver
                 clicked_from_pill = (m_nm_p, t_it_p)
 
+        active_mod_for_btns = st.session_state.case_selected_module
+        if view_mode == "機況" and active_mod_for_btns:
+            for b_idx, t_it_b in enumerate(tool_detail_map.get(active_mod_for_btns, [])):
+                if st.button(f"CCTOOL-{b_idx}", key=f"cc_hid_tool_{b_idx}_{ver_cur}"):
+                    clicked_from_pill = (active_mod_for_btns, t_it_b)
+        elif view_mode == "SPC OOC Case":
+            vis_ooc_btns = [c for c in ooc_cases_list if (not active_mod_for_btns or c["Module"] == active_mod_for_btns)]
+            for o_idx, o_case in enumerate(vis_ooc_btns):
+                if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
+                    clicked_abnormal_case = o_case
+        elif view_mode == "Defect Case":
+            vis_def_btns = [c for c in defect_cases_list if (not active_mod_for_btns or c["Module"] == active_mod_for_btns)]
+            for d_idx, d_case in enumerate(vis_def_btns):
+                if st.button(f"CCDEF-{d_idx}", key=f"cc_hid_def_{d_idx}_{ver_cur}"):
+                    clicked_abnormal_case = d_case
+
     st.markdown(
         "<div style='font-size: 16px; font-weight: bold; margin-bottom: 6px;'>"
         "📌 Module 總表 <span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
@@ -7322,7 +7984,10 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         <style>
         .st-key-cc_hidden_triggers_box,
         div[class*="st-key-cc_hid_mod_"],
-        div[class*="st-key-cc_hid_pill_"] {
+        div[class*="st-key-cc_hid_pill_"],
+        div[class*="st-key-cc_hid_tool_"],
+        div[class*="st-key-cc_hid_ooc_"],
+        div[class*="st-key-cc_hid_def_"] {
             position: fixed !important;
             left: -9999px !important;
             top: 0px !important;
@@ -7565,245 +8230,391 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
     active_mod = st.session_state.case_selected_module
     st.markdown("---")
 
-    if not active_mod:
-        st.info("👆 請勾選上方 Module 總表任一列左側核取方塊（或直接點擊機台色塊），即可於此處展開該模組所屬機台明細。")
-    else:
+    detail_common_css = """
+    <style>
+    .cc-detail-wrap {
+        width: 100%;
+        overflow-x: auto;
+        margin-top: 6px;
+        border-radius: 8px;
+        border: 1px solid #dee2e6;
+        background: #ffffff;
+    }
+    table.cc-detail-table {
+        width: 100%;
+        min-width: 980px;
+        border-collapse: collapse;
+        font-family: 'Microsoft JhengHei', sans-serif;
+        font-size: 14px;
+        color: #212529;
+    }
+    table.cc-detail-table thead th {
+        background-color: #f8f9fa;
+        color: #495057;
+        font-weight: bold;
+        font-size: 13.5px;
+        padding: 11px 14px;
+        border-bottom: 1px solid #dee2e6;
+        border-right: 1px solid #eef0f2;
+        text-align: left;
+        white-space: nowrap;
+    }
+    table.cc-detail-table thead th:last-child {
+        border-right: none;
+    }
+    table.cc-detail-table tbody tr {
+        border-bottom: 1px solid #dee2e6;
+        cursor: pointer;
+        transition: background-color 0.12s ease;
+    }
+    table.cc-detail-table tbody tr:last-child {
+        border-bottom: none;
+    }
+    table.cc-detail-table tbody tr:hover td:not(.cc-shared-td):not(.cc-state-td) {
+        background-color: #f1f7ff !important;
+    }
+    table.cc-detail-table tbody tr.cc-tr-down {
+        background-color: #fff8f8;
+    }
+    table.cc-detail-table tbody tr.cc-tr-down:hover td:not(.cc-shared-td):not(.cc-state-td) {
+        background-color: #ffecec !important;
+    }
+    table.cc-detail-table tbody td {
+        padding: 14px 14px;
+        height: 150px;
+        vertical-align: top;
+        border-right: 1px solid #eef0f2;
+        line-height: 1.75;
+    }
+    table.cc-detail-table tbody td.cc-shared-td {
+        background-color: #ffffff;
+        border-bottom: 1px solid #dee2e6;
+    }
+    table.cc-detail-table tbody td:last-child {
+        border-right: none;
+    }
+    .cc-td-box {
+        min-height: 120px;
+        word-break: break-word;
+    }
+    </style>
+    """
+
+    case_status_cell_styles = {
+        "Open": "background-color:#dc3545; color:#ffffff; font-weight:900; font-size:13.5px; letter-spacing:0.4px;",
+        "Ongoing": "background-color:#ffc107; color:#212529; font-weight:900; font-size:13.5px; letter-spacing:0.4px;",
+        "Close": "background-color:#28a745; color:#ffffff; font-weight:900; font-size:13.5px; letter-spacing:0.4px;",
+    }
+
+    if view_mode == "機況":
+        if not active_mod:
+            st.info("👆 請勾選上方 Module 總表任一列左側核取方塊（或直接點擊機台色塊），即可於此處展開該模組所屬機台明細。")
+        else:
+            st.markdown(
+                f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
+                f"🛠️ <span style='color: #0d6efd;'>{html_lib.escape(active_mod)}</span> 機台明細與機況紀錄 "
+                f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
+                f"（直接點擊下方任一機台列，即可彈出 NotePad 視窗更新機況、停機時數、機台紀錄、Others 與 Ctrl+V 貼上截圖）</span></div>",
+                unsafe_allow_html=True,
+            )
+
+            sub_tools = tool_detail_map.get(active_mod, [])
+            if sub_tools:
+                table_parts = [
+                    detail_common_css,
+                    """
+                    <div class="cc-detail-wrap">
+                    <table class="cc-detail-table">
+                        <thead>
+                            <tr>
+                                <th style="width: 6%; text-align: center;">Module</th>
+                                <th style="width: 10%; text-align: center;">Tool ID</th>
+                                <th style="width: 13%;">Tool Name</th>
+                                <th style="width: 7%; text-align: center;">機況</th>
+                                <th style="width: 5%; text-align: center;">WIP</th>
+                                <th style="width: 39%;">機台紀錄</th>
+                                <th style="width: 20%;">Others</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                    """,
+                ]
+
+                state_cell_styles = {
+                    "UP": "background-color:#28a745; color:#ffffff; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
+                    "DACT": "background-color:#dc3545; color:#ffffff; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
+                    "PM": "background-color:#ffc107; color:#212529; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
+                }
+
+                idx_t = 0
+                total_sub = len(sub_tools)
+                while idx_t < total_sub:
+                    grp_tid = sub_tools[idx_t]["Tool ID"]
+                    grp_end = idx_t + 1
+                    while grp_end < total_sub and sub_tools[grp_end]["Tool ID"] == grp_tid:
+                        grp_end += 1
+                    grp_span = grp_end - idx_t
+                    grp_slice = sub_tools[idx_t:grp_end]
+
+                    # 僅當目前機況為 DACT 時才將列背景與文字反紅；若機況已復歸為 UP (僅本週曾有停機紀錄)，維持白底黑字不反紅
+                    grp_any_down = any(
+                        str(it.get("機況", "UP")).strip().upper() == "DACT"
+                        for it in grp_slice
+                    )
+
+                    for offset_i, t_item in enumerate(grp_slice):
+                        abs_sub_idx = idx_t + offset_i
+                        tid_c = t_item["Tool ID"]
+                        tname_c = t_item["Tool Name"]
+                        wip_c = int(t_item.get("WIP", 0))
+                        raw_rec = str(t_item.get("_raw_record", ""))
+                        raw_oth = str(t_item.get("_raw_others", ""))
+                        row_state = str(t_item.get("機況", "UP")).strip().upper()
+                        if row_state not in ("UP", "DACT", "PM"):
+                            row_state = "UP"
+                        row_had_down = bool(t_item.get("_had_down", False))
+                        row_hrs_s = str(t_item.get("_down_hrs", "0"))
+                        row_is_down = (row_state == "DACT")
+
+                        tr_cls = "cc-clickable-tr cc-tr-down" if row_is_down else "cc-clickable-tr"
+                        row_txt_style = "color:#c92a2a; font-weight:bold;" if row_is_down else "color:#212529;"
+                        shared_txt_style = "color:#c92a2a; font-weight:bold;" if grp_any_down else "color:#212529;"
+                        shared_bg_style = "background-color:#fff8f8;" if grp_any_down else "background-color:#ffffff;"
+                        wip_style = "color:#0d6efd; font-weight:bold; font-size:15px;" if wip_c > 0 else "color:#6c757d;"
+                        st_cell_css = state_cell_styles.get(row_state, state_cell_styles["UP"])
+
+                        down_badge_html = ""
+                        if row_had_down:
+                            if row_is_down:
+                                down_badge_html = (
+                                    f"<div style='margin-bottom:8px;'>"
+                                    f"<span style='background:#ffe3e3; color:#c92a2a; font-weight:bold; "
+                                    f"padding:3px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
+                                    f"🔴 本週停機 {html_lib.escape(row_hrs_s)}h"
+                                    f"</span></div>"
+                                )
+                            else:
+                                down_badge_html = (
+                                    f"<div style='margin-bottom:8px;'>"
+                                    f"<span style='background:#f1f3f5; color:#495057; border:1px solid #dee2e6; font-weight:600; "
+                                    f"padding:2px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
+                                    f"⏱️ 本週停機 {html_lib.escape(row_hrs_s)}h"
+                                    f"</span></div>"
+                                )
+                        rec_html = down_badge_html + render_case_rich_html(raw_rec)
+                        if row_state in ("DACT", "PM") and not raw_rec.strip():
+                            rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充機況與維修/保養進度)</span>"
+
+                        others_html = render_case_rich_html(raw_oth)
+                        row_target_key = f"cc_hid_tool_{abs_sub_idx}_{ver_cur}"
+                        row_target_lbl = f"CCTOOL-{abs_sub_idx}"
+                        span_attr = f" rowspan='{grp_span}'" if grp_span > 1 else ""
+                        shared_cls = " class='cc-shared-td'" if grp_span > 1 else ""
+
+                        row_cells = [
+                            f"<tr class='{tr_cls}' data-cc-target-key='{row_target_key}' data-cc-btn='{row_target_lbl}' "
+                            f"title='點擊此列編輯 {html_lib.escape(tid_c)} ({html_lib.escape(tname_c)}) 機台紀錄'>"
+                        ]
+                        if offset_i == 0:
+                            row_cells.append(
+                                f"<td{shared_cls}{span_attr} style='text-align:center; vertical-align:middle; {shared_bg_style} {shared_txt_style}'>{html_lib.escape(active_mod)}</td>"
+                            )
+                            row_cells.append(
+                                f"<td{shared_cls}{span_attr} style='text-align:center; font-weight:bold; vertical-align:middle; {shared_bg_style} {shared_txt_style}'>{html_lib.escape(tid_c)}</td>"
+                            )
+
+                        row_cells.append(f"<td style='vertical-align:middle; {row_txt_style}'>{html_lib.escape(tname_c)}</td>")
+                        row_cells.append(
+                            f"<td class='cc-state-td' style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_cell_css}'>{html_lib.escape(row_state)}</td>"
+                        )
+
+                        if offset_i == 0:
+                            row_cells.append(
+                                f"<td{shared_cls}{span_attr} style='text-align:center; vertical-align:middle; {shared_bg_style} {wip_style}'>{wip_c}</td>"
+                            )
+
+                        row_cells.append(f"<td><div class='cc-td-box'>{rec_html}</div></td>")
+                        row_cells.append(f"<td><div class='cc-td-box'>{others_html}</div></td>")
+                        row_cells.append("</tr>")
+                        table_parts.append("".join(row_cells))
+
+                    idx_t = grp_end
+
+                table_parts.append("</tbody></table></div>")
+                st.markdown("".join(table_parts), unsafe_allow_html=True)
+
+    elif view_mode == "SPC OOC Case":
+        mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
         st.markdown(
             f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
-            f"🛠️ <span style='color: #0d6efd;'>{html_lib.escape(active_mod)}</span> 機台明細與機況紀錄 "
+            f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
             f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-            f"（點擊下方任一機台列或快速編輯按鈕，即可彈出 NotePad 視窗更新機況、停機時數、機台紀錄、Others 與 Ctrl+V 貼上截圖）</span></div>",
+            f"（點擊 Feedback 或任一案件列即可填寫文字 / Ctrl+V 貼圖，並修改 Status 為 Open / Ongoing / Close；取消勾選上方 Module 總表可檢視全部模組）</span></div>",
             unsafe_allow_html=True,
         )
-
-        active_mod_row = next((mr for mr in module_summary_rows if str(mr.get("Module")) == active_mod), None)
-        if active_mod_row:
-            act_ooc_list = active_mod_row.get("_ooc_details", [])
-            act_def_list = active_mod_row.get("_defect_details", [])
-            if act_ooc_list or act_def_list:
-                case_alert_lines = []
-                if act_ooc_list:
-                    items_ooc_html = "、".join(f"<code>{html_lib.escape(x)}</code>" for x in act_ooc_list)
-                    case_alert_lines.append(f"<div>🔴 <b>SPC OOC ({len(act_ooc_list)} 件)：</b>{items_ooc_html}</div>")
-                if act_def_list:
-                    items_def_html = "、".join(f"<code>{html_lib.escape(x)}</code>" for x in act_def_list)
-                    case_alert_lines.append(f"<div>🟠 <b>Defect Case ({len(act_def_list)} 件)：</b>{items_def_html}</div>")
-                st.markdown(
-                    "<div style='background:#fff5f5; border-left:4px solid #dc3545; border-radius:6px; "
-                    "padding:8px 14px; margin-bottom:10px; font-size:13px; line-height:1.7; color:#212529;'>"
-                    + "".join(case_alert_lines)
-                    + "</div>",
-                    unsafe_allow_html=True,
-                )
-
-        sub_tools = tool_detail_map.get(active_mod, [])
-
-        if sub_tools:
-            btn_cols = st.columns(len(sub_tools), gap="small")
-            clicked_tool_item = None
-            for b_idx, t_item in enumerate(sub_tools):
-                tid_b = t_item["Tool ID"]
-                tname_b = t_item["Tool Name"]
-                btn_lbl = f"📝 {tid_b} ({tname_b})"
-                with btn_cols[b_idx]:
-                    if st.button(
-                        btn_lbl,
-                        key=f"cc_open_np_{b_idx}_{ver_cur}",
-                        use_container_width=True,
-                    ):
-                        clicked_tool_item = t_item
-
-            table_parts = [
+        vis_ooc = [c for c in ooc_cases_list if (not active_mod or c["Module"] == active_mod)]
+        if not vis_ooc:
+            if active_mod and ooc_cases_list:
+                st.info(f"🎉 目前 **{active_mod}** 模組無任何 SPC OOC Case。（💡 其他模組共有 {len(ooc_cases_list)} 件，可點擊上方 Module 總表切換模組，或再次點擊 `{active_mod}` 取消勾選以檢視全部模組案件）")
+            else:
+                st.success("🎉 目前無任何 SPC OOC Case 紀錄。")
+        else:
+            ooc_parts = [
+                detail_common_css,
                 """
-                <style>
-                .cc-detail-wrap {
-                    width: 100%;
-                    overflow-x: auto;
-                    margin-top: 6px;
-                    border-radius: 8px;
-                    border: 1px solid #dee2e6;
-                    background: #ffffff;
-                }
-                table.cc-detail-table {
-                    width: 100%;
-                    min-width: 960px;
-                    border-collapse: collapse;
-                    font-family: 'Microsoft JhengHei', sans-serif;
-                    font-size: 14px;
-                    color: #212529;
-                }
-                table.cc-detail-table thead th {
-                    background-color: #f8f9fa;
-                    color: #495057;
-                    font-weight: bold;
-                    font-size: 13.5px;
-                    padding: 11px 14px;
-                    border-bottom: 1px solid #dee2e6;
-                    border-right: 1px solid #eef0f2;
-                    text-align: left;
-                    white-space: nowrap;
-                }
-                table.cc-detail-table thead th:last-child {
-                    border-right: none;
-                }
-                table.cc-detail-table tbody tr {
-                    border-bottom: 1px solid #dee2e6;
-                    cursor: pointer;
-                    transition: background-color 0.12s ease;
-                }
-                table.cc-detail-table tbody tr:last-child {
-                    border-bottom: none;
-                }
-                table.cc-detail-table tbody tr:hover td:not(.cc-shared-td):not(.cc-state-td) {
-                    background-color: #f1f7ff !important;
-                }
-                table.cc-detail-table tbody tr.cc-tr-down {
-                    background-color: #fff8f8;
-                }
-                table.cc-detail-table tbody tr.cc-tr-down:hover td:not(.cc-shared-td):not(.cc-state-td) {
-                    background-color: #ffecec !important;
-                }
-                table.cc-detail-table tbody td {
-                    padding: 16px 14px;
-                    height: 150px;
-                    vertical-align: top;
-                    border-right: 1px solid #eef0f2;
-                    line-height: 1.8;
-                }
-                table.cc-detail-table tbody td.cc-shared-td {
-                    background-color: #ffffff;
-                    border-bottom: 1px solid #dee2e6;
-                }
-                table.cc-detail-table tbody td:last-child {
-                    border-right: none;
-                }
-                .cc-td-box {
-                    min-height: 120px;
-                    word-break: break-word;
-                }
-                </style>
                 <div class="cc-detail-wrap">
                 <table class="cc-detail-table">
                     <thead>
                         <tr>
                             <th style="width: 6%; text-align: center;">Module</th>
-                            <th style="width: 10%; text-align: center;">Tool ID</th>
-                            <th style="width: 13%;">Tool Name</th>
-                            <th style="width: 7%; text-align: center;">機況</th>
-                            <th style="width: 5%; text-align: center;">WIP</th>
-                            <th style="width: 39%;">機台紀錄</th>
-                            <th style="width: 20%;">Others</th>
+                            <th style="width: 9%; text-align: center;">Tool ID</th>
+                            <th style="width: 11%;">Tool Name</th>
+                            <th style="width: 8%; text-align: center;">Status</th>
+                            <th style="width: 14%;">SPC Group</th>
+                            <th style="width: 25%;">Feedback</th>
+                            <th style="width: 27%;">SPC Chart</th>
                         </tr>
                     </thead>
                     <tbody>
-                """
+                """,
             ]
+            for o_idx, oc in enumerate(vis_ooc):
+                c_mod = oc["Module"]
+                c_tid = oc["Tool ID"]
+                c_tname = oc["Tool Name"]
+                c_st = normalize_case_track_status(oc.get("Status", "Open"))
+                c_grp = oc.get("spc_group", "")
+                c_wid = oc.get("wafer_id", "")
+                c_step = oc.get("step", "")
+                c_val = oc.get("spc_val", "")
+                c_tgt = oc.get("target_str", "")
+                c_ucl = oc.get("ucl_str", "")
+                c_lcl = oc.get("lcl_str", "")
+                raw_fb = str(oc.get("_raw_feedback", "")).strip()
 
-            state_cell_styles = {
-                "UP": "background-color:#28a745; color:#ffffff; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
-                "DACT": "background-color:#dc3545; color:#ffffff; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
-                "PM": "background-color:#ffc107; color:#212529; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
-            }
-
-            idx_t = 0
-            total_sub = len(sub_tools)
-            while idx_t < total_sub:
-                grp_tid = sub_tools[idx_t]["Tool ID"]
-                grp_end = idx_t + 1
-                while grp_end < total_sub and sub_tools[grp_end]["Tool ID"] == grp_tid:
-                    grp_end += 1
-                grp_span = grp_end - idx_t
-                grp_slice = sub_tools[idx_t:grp_end]
-
-                # 僅當目前機況為 DACT 時才將列背景與文字反紅；若機況已復歸為 UP (僅本週曾有停機紀錄)，維持白底黑字不反紅
-                grp_any_down = any(
-                    str(it.get("機況", "UP")).strip().upper() == "DACT"
-                    for it in grp_slice
+                st_css = case_status_cell_styles.get(c_st, case_status_cell_styles["Open"])
+                fb_html = (
+                    render_case_rich_html(raw_fb)
+                    if raw_fb
+                    else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並更新 Status)</span>"
                 )
+                grp_cell_html = (
+                    f"<div style='font-weight:bold; color:#212529; font-size:14px; margin-bottom:4px;'>{html_lib.escape(c_grp)}</div>"
+                    f"<div style='font-size:12px; color:#c92a2a; font-weight:600;'>🔴 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)})</div>"
+                    f"<div style='font-size:12px; color:#495057;'>實測: <b style='color:#c92a2a;'>{html_lib.escape(c_val)}</b></div>"
+                    f"<div style='font-size:11.5px; color:#868e96;'>Spec: {html_lib.escape(c_lcl)} ~ {html_lib.escape(c_ucl)} (T:{html_lib.escape(c_tgt)})</div>"
+                )
+                chart_svg_html = oc.get("_chart_svg", "")
+                t_key_ooc = f"cc_hid_ooc_{o_idx}_{ver_cur}"
+                t_lbl_ooc = f"CCOOC-{o_idx}"
 
-                for offset_i, t_item in enumerate(grp_slice):
-                    abs_sub_idx = idx_t + offset_i
-                    tid_c = t_item["Tool ID"]
-                    tname_c = t_item["Tool Name"]
-                    wip_c = int(t_item.get("WIP", 0))
-                    raw_rec = str(t_item.get("_raw_record", ""))
-                    raw_oth = str(t_item.get("_raw_others", ""))
-                    row_state = str(t_item.get("機況", "UP")).strip().upper()
-                    if row_state not in ("UP", "DACT", "PM"):
-                        row_state = "UP"
-                    row_had_down = bool(t_item.get("_had_down", False))
-                    row_hrs_s = str(t_item.get("_down_hrs", "0"))
-                    row_is_down = (row_state == "DACT")
+                ooc_parts.append(
+                    f"<tr class='cc-clickable-tr' data-cc-target-key='{t_key_ooc}' data-cc-btn='{t_lbl_ooc}' "
+                    f"title='點擊編輯 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)}) SPC OOC Case Feedback 與 Status'>"
+                    f"<td style='text-align:center; vertical-align:middle;'>{html_lib.escape(c_mod)}</td>"
+                    f"<td style='text-align:center; font-weight:bold; vertical-align:middle;'>{html_lib.escape(c_tid)}</td>"
+                    f"<td style='vertical-align:middle;'>{html_lib.escape(c_tname)}</td>"
+                    f"<td class='cc-state-td' style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_css}'>{html_lib.escape(c_st)}</td>"
+                    f"<td style='vertical-align:middle;'>{grp_cell_html}</td>"
+                    f"<td><div class='cc-td-box'>{fb_html}</div></td>"
+                    f"<td style='vertical-align:middle; padding:10px;'>{chart_svg_html}</td>"
+                    f"</tr>"
+                )
+            ooc_parts.append("</tbody></table></div>")
+            st.markdown("".join(ooc_parts), unsafe_allow_html=True)
 
-                    tr_cls = "cc-clickable-tr cc-tr-down" if row_is_down else "cc-clickable-tr"
-                    row_txt_style = "color:#c92a2a; font-weight:bold;" if row_is_down else "color:#212529;"
-                    shared_txt_style = "color:#c92a2a; font-weight:bold;" if grp_any_down else "color:#212529;"
-                    shared_bg_style = "background-color:#fff8f8;" if grp_any_down else "background-color:#ffffff;"
-                    wip_style = "color:#0d6efd; font-weight:bold; font-size:15px;" if wip_c > 0 else "color:#6c757d;"
-                    st_cell_css = state_cell_styles.get(row_state, state_cell_styles["UP"])
+    elif view_mode == "Defect Case":
+        mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
+        st.markdown(
+            f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
+            f"🔍 {mod_scope_lbl} — Defect Case 追蹤明細 "
+            f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
+            f"（點擊 Feedback 或任一案件列即可填寫文字 / Ctrl+V 貼圖，並修改 Status 與 Defect Type；取消勾選上方 Module 總表可檢視全部模組）</span></div>",
+            unsafe_allow_html=True,
+        )
+        vis_def = [c for c in defect_cases_list if (not active_mod or c["Module"] == active_mod)]
+        if not vis_def:
+            if active_mod and defect_cases_list:
+                st.info(f"🎉 目前 **{active_mod}** 模組無任何 Defect Case。（💡 其他模組共有 {len(defect_cases_list)} 件，可點擊上方 Module 總表切換模組，或再次點擊 `{active_mod}` 取消勾選以檢視全部模組案件）")
+            else:
+                st.success("🎉 目前無任何 Defect Case 紀錄。")
+        else:
+            def_parts = [
+                detail_common_css,
+                """
+                <div class="cc-detail-wrap">
+                <table class="cc-detail-table">
+                    <thead>
+                        <tr>
+                            <th style="width: 6%; text-align: center;">Module</th>
+                            <th style="width: 9%; text-align: center;">Tool ID</th>
+                            <th style="width: 11%;">Tool Name</th>
+                            <th style="width: 8%; text-align: center;">Status</th>
+                            <th style="width: 15%;">Defect Type</th>
+                            <th style="width: 30%;">Feedback</th>
+                            <th style="width: 21%; text-align: center;">Defect圖片</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                """,
+            ]
+            for d_idx, dc in enumerate(vis_def):
+                c_mod = dc["Module"]
+                c_tid = dc["Tool ID"]
+                c_tname = dc["Tool Name"]
+                c_st = normalize_case_track_status(dc.get("Status", "Open"))
+                c_dtype = str(dc.get("Defect Type", "")).strip() or "待分類"
+                c_wid = dc.get("wafer_id", "")
+                c_step = dc.get("step", "")
+                c_desc = dc.get("step_desc", "")
+                raw_fb = str(dc.get("_raw_feedback", "")).strip()
+                raw_img = str(dc.get("defect_img_url", "")).strip()
 
-                    down_badge_html = ""
-                    if row_had_down:
-                        if row_is_down:
-                            down_badge_html = (
-                                f"<div style='margin-bottom:8px;'>"
-                                f"<span style='background:#ffe3e3; color:#c92a2a; font-weight:bold; "
-                                f"padding:3px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
-                                f"🔴 本週停機 {html_lib.escape(row_hrs_s)}h"
-                                f"</span></div>"
-                            )
-                        else:
-                            down_badge_html = (
-                                f"<div style='margin-bottom:8px;'>"
-                                f"<span style='background:#f1f3f5; color:#495057; border:1px solid #dee2e6; font-weight:600; "
-                                f"padding:2px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
-                                f"⏱️ 本週停機 {html_lib.escape(row_hrs_s)}h"
-                                f"</span></div>"
-                            )
-                    rec_html = down_badge_html + render_case_rich_html(raw_rec)
-                    if row_state in ("DACT", "PM") and not raw_rec.strip():
-                        rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充機況與維修/保養進度)</span>"
-
-                    others_html = render_case_rich_html(raw_oth)
-                    btn_exact_lbl = html_lib.escape(f"📝 {tid_c} ({tname_c})")
-                    row_target_key = f"cc_open_np_{abs_sub_idx}_{ver_cur}"
-                    span_attr = f" rowspan='{grp_span}'" if grp_span > 1 else ""
-                    shared_cls = " class='cc-shared-td'" if grp_span > 1 else ""
-
-                    row_cells = [
-                        f"<tr class='{tr_cls}' data-cc-target-key='{row_target_key}' data-cc-btn='{btn_exact_lbl}' "
-                        f"title='點擊此列編輯 {html_lib.escape(tid_c)} ({html_lib.escape(tname_c)}) 機台紀錄'>"
-                    ]
-                    if offset_i == 0:
-                        row_cells.append(
-                            f"<td{shared_cls}{span_attr} style='text-align:center; vertical-align:middle; {shared_bg_style} {shared_txt_style}'>{html_lib.escape(active_mod)}</td>"
-                        )
-                        row_cells.append(
-                            f"<td{shared_cls}{span_attr} style='text-align:center; font-weight:bold; vertical-align:middle; {shared_bg_style} {shared_txt_style}'>{html_lib.escape(tid_c)}</td>"
-                        )
-
-                    row_cells.append(f"<td style='vertical-align:middle; {row_txt_style}'>{html_lib.escape(tname_c)}</td>")
-                    row_cells.append(
-                        f"<td class='cc-state-td' style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_cell_css}'>{html_lib.escape(row_state)}</td>"
+                st_css = case_status_cell_styles.get(c_st, case_status_cell_styles["Open"])
+                fb_html = (
+                    render_case_rich_html(raw_fb)
+                    if raw_fb
+                    else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並修改 Status 與 Defect Type)</span>"
+                )
+                dtype_cell_html = (
+                    f"<div style='margin-bottom:5px;'><span style='background:#fff3cd; color:#664d03; border:1px solid #ffecb5; "
+                    f"font-weight:bold; padding:2px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
+                    f"{html_lib.escape(c_dtype)}</span></div>"
+                    f"<div style='font-size:12px; color:#c92a2a; font-weight:600;'>🟠 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)})</div>"
+                    f"<div style='font-size:11.5px; color:#6c757d;'>{html_lib.escape(c_desc)}</div>"
+                )
+                if raw_img and raw_img.lower().startswith(("http://", "https://", "data:image/")):
+                    esc_img = html_lib.escape(raw_img)
+                    img_cell_html = (
+                        f"<div style='text-align:center;'>"
+                        f"<a class='cc-no-row-open' href='{esc_img}' target='_blank' title='點擊於新分頁放大檢視 Wafer Check 站點原圖'>"
+                        f"<img class='cc-no-row-open' src='{esc_img}' style='max-width:210px; max-height:145px; border-radius:6px; "
+                        f"border:1px solid #ced4da; box-shadow:0 2px 6px rgba(0,0,0,0.08); cursor:zoom-in; display:inline-block;' />"
+                        f"</a></div>"
+                    )
+                else:
+                    img_cell_html = (
+                        "<div style='color:#adb5bd; font-size:12.5px; text-align:center; padding-top:38px;'>"
+                        "尚無站點圖片<br><span style='font-size:11px;'>(由 Wafer Check 站點自動帶入)</span></div>"
                     )
 
-                    if offset_i == 0:
-                        row_cells.append(
-                            f"<td{shared_cls}{span_attr} style='text-align:center; vertical-align:middle; {shared_bg_style} {wip_style}'>{wip_c}</td>"
-                        )
+                t_key_def = f"cc_hid_def_{d_idx}_{ver_cur}"
+                t_lbl_def = f"CCDEF-{d_idx}"
 
-                    row_cells.append(f"<td><div class='cc-td-box'>{rec_html}</div></td>")
-                    row_cells.append(f"<td><div class='cc-td-box'>{others_html}</div></td>")
-                    row_cells.append("</tr>")
-                    table_parts.append("".join(row_cells))
-
-                idx_t = grp_end
-
-            table_parts.append("</tbody></table></div>")
-            st.markdown("".join(table_parts), unsafe_allow_html=True)
-
-            if clicked_from_pill is None and clicked_tool_item is not None:
-                clicked_from_pill = (active_mod, clicked_tool_item)
+                def_parts.append(
+                    f"<tr class='cc-clickable-tr' data-cc-target-key='{t_key_def}' data-cc-btn='{t_lbl_def}' "
+                    f"title='點擊編輯 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)}) Defect Case Feedback、Status 與 Defect Type'>"
+                    f"<td style='text-align:center; vertical-align:middle;'>{html_lib.escape(c_mod)}</td>"
+                    f"<td style='text-align:center; font-weight:bold; vertical-align:middle;'>{html_lib.escape(c_tid)}</td>"
+                    f"<td style='vertical-align:middle;'>{html_lib.escape(c_tname)}</td>"
+                    f"<td class='cc-state-td' style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_css}'>{html_lib.escape(c_st)}</td>"
+                    f"<td style='vertical-align:middle;'>{dtype_cell_html}</td>"
+                    f"<td><div class='cc-td-box'>{fb_html}</div></td>"
+                    f"<td style='vertical-align:middle; text-align:center;'>{img_cell_html}</td>"
+                    f"</tr>"
+                )
+            def_parts.append("</tbody></table></div>")
+            st.markdown("".join(def_parts), unsafe_allow_html=True)
 
     # 雙重保險：於 Case Center 頁籤內同步確保全域點擊代理監聽器已掛載 (height=1 避免瀏覽器忽略 0px iframe)
     components.html(
@@ -7888,6 +8699,8 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         tname_sel = item_open["Tool Name"]
         dbk_sel = item_open.get("_db_key", get_case_tool_db_key(tid_sel, tname_sel))
         _open_case_notepad_clean(m_open, tid_sel, tname_sel, dbk_sel, tool_wip_wafers_map, case_db_map)
+    elif clicked_abnormal_case is not None:
+        _open_abnormal_case_dialog_clean(clicked_abnormal_case, abnormal_case_db_map)
 
 
 # =========================================================================
@@ -10987,7 +11800,7 @@ with all_tabs[5]:
         chamber_states_per_phys = {}
         for _, cr_k in df_ksr_case.iterrows():
             raw_tid_k = str(cr_k.get(tid_kc, "")).strip()
-            if not raw_tid_k:
+            if not raw_tid_k or is_abnormal_case_db_key(raw_tid_k):
                 continue
             db_k_u = get_case_tool_db_key(raw_tid_k, str(cr_k.get(tname_kc, ""))).upper()
             tk_u = map_case_db_key_to_physical_tid(db_k_u).upper()
@@ -11146,9 +11959,16 @@ with all_tabs[5]:
 # 🛠️ 頁籤 7: Case Center (上下顯示：上方 Module 總表 + 下方篩選機台與 NotePad 雲端機況管理)
 # =========================================================================
 with all_tabs[6]:
-    cc_h1, cc_h2 = st.columns([3.2, 1.0], vertical_alignment="center")
+    cc_h1, cc_h_flt, cc_h2 = st.columns([2.45, 1.15, 0.85], vertical_alignment="center")
     with cc_h1:
         st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Case Center</div>", unsafe_allow_html=True)
+    with cc_h_flt:
+        cc_view_mode = st.selectbox(
+            "case_center_view_filter",
+            options=["機況", "SPC OOC Case", "Defect Case"],
+            key="case_center_view_mode",
+            label_visibility="collapsed",
+        )
     with cc_h2:
         if st.button("Refresh Data", use_container_width=True, key="case_center_refresh"):
             clear_all_caches_and_overrides()
@@ -11157,15 +11977,17 @@ with all_tabs[6]:
 
     df_route_cc, cc_route_status = fetch_route_data_via_csv("route_template")
     df_case_db, _ = fetch_route_data_via_csv("case_center")
+    df_spc_cc, _ = fetch_route_data_via_csv("SPC Viewer")
 
     latest_sat_noon_cc = get_latest_saturday_noon_tw()
     sat_cycle_str_cc = latest_sat_noon_cc.strftime("%Y-%m-%d %H:%M:%S")
 
     def _parse_case_db_to_map(df_c_in, sat_cutoff_dt=latest_sat_noon_cc):
         db_m = {}
+        abn_m = {}
         expired_reset_jobs = []
         if df_c_in is None or df_c_in.empty:
-            return db_m, expired_reset_jobs
+            return db_m, abn_m, expired_reset_jobs
         mod_col_cc = next((c for c in df_c_in.columns if "module" in str(c).lower()), "Module")
         tid_col_cc = next((c for c in df_c_in.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
         tname_col_cc = next((c for c in df_c_in.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
@@ -11182,16 +12004,29 @@ with all_tabs[6]:
                 continue
             raw_mod_val = str(crow.get(mod_col_cc, "")).strip()
             raw_tname_val = str(crow.get(tname_col_cc, "")).strip()
+            raw_rec_cell = crow.get(rec_col_cc, "")
+            upd_str_val = str(crow.get(upd_col_cc, "")).strip()
+            exp_st = str(crow.get(st_col_cc, "")).strip() if st_col_cc else ""
+            exp_oth = str(crow.get(oth_col_cc, "")).strip() if oth_col_cc else ""
+
+            if is_abnormal_case_db_key(raw_tid_val):
+                c_st_p, d_type_p, fb_clean_p = unpack_abnormal_case_record(
+                    raw_rec_cell, explicit_status=exp_st, explicit_others=exp_oth
+                )
+                abn_m[raw_tid_val.upper()] = {
+                    "status": c_st_p,
+                    "defect_type": d_type_p,
+                    "feedback": fb_clean_p,
+                    "updated_at": upd_str_val,
+                }
+                continue
+
             db_key_orig = get_case_tool_db_key(raw_tid_val, raw_tname_val)
             t_key = db_key_orig.upper()
             raw_down = str(crow.get(down_col_cc, "")).strip().upper()
             had_d = raw_down in ["TRUE", "1", "YES", "Y", "DOWN"]
             hrs_s = _format_hours_str(crow.get(hrs_col_cc, "0"))
-            raw_rec_cell = crow.get(rec_col_cc, "")
             dts_tag_str = extract_downtime_ts_tag(raw_rec_cell)
-            upd_str_val = str(crow.get(upd_col_cc, "")).strip()
-            exp_st = str(crow.get(st_col_cc, "")).strip() if st_col_cc else ""
-            exp_oth = str(crow.get(oth_col_cc, "")).strip() if oth_col_cc else ""
 
             t_state_parsed, clean_tool_rec, clean_others_rec = extract_tool_state_record_and_others(
                 raw_rec_cell,
@@ -11233,9 +12068,9 @@ with all_tabs[6]:
                 "updated_at": upd_str_val,
             }
 
-        return db_m, expired_reset_jobs
+        return db_m, abn_m, expired_reset_jobs
 
-    case_db_map, expired_weekly_rows = _parse_case_db_to_map(df_case_db)
+    case_db_map, abnormal_case_db_map, expired_weekly_rows = _parse_case_db_to_map(df_case_db)
 
     # 若偵測到跨過週六中午 12:00 尚未歸零之舊停機時數，自動於背景將雲端試算表同步歸零 (保留原本機況與機台紀錄)
     if expired_weekly_rows and "case_center_save_action" not in st.session_state and df_case_db is not None and not df_case_db.empty:
@@ -11393,7 +12228,7 @@ with all_tabs[6]:
 
         set_optimistic_sheet_df("case_center", df_c_opt)
         df_case_db = df_c_opt
-        case_db_map, _ = _parse_case_db_to_map(df_case_db)
+        case_db_map, abnormal_case_db_map, _ = _parse_case_db_to_map(df_case_db)
 
         # 2. 將貼圖上傳圖床與 GAS POST 寫入丟到背景執行緒，本輪當下直接繼續渲染更新後的表格 (連 st.rerun 都省掉！)
         def _bg_case_save_job(ca_snap=dict(ca), db_k=save_db_key, st_snap=chosen_state, ts_snap=now_cc_str, dts_snap=dts_to_save, sibs=list(sibling_jobs)):
@@ -11446,11 +12281,112 @@ with all_tabs[6]:
         except Exception:
             pass
 
+    if "abnormal_case_save_action" in st.session_state:
+        abn = st.session_state.abnormal_case_save_action
+        del st.session_state["abnormal_case_save_action"]
+        st.session_state.case_notepad_open = False
+
+        tw_tz_ab = datetime.timezone(datetime.timedelta(hours=8))
+        now_ab_str = datetime.datetime.now(tw_tz_ab).strftime("%Y-%m-%d %H:%M:%S")
+        abn_db_key = str(abn["db_key"]).strip().upper()
+        abn_status = normalize_case_track_status(abn.get("status", "Open"))
+        abn_dtype = str(abn.get("defect_type", "")).strip()
+        abn_fb_local = str(abn.get("feedback", "")).strip()
+        packed_abn_local = pack_abnormal_case_record(abn_status, abn_fb_local, defect_type=abn_dtype)
+
+        std_cc_cols_ab = ["Module", "Tool ID", "Tool Name", "Had Downtime", "Downtime Hours", "Tool Record", "Updated At"]
+        if df_case_db is None or df_case_db.empty:
+            df_ab_opt = pd.DataFrame(columns=std_cc_cols_ab)
+        else:
+            df_ab_opt = df_case_db.copy()
+            for sc in std_cc_cols_ab:
+                if sc not in df_ab_opt.columns:
+                    df_ab_opt[sc] = ""
+
+        tid_ab_c = next((c for c in df_ab_opt.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        tname_ab_c = next((c for c in df_ab_opt.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
+        mod_ab_c = next((c for c in df_ab_opt.columns if "module" in str(c).lower()), "Module")
+        down_ab_c = next((c for c in df_ab_opt.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+        hrs_ab_c = next((c for c in df_ab_opt.columns if "hours" in str(c).lower() or "時數" in str(c)), "Downtime Hours")
+        rec_ab_c = next((c for c in df_ab_opt.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        upd_ab_c = next((c for c in df_ab_opt.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
+        st_ab_c = next((c for c in df_ab_opt.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
+        oth_ab_c = next((c for c in df_ab_opt.columns if "other" in str(c).lower() or "其他" in str(c)), "")
+
+        hit_ab_idxs = [
+            idx_r for idx_r, r in df_ab_opt.iterrows()
+            if str(r.get(tid_ab_c, "")).strip().upper() == abn_db_key
+        ]
+        if hit_ab_idxs:
+            for hi in hit_ab_idxs:
+                df_ab_opt.at[hi, mod_ab_c] = abn["module"]
+                df_ab_opt.at[hi, tid_ab_c] = abn_db_key
+                df_ab_opt.at[hi, tname_ab_c] = abn["tool_name"]
+                df_ab_opt.at[hi, down_ab_c] = "FALSE"
+                df_ab_opt.at[hi, hrs_ab_c] = "0"
+                df_ab_opt.at[hi, rec_ab_c] = packed_abn_local
+                df_ab_opt.at[hi, upd_ab_c] = now_ab_str
+                if st_ab_c:
+                    df_ab_opt.at[hi, st_ab_c] = abn_status
+                if oth_ab_c:
+                    df_ab_opt.at[hi, oth_ab_c] = abn_dtype
+        else:
+            nr_ab = {c: "" for c in df_ab_opt.columns}
+            nr_ab[mod_ab_c] = abn["module"]
+            nr_ab[tid_ab_c] = abn_db_key
+            nr_ab[tname_ab_c] = abn["tool_name"]
+            nr_ab[down_ab_c] = "FALSE"
+            nr_ab[hrs_ab_c] = "0"
+            nr_ab[rec_ab_c] = packed_abn_local
+            nr_ab[upd_ab_c] = now_ab_str
+            if st_ab_c:
+                nr_ab[st_ab_c] = abn_status
+            if oth_ab_c:
+                nr_ab[oth_ab_c] = abn_dtype
+            df_ab_opt = pd.concat([df_ab_opt, pd.DataFrame([nr_ab])], ignore_index=True)
+
+        set_optimistic_sheet_df("case_center", df_ab_opt)
+        df_case_db = df_ab_opt
+        case_db_map, abnormal_case_db_map, _ = _parse_case_db_to_map(df_case_db)
+
+        def _bg_abn_case_save_job(ab_snap=dict(abn), db_k=abn_db_key, st_s=abn_status, dt_s=abn_dtype, ts_s=now_ab_str):
+            res_fb = _resolve_pasted_images_before_save(ab_snap.get("feedback", ""))
+            pk_cloud = pack_abnormal_case_record(st_s, res_fb, defect_type=dt_s)
+            pl_ab = {
+                "action": "update_tool_case",
+                "module": ab_snap["module"],
+                "tool_id": db_k,
+                "tool_name": ab_snap["tool_name"],
+                "tool_status": st_s,
+                "had_downtime": False,
+                "downtime_hours": "0",
+                "tool_record": pk_cloud,
+                "others": dt_s,
+                "updated_at": ts_s,
+            }
+            r = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_ab, timeout=30)
+            if not (r.status_code == 200 and "Success" in r.text):
+                return f"Case Feedback 同步失敗 ({r.status_code}): {r.text[:160]}"
+            return ""
+
+        enqueue_background_cloud_job(
+            f"Case Center {abn.get('wafer_id', '')} S{abn.get('step', '')} ({abn_status})",
+            _bg_abn_case_save_job,
+            affected_sheets=("case_center",),
+        )
+        st.session_state.case_tool_table_ver += 1
+        try:
+            st.toast(f"已即時更新 {abn.get('wafer_id', '')} (Step {abn.get('step', '')}) Case 狀態為 {abn_status}（背景同步雲端中）", icon="⚡")
+        except Exception:
+            pass
+
     module_wip_counts = {m: 0 for m in CASE_CENTER_MODULES}
     module_ooc_counts = {m: 0 for m in CASE_CENTER_MODULES}
     module_defect_counts = {m: 0 for m in CASE_CENTER_MODULES}
     module_ooc_details = {m: [] for m in CASE_CENTER_MODULES}
     module_defect_details = {m: [] for m in CASE_CENTER_MODULES}
+    ooc_cases_list = []
+    defect_cases_list = []
     tool_wip_counts = {}
     tool_wip_wafers_map = {}
     for m, tid, _ in CASE_CENTER_TOOLS:
@@ -11458,11 +12394,16 @@ with all_tabs[6]:
         tool_wip_wafers_map[(m, tid)] = []
     mod_norm_lookup = {m.upper(): m for m in CASE_CENTER_MODULES}
 
+    spc_specs_cc, spc_recs_cc = build_spc_group_specs_and_records(df_route_cc, df_spc_cc)
+
     if not df_route_cc.empty:
         w_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
         s_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
         m_col = next((c for c in df_route_cc.columns if "module" in str(c).lower()), "Module")
         t_col = next((c for c in df_route_cc.columns if "tool" in str(c).lower()), "Process Tool")
+        rec_p_col = next((c for c in df_route_cc.columns if "recipe" in str(c).lower()), "Recipe")
+        cp_c_cc = next((c for c in df_route_cc.columns if "check point" in str(c).lower()), "Check point")
+        res_img_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "result"), "Result")
         f_col = next((c for c in df_route_cc.columns if "check out" in str(c).lower()), "Check out Time")
         d_col = next((c for c in df_route_cc.columns if "description" in str(c).lower()), "Step description")
         spc_d_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "spc data"), "")
@@ -11474,9 +12415,13 @@ with all_tabs[6]:
 
         if w_col in df_route_cc.columns:
             w_list_cc = df_route_cc[w_col].tolist()
-            f_list_cc = [str(x).strip().upper() for x in df_route_cc[f_col].tolist()] if f_col in df_route_cc.columns else [""] * len(w_list_cc)
+            f_opt_raw = [str(x).strip() for x in df_route_cc[f_col].tolist()] if f_col in df_route_cc.columns else [""] * len(w_list_cc)
+            f_list_cc = [x.upper() for x in f_opt_raw]
             m_list_cc = df_route_cc[m_col].tolist() if m_col in df_route_cc.columns else [""] * len(w_list_cc)
             t_list_cc = df_route_cc[t_col].tolist() if t_col in df_route_cc.columns else [""] * len(w_list_cc)
+            rec_p_list = df_route_cc[rec_p_col].tolist() if rec_p_col in df_route_cc.columns else [""] * len(w_list_cc)
+            cp_list_cc = df_route_cc[cp_c_cc].tolist() if cp_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+            res_img_list = df_route_cc[res_img_col].tolist() if res_img_col in df_route_cc.columns else [""] * len(w_list_cc)
             s_list_cc = df_route_cc[s_col].tolist() if s_col in df_route_cc.columns else [""] * len(w_list_cc)
             d_list_cc = df_route_cc[d_col].tolist() if d_col in df_route_cc.columns else [""] * len(w_list_cc)
             spc_d_list = df_route_cc[spc_d_col].tolist() if spc_d_col and spc_d_col in df_route_cc.columns else [""] * len(w_list_cc)
@@ -11486,32 +12431,98 @@ with all_tabs[6]:
             lcl_list_cc = df_route_cc[lcl_c_cc].tolist() if lcl_c_cc and lcl_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
             spc_r_list = df_route_cc[spc_r_col].tolist() if spc_r_col and spc_r_col in df_route_cc.columns else [""] * len(w_list_cc)
 
-            def _resolve_case_module(wafer_idxs, pos_in_wafer):
-                """若異常發生於製程站點直接歸入該 Module；若發生於 ME 量測/檢驗站點則自動回溯前一個非量測、非 SKIP 製程站點之 Module"""
+            # 同步彙整母表 (route_template) 各 SPC Group 已有數值之點位，確保即使未填 5 點亦能於 SPC Chart 完整繪出並標紅點
+            route_spc_pts_by_grp = {}
+            for r_i_all in range(len(w_list_cc)):
+                if f_list_cc[r_i_all] == "SKIP":
+                    continue
+                g_s_all = str(spc_g_list[r_i_all] or "").strip()
+                w_s_all = str(w_list_cc[r_i_all] or "").strip()
+                v_f_all = _parse_first_float(spc_d_list[r_i_all])
+                if g_s_all and w_s_all and v_f_all is not None:
+                    route_spc_pts_by_grp.setdefault(g_s_all.upper(), []).append({
+                        "wafer_id": w_s_all,
+                        "avg": v_f_all,
+                        "time": format_spc_time_str(f_opt_raw[r_i_all]),
+                    })
+
+            def _build_merged_spc_series(grp_name, focus_w, focus_val_num):
+                g_u = str(grp_name or "").strip().upper()
+                matched_k = _find_matching_spc_group_key(spc_recs_cc, grp_name)
+                base_pts = [
+                    {"wafer_id": str(p["wafer_id"]).strip(), "avg": float(p["avg"]), "time": str(p.get("time", ""))}
+                    for p in (spc_recs_cc.get(matched_k, []) if matched_k else [])
+                ]
+                seen_w = {p["wafer_id"].upper(): idx_p for idx_p, p in enumerate(base_pts)}
+                for rp in route_spc_pts_by_grp.get(g_u, []):
+                    wu = rp["wafer_id"].upper()
+                    if wu not in seen_w:
+                        seen_w[wu] = len(base_pts)
+                        base_pts.append(dict(rp))
+                    elif wu == str(focus_w).strip().upper() and focus_val_num is not None:
+                        base_pts[seen_w[wu]]["avg"] = float(focus_val_num)
+                if focus_val_num is not None and str(focus_w).strip().upper() not in seen_w:
+                    base_pts.append({"wafer_id": str(focus_w).strip(), "avg": float(focus_val_num), "time": ""})
+                return base_pts
+
+            def _resolve_case_module_and_tool(wafer_idxs, pos_in_wafer):
+                """回傳異常歸屬之 (Module, Tool ID, Tool Name)：若為 ME 站點則自動回溯前一個非量測、非 SKIP 製程站點"""
                 row_i = wafer_idxs[pos_in_wafer]
                 c_mod = mod_norm_lookup.get(str(m_list_cc[row_i]).strip().upper(), "")
-                if c_mod and c_mod != "ME":
-                    return c_mod
                 c_tool = _match_route_tool_to_canonical(str(t_list_cc[row_i]).strip())
-                if not c_mod and c_tool:
+                target_idx = None
+                if c_mod and c_mod != "ME":
+                    target_idx = row_i
+                elif not c_mod and c_tool:
                     for cm_cand, ctid_cand, _ in CASE_CENTER_TOOLS:
                         if ctid_cand.upper() == c_tool.upper() and cm_cand != "ME":
-                            return cm_cand
-                for back_p in range(pos_in_wafer - 1, -1, -1):
-                    bi = wafer_idxs[back_p]
-                    if f_list_cc[bi] == "SKIP":
-                        continue
-                    bm_raw = str(m_list_cc[bi]).strip()
-                    bt_canon = _match_route_tool_to_canonical(str(t_list_cc[bi]).strip())
-                    if is_me_measurement_step(bm_raw, bt_canon):
-                        continue
-                    bm_norm = mod_norm_lookup.get(bm_raw.upper(), "")
-                    if bm_norm and bm_norm != "ME":
-                        return bm_norm
-                    for cm_cand, ctid_cand, _ in CASE_CENTER_TOOLS:
-                        if ctid_cand.upper() == bt_canon.upper() and cm_cand != "ME":
-                            return cm_cand
-                return c_mod or "ME"
+                            target_idx = row_i
+                            break
+
+                if target_idx is None:
+                    for back_p in range(pos_in_wafer - 1, -1, -1):
+                        bi = wafer_idxs[back_p]
+                        if f_list_cc[bi] == "SKIP":
+                            continue
+                        bm_raw = str(m_list_cc[bi]).strip()
+                        bt_canon = _match_route_tool_to_canonical(str(t_list_cc[bi]).strip())
+                        if is_me_measurement_step(bm_raw, bt_canon):
+                            continue
+                        target_idx = bi
+                        break
+
+                if target_idx is None:
+                    target_idx = row_i
+
+                t_mod_raw = str(m_list_cc[target_idx]).strip()
+                t_tool_raw = str(t_list_cc[target_idx]).strip()
+                t_desc_raw = str(d_list_cc[target_idx]).strip()
+                t_rec_raw = str(rec_p_list[target_idx]).strip()
+                canon_tid = _match_route_tool_to_canonical(t_tool_raw)
+                canon_mod = mod_norm_lookup.get(t_mod_raw.upper(), "")
+                resolved_tname = ""
+
+                if canon_tid.upper() == "SE-003":
+                    comb_u = f"{t_tool_raw} {t_desc_raw} {t_rec_raw}".upper()
+                    if "CU" in comb_u and "TI" not in comb_u and "AL" not in comb_u:
+                        resolved_tname = "Sputter-Cu"
+                    elif ("TI" in comb_u or "AL" in comb_u) and "CU" in comb_u:
+                        resolved_tname = "Sputter-Ti/Al & Cu"
+                    else:
+                        resolved_tname = "Sputter-Ti/Al"
+                    canon_mod = canon_mod or "PVD"
+                else:
+                    for cm_cand, ctid_cand, ctname_cand in CASE_CENTER_TOOLS:
+                        if ctid_cand.upper() == canon_tid.upper():
+                            resolved_tname = ctname_cand
+                            if not canon_mod:
+                                canon_mod = cm_cand
+                            break
+
+                final_mod = canon_mod or "ME"
+                final_tid = canon_tid or "—"
+                final_tname = resolved_tname or t_desc_raw or final_tid
+                return final_mod, final_tid, final_tname
 
             wafer_buckets = {}
             for idx_cc, wid_raw in enumerate(w_list_cc):
@@ -11520,7 +12531,7 @@ with all_tabs[6]:
                     wafer_buckets.setdefault(wid_s, []).append(idx_cc)
 
             for wid_s, idxs in wafer_buckets.items():
-                # 統計此晶圓各站點之 SPC OOC 與 Wafer Check Defect Case (忽略 SKIP 站點)
+                # 掃描此晶圓各站點之 SPC OOC Case 與 Wafer Check Defect Case (忽略 SKIP 站點)
                 for pos_i, r_idx in enumerate(idxs):
                     if f_list_cc[r_idx] == "SKIP":
                         continue
@@ -11533,23 +12544,83 @@ with all_tabs[6]:
                     )
                     saved_res_u = str(spc_r_list[r_idx] or "").strip().upper()
                     eff_res_u = auto_ev.upper() if auto_ev else saved_res_u
+
                     if eff_res_u == "OOC":
-                        attr_mod = _resolve_case_module(idxs, pos_i)
+                        attr_mod, attr_tid, attr_tname = _resolve_case_module_and_tool(idxs, pos_i)
+                        st_lbl = clean_step(s_list_cc[r_idx])
+                        grp_lbl = str(spc_g_list[r_idx] or "").strip()
+                        val_lbl = str(spc_d_list[r_idx] or "").strip()
+                        desc_lbl = str(d_list_cc[r_idx] or "").strip()
+                        c_db_key = make_abnormal_case_db_key("OOC", wid_s, st_lbl)
+                        saved_abn = abnormal_case_db_map.get(c_db_key, {})
+                        c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
+                        c_fb = str(saved_abn.get("feedback", "")).strip()
+
+                        tgt_num = _parse_first_float(tgt_list_cc[r_idx])
+                        ucl_num = _parse_first_float(ucl_list_cc[r_idx])
+                        lcl_num = _parse_first_float(lcl_list_cc[r_idx])
+                        val_num = _parse_first_float(val_lbl)
+                        merged_pts = _build_merged_spc_series(grp_lbl, wid_s, val_num)
+                        svg_chart = build_inline_spc_ooc_svg(grp_lbl, tgt_num, ucl_num, lcl_num, merged_pts, focus_wid=wid_s)
+
+                        ooc_cases_list.append({
+                            "case_kind": "OOC",
+                            "db_key": c_db_key,
+                            "Module": attr_mod,
+                            "Tool ID": attr_tid,
+                            "Tool Name": attr_tname,
+                            "Status": c_status,
+                            "spc_group": grp_lbl,
+                            "spc_val": val_lbl,
+                            "target_str": str(tgt_list_cc[r_idx] or "").strip(),
+                            "ucl_str": str(ucl_list_cc[r_idx] or "").strip(),
+                            "lcl_str": str(lcl_list_cc[r_idx] or "").strip(),
+                            "wafer_id": wid_s,
+                            "step": st_lbl,
+                            "step_desc": desc_lbl,
+                            "_raw_feedback": c_fb,
+                            "_chart_svg": svg_chart,
+                        })
+
                         if attr_mod in module_ooc_counts:
-                            module_ooc_counts[attr_mod] += 1
-                            st_lbl = clean_step(s_list_cc[r_idx])
-                            grp_lbl = str(spc_g_list[r_idx] or "").strip()
-                            val_lbl = str(spc_d_list[r_idx] or "").strip()
-                            tag_s = f"{wid_s} S{st_lbl}" + (f" [{grp_lbl}: {val_lbl}]" if grp_lbl else "")
+                            tag_s = f"{wid_s} S{st_lbl} [{c_status}]" + (f" {grp_lbl}: {val_lbl}" if grp_lbl else "")
                             module_ooc_details[attr_mod].append(tag_s)
+                            if c_status != "Close":
+                                module_ooc_counts[attr_mod] += 1
+
                     elif eff_res_u == "DEFECT":
-                        attr_mod = _resolve_case_module(idxs, pos_i)
+                        attr_mod, attr_tid, attr_tname = _resolve_case_module_and_tool(idxs, pos_i)
+                        st_lbl = clean_step(s_list_cc[r_idx])
+                        desc_lbl = str(d_list_cc[r_idx] or "").strip()
+                        cp_raw_s = re.sub(r"\s+", " ", str(cp_list_cc[r_idx] or "").strip())
+                        img_raw_s = str(res_img_list[r_idx] or "").strip()
+                        c_db_key = make_abnormal_case_db_key("DEF", wid_s, st_lbl)
+                        saved_abn = abnormal_case_db_map.get(c_db_key, {})
+                        c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
+                        c_dtype = str(saved_abn.get("defect_type", "")).strip() or cp_raw_s or "待分類"
+                        c_fb = str(saved_abn.get("feedback", "")).strip()
+
+                        defect_cases_list.append({
+                            "case_kind": "DEF",
+                            "db_key": c_db_key,
+                            "Module": attr_mod,
+                            "Tool ID": attr_tid,
+                            "Tool Name": attr_tname,
+                            "Status": c_status,
+                            "Defect Type": c_dtype,
+                            "wafer_id": wid_s,
+                            "step": st_lbl,
+                            "step_desc": desc_lbl,
+                            "check_point": cp_raw_s,
+                            "defect_img_url": img_raw_s,
+                            "_raw_feedback": c_fb,
+                        })
+
                         if attr_mod in module_defect_counts:
-                            module_defect_counts[attr_mod] += 1
-                            st_lbl = clean_step(s_list_cc[r_idx])
-                            desc_lbl = str(d_list_cc[r_idx] or "").strip()
-                            tag_d = f"{wid_s} S{st_lbl}" + (f" ({desc_lbl})" if desc_lbl else "")
+                            tag_d = f"{wid_s} S{st_lbl} [{c_status}] ({c_dtype})"
                             module_defect_details[attr_mod].append(tag_d)
+                            if c_status != "Close":
+                                module_defect_counts[attr_mod] += 1
 
                 if any(f_list_cc[i] == "SCRP" for i in idxs):
                     continue
@@ -11656,11 +12727,20 @@ with all_tabs[6]:
     if df_route_cc.empty:
         st.warning(f"⚠️ 目前無法連線讀取雲端母表計算即時 WIP：{cc_route_status}")
 
+    st_order_cc = {"Open": 0, "Ongoing": 1, "Close": 2}
+    mod_order_cc = {m: idx_m for idx_m, m in enumerate(CASE_CENTER_MODULES)}
+    ooc_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
+    defect_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
+
     render_case_center_fragment(
         module_summary_rows,
         tool_detail_map,
         tool_wip_wafers_map,
         case_db_map,
+        view_mode=cc_view_mode,
+        ooc_cases_list=ooc_cases_list,
+        defect_cases_list=defect_cases_list,
+        abnormal_case_db_map=abnormal_case_db_map,
     )
 
 
