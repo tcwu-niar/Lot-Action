@@ -5367,17 +5367,198 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
             styled_shipped = df_shipped.style.apply(_style_this_week_shipped, axis=1)
 
-            st.dataframe(
-                styled_shipped,
-                hide_index=True,
-                use_container_width=True,
-                column_config={
-                    "經過時間": st.column_config.NumberColumn(
-                        "經過時間",
-                        format="%d 天"
+            # 左右並排：左側維持緊湊剛好包覆 8 欄的表格寬度，右側放置 Wafer ID vs 經過時間 Chart，高度自動對齊
+            panel_h = min(max(len(df_shipped) * 35 + 42, 300), 480)
+            sh_tbl_col, sh_chart_col = st.columns([4.75, 5.25], gap="medium")
+
+            with sh_tbl_col:
+                st.dataframe(
+                    styled_shipped,
+                    hide_index=True,
+                    use_container_width=True,
+                    height=panel_h,
+                    column_config={
+                        "經過時間": st.column_config.NumberColumn(
+                            "經過時間",
+                            format="%d 天"
+                        )
+                    }
+                )
+
+            with sh_chart_col:
+                chart_rows = []
+                for _, r_sh in df_shipped.iterrows():
+                    el_val = r_sh.get("經過時間")
+                    if pd.notna(el_val):
+                        chart_rows.append({
+                            "wid": str(r_sh.get("ID (Wafer)", "")).strip(),
+                            "days": int(round(float(el_val))),
+                            "shuttle": str(r_sh.get("Shuttle Name", "")).strip(),
+                            "owner": str(r_sh.get("Owner", "")).strip(),
+                            "team": str(r_sh.get("團隊", "")).strip(),
+                            "tech": str(r_sh.get("Tech.", "")).strip(),
+                            "ko": str(r_sh.get("下線日期", "")).strip(),
+                            "ship": str(r_sh.get("出貨日", "")).strip(),
+                            "this_wk": bool(_is_shipped_this_week(r_sh.get("出貨日", ""))),
+                        })
+
+                if chart_rows:
+                    avg_days = round(sum(x["days"] for x in chart_rows) / len(chart_rows), 1)
+                    chart_payload_json = json.dumps(
+                        {"items": chart_rows, "avg": avg_days, "height": panel_h},
+                        ensure_ascii=False,
                     )
-                }
-            )
+                    shipped_chart_html = f"""
+                    <!DOCTYPE html>
+                    <html>
+                    <head>
+                    <meta charset="utf-8">
+                    <script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+                    <style>
+                        * {{ box-sizing: border-box; font-family: 'Microsoft JhengHei', sans-serif; }}
+                        html, body {{ margin: 0; padding: 0; background: transparent; overflow: hidden; }}
+                        .sh-chart-card {{
+                            width: 100%;
+                            height: {panel_h}px;
+                            border: 1px solid #e6eaf1;
+                            border-radius: 8px;
+                            background: #ffffff;
+                            padding: 8px 10px 4px 10px;
+                            display: flex;
+                            flex-direction: column;
+                        }}
+                        .sh-chart-hdr {{
+                            display: flex;
+                            justify-content: space-between;
+                            align-items: center;
+                            padding: 2px 6px 4px 6px;
+                            font-size: 13px;
+                            color: #495057;
+                            flex-shrink: 0;
+                        }}
+                        #sh_plot_div {{
+                            width: 100%;
+                            flex: 1;
+                            min-height: 0;
+                        }}
+                    </style>
+                    </head>
+                    <body>
+                        <div class="sh-chart-card">
+                            <div class="sh-chart-hdr">
+                                <span style="font-weight: 700; color: #212529;">📊 Shipped Wafers 經過時間</span>
+                                <span id="sh_stat_badge" style="font-size: 12px; color: #495057; background: #f8f9fa; border: 1px solid #e9ecef; border-radius: 12px; padding: 2px 10px;"></span>
+                            </div>
+                            <div id="sh_plot_div"></div>
+                        </div>
+                    <script>
+                    const PAYLOAD = {chart_payload_json};
+                    const ITEMS = PAYLOAD.items || [];
+                    const AVG_V = PAYLOAD.avg || 0;
+
+                    function esc(s) {{
+                        return String(s || '')
+                            .replace(/&/g, '&amp;')
+                            .replace(/</g, '&lt;')
+                            .replace(/>/g, '&gt;');
+                    }}
+
+                    document.getElementById('sh_stat_badge').innerHTML =
+                        `共 <b>${{ITEMS.length}}</b> 片 ｜ 平均經過時間: <b style="color:#198754;">${{AVG_V}} 天</b>`;
+
+                    function renderShippedPlot() {{
+                        if (typeof Plotly === 'undefined') return;
+                        const xWids = ITEMS.map(d => d.wid);
+                        const yDays = ITEMS.map(d => d.days);
+                        const maxY = Math.max(...yDays, AVG_V, 10);
+
+                        const barColors = ITEMS.map(d => d.this_wk ? '#0d6efd' : '#4dabf7');
+                        const barBorders = ITEMS.map(d => d.this_wk ? '#0a58ca' : '#1c7ed6');
+
+                        const traceBar = {{
+                            x: xWids,
+                            y: yDays,
+                            type: 'bar',
+                            width: ITEMS.length <= 4 ? 0.38 : (ITEMS.length <= 8 ? 0.52 : undefined),
+                            marker: {{
+                                color: barColors,
+                                line: {{ color: barBorders, width: 1.2 }}
+                            }},
+                            text: yDays.map(v => v + ' 天'),
+                            textposition: 'outside',
+                            textfont: {{ size: 11.5, color: '#212529' }},
+                            cliponaxis: false,
+                            hovertext: ITEMS.map(d =>
+                                `<b>${{esc(d.wid)}}</b> (${{esc(d.shuttle)}})` +
+                                `<br>Tech.: ${{esc(d.tech || '—')}} ｜ Owner: ${{esc(d.owner || '—')}}` +
+                                `<br>團隊: ${{esc(d.team || '—')}}` +
+                                `<br>下線日期: ${{esc(d.ko || '—')}} ➔ 出貨日: ${{esc(d.ship || '—')}}` +
+                                `<br>經過時間: <b>${{d.days}} 天</b>`
+                            ),
+                            hoverinfo: 'text',
+                            name: '經過時間'
+                        }};
+
+                        const shapes = [];
+                        if (ITEMS.length >= 2) {{
+                            shapes.push({{
+                                type: 'line',
+                                xref: 'paper',
+                                x0: 0,
+                                x1: 1,
+                                y0: AVG_V,
+                                y1: AVG_V,
+                                line: {{ color: '#198754', width: 1.5, dash: 'dash' }}
+                            }});
+                        }}
+
+                        const layout = {{
+                            margin: {{ l: 58, r: 18, t: 22, b: ITEMS.length > 5 ? 86 : 62 }},
+                            xaxis: {{
+                                title: {{ text: 'Wafer ID', standoff: 14, font: {{ size: 12.5 }} }},
+                                type: 'category',
+                                categoryorder: 'array',
+                                categoryarray: xWids,
+                                tickangle: ITEMS.length > 5 ? -35 : 0,
+                                tickfont: {{ size: 11.5 }},
+                                automargin: true,
+                                gridcolor: '#f8f9fa'
+                            }},
+                            yaxis: {{
+                                title: {{ text: '經過時間 (天)', standoff: 10, font: {{ size: 12.5 }} }},
+                                range: [0, maxY * 1.18],
+                                automargin: true,
+                                gridcolor: '#eef0f2',
+                                zeroline: true,
+                                zerolinecolor: '#dee2e6'
+                            }},
+                            shapes: shapes,
+                            showlegend: false,
+                            hovermode: 'closest',
+                            plot_bgcolor: '#ffffff',
+                            paper_bgcolor: '#ffffff'
+                        }};
+
+                        Plotly.react(
+                            document.getElementById('sh_plot_div'),
+                            [traceBar],
+                            layout,
+                            {{ responsive: true, displaylogo: false }}
+                        );
+                    }}
+
+                    if (typeof Plotly !== 'undefined') {{
+                        renderShippedPlot();
+                    }} else {{
+                        window.addEventListener('load', renderShippedPlot);
+                    }}
+                    </script>
+                    </body>
+                    </html>
+                    """
+                    components.html(shipped_chart_html, height=panel_h + 4, scrolling=False)
+                else:
+                    st.info("目前篩選的已出貨晶圓尚無可繪圖的經過時間數據。")
         else:
             st.info("目前所選的篩選條件下無已出貨的晶圓。")
     else:
