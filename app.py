@@ -229,9 +229,23 @@ def is_me_measurement_step(mod_val, canon_tool_val):
 def get_case_tool_db_key(tid, tname=""):
     """為共用機台編號之雙腔體設備 (如 SE-003 Sputter-Ti/Al 與 Sputter-Cu) 產生獨立雲端儲存鍵值，免改 GAS 即可分開紀錄"""
     tid_s = str(tid).strip()
+    tid_u = tid_s.upper()
     tname_u = str(tname).strip().upper()
-    if tid_s.upper() == "SE-003" and "CU" in tname_u and "TI" not in tname_u:
+    if tid_u == "SE-003-CU" or (tid_u == "SE-003" and "CU" in tname_u and "TI" not in tname_u):
         return "SE-003-CU"
+    if tid_u == "SE-003-TI":
+        return "SE-003"
+    return tid_s
+
+def get_case_tool_badge_label(tid, tname=""):
+    """回傳 Module 總表『模組機台狀態』色塊顯示之機台名稱（PVD 雙腔體分別顯示 SE-003-Ti 與 SE-003-Cu）"""
+    tid_s = str(tid).strip()
+    tid_u = tid_s.upper()
+    tname_u = str(tname).strip().upper()
+    if tid_u in ("SE-003", "SE-003-TI", "SE-003-CU"):
+        if tid_u == "SE-003-CU" or ("CU" in tname_u and "TI" not in tname_u):
+            return "SE-003-Cu"
+        return "SE-003-Ti"
     return tid_s
 
 def map_case_db_key_to_physical_tid(db_key):
@@ -3446,10 +3460,11 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 "updated_at": upd_v,
             })
 
+        sev_order_ppt = {"DACT": 2, "PM": 1, "UP": 0}
         for phys_tk, entries in grouped_case_entries.items():
-            latest_entry = max(entries, key=lambda e: e["updated_at"])
-            shared_st = latest_entry["state"]
-            shared_hd = latest_entry["had_downtime"]
+            worst_entry = max(entries, key=lambda e: (sev_order_ppt.get(e["state"], 0), e["updated_at"]))
+            shared_st = worst_entry["state"]
+            shared_hd = any(bool(e["had_downtime"]) for e in entries)
             if len(entries) == 1:
                 agg_note = entries[0]["note"]
             else:
@@ -6931,6 +6946,25 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, db_key, wip_wafers_in
             st.session_state.pop(oth_key, None)
             st.rerun()
 
+def _open_case_notepad_clean(mod_name, tool_id, tool_name, db_key, tool_wip_wafers_map, case_db_map):
+    for k_pop in (
+        f"cc_notepad_txt_{db_key}",
+        f"cc_others_txt_{db_key}",
+        f"cc_state_sel_{db_key}",
+        f"cc_down_chk_{db_key}",
+        f"cc_down_hrs_{db_key}",
+    ):
+        st.session_state.pop(k_pop, None)
+    st.session_state.case_notepad_open = True
+    show_case_notepad_dialog(
+        mod_name,
+        tool_id,
+        tool_name,
+        db_key,
+        tool_wip_wafers_map.get((mod_name, tool_id), []),
+        case_db_map.get(db_key.upper(), {}),
+    )
+
 @optional_fragment
 def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_wafers_map, case_db_map):
     if st.session_state.case_notepad_open and "case_center_save_action" not in st.session_state:
@@ -6939,65 +6973,249 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         st.session_state.case_tool_table_ver += 1
         st.session_state.pop(old_tkey, None)
 
+    # 隱藏觸發按鈕池：供上方 HTML Module 總表點擊列切換 Module 或直接點擊機台色塊開啟 NotePad
+    clicked_from_pill = None
+    try:
+        hidden_ctx = st.container(key="cc_hidden_triggers_box")
+    except TypeError:
+        hidden_ctx = st.container()
+
+    with hidden_ctx:
+        st.markdown('<span class="cc-hidden-bank-marker"></span>', unsafe_allow_html=True)
+        for m_row in module_summary_rows:
+            m_nm = m_row["Module"]
+            if st.button(f"__CC_MOD__::{m_nm}", key=f"cc_hid_mod_{m_nm}"):
+                if st.session_state.case_selected_module != m_nm:
+                    st.session_state.case_selected_module = m_nm
+                    st.session_state.case_tool_table_ver += 1
+        for m_nm, t_list in tool_detail_map.items():
+            for t_it in t_list:
+                dbk_h = t_it.get("_db_key", get_case_tool_db_key(t_it["Tool ID"], t_it["Tool Name"]))
+                if st.button(
+                    f"__CC_PILL__::{m_nm}::{dbk_h}",
+                    key=f"cc_hid_pill_{m_nm}_{dbk_h}_{st.session_state.case_tool_table_ver}",
+                ):
+                    if st.session_state.case_selected_module != m_nm:
+                        st.session_state.case_selected_module = m_nm
+                        st.session_state.case_tool_table_ver += 1
+                    clicked_from_pill = (m_nm, t_it)
+
     st.markdown(
-        "<div style='font-size: 16px; font-weight: bold; margin-bottom: 4px;'>"
+        "<div style='font-size: 16px; font-weight: bold; margin-bottom: 6px;'>"
         "📌 Module 總表 <span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-        "（點擊任一列左側核取方塊，下方即自動切換為該 Module 所屬機台清單）</span></div>",
+        "（點擊任一列左側核取方塊或列空白處，下方即自動切換為該 Module 所屬機台清單；直接點擊右側機台色塊可快速開啟 NotePad）</span></div>",
         unsafe_allow_html=True,
     )
 
-    pre_mod_state = st.session_state.get("case_module_summary_table", {})
-    pre_rows = pre_mod_state.get("selection", {}).get("rows", []) if isinstance(pre_mod_state, dict) else []
-    if pre_rows and 0 <= pre_rows[0] < len(module_summary_rows):
-        cand_mod = module_summary_rows[pre_rows[0]]["Module"]
-        if cand_mod != st.session_state.case_selected_module:
-            st.session_state.case_selected_module = cand_mod
-            st.session_state.case_tool_table_ver += 1
-
-    df_mod_sum = pd.DataFrame(module_summary_rows)
     sel_mod_curr = st.session_state.case_selected_module
 
-    def _style_mod_table(row):
-        is_sel = (str(row["Module"]) == sel_mod_curr)
-        has_down = (str(row["本週停機"]).strip() != "")
-        styles = []
-        for col_n in row.index:
-            s = "text-align: center; "
-            if is_sel:
-                s += "background-color: #e7f1ff; font-weight: bold; "
-            if col_n == "本週停機" and has_down:
-                s += "color: #c92a2a; font-weight: bold; "
-                if not is_sel:
-                    s += "background-color: #fff5f5; "
-            elif is_sel:
-                s += "color: #0d6efd; "
-            styles.append(s)
-        return styles
+    mod_sum_parts = [
+        """
+        <style>
+        .st-key-cc_hidden_triggers_box,
+        div[data-testid="stVerticalBlock"]:has(.cc-hidden-bank-marker):not(:has([data-testid="stVerticalBlock"])) {
+            position: fixed !important;
+            left: -9999px !important;
+            top: 0 !important;
+            width: 1px !important;
+            height: 1px !important;
+            overflow: hidden !important;
+            opacity: 0 !important;
+            pointer-events: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+        .cc-mod-sum-wrap {
+            width: 100%;
+            overflow-x: auto;
+            border-radius: 8px;
+            border: 1px solid #e6eaf1;
+            background: #ffffff;
+            margin-bottom: 4px;
+        }
+        table.cc-mod-sum-table {
+            width: 100%;
+            min-width: 1040px;
+            border-collapse: collapse;
+            font-family: 'Microsoft JhengHei', 'Segoe UI', sans-serif;
+            font-size: 13.5px;
+            color: #212529;
+        }
+        table.cc-mod-sum-table thead th {
+            background-color: #f8f9fa;
+            color: #6c757d;
+            font-weight: 600;
+            font-size: 13px;
+            padding: 8px 12px;
+            border-bottom: 1px solid #e6eaf1;
+            border-right: 1px solid #eef0f2;
+            text-align: left;
+            white-space: nowrap;
+        }
+        table.cc-mod-sum-table thead th.cc-th-status {
+            text-align: center;
+            font-size: 16.5px;
+            font-weight: 600;
+            color: #212529;
+            letter-spacing: 0.8px;
+            border-right: none;
+        }
+        table.cc-mod-sum-table tbody tr {
+            border-bottom: 1px solid #eef0f2;
+            cursor: pointer;
+            transition: background-color 0.12s ease;
+        }
+        table.cc-mod-sum-table tbody tr:last-child {
+            border-bottom: none;
+        }
+        table.cc-mod-sum-table tbody tr:hover td:not(.cc-ms-down-td):not(.cc-ms-sel-td) {
+            background-color: #f8fbff;
+        }
+        table.cc-mod-sum-table tbody td {
+            padding: 6px 12px;
+            height: 36px;
+            vertical-align: middle;
+            border-right: 1px solid #eef0f2;
+        }
+        table.cc-mod-sum-table tbody td:last-child {
+            border-right: none;
+        }
+        .cc-ms-chk {
+            width: 16px;
+            height: 16px;
+            border-radius: 4px;
+            border: 1.5px solid #ced4da;
+            background: #ffffff;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 11px;
+            line-height: 1;
+            color: transparent;
+            margin: 0 auto;
+            transition: all 0.12s ease;
+        }
+        .cc-ms-chk.checked {
+            background: #0d6efd;
+            border-color: #0d6efd;
+            color: #ffffff;
+            font-weight: bold;
+        }
+        .cc-pill-grid {
+            display: grid;
+            grid-template-columns: repeat(6, minmax(106px, 138px));
+            gap: 16px;
+            align-items: center;
+            justify-content: start;
+            padding: 1px 8px;
+        }
+        .cc-tool-pill {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            height: 24px;
+            padding: 0 8px;
+            border-radius: 5px;
+            border: 1px solid #262626;
+            font-family: 'Calibri', 'Segoe UI', 'Microsoft JhengHei', sans-serif;
+            font-size: 12.5px;
+            font-weight: 700;
+            letter-spacing: 0.2px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            user-select: none;
+            cursor: pointer;
+            transition: transform 0.1s ease, box-shadow 0.12s ease, filter 0.12s ease;
+        }
+        .cc-tool-pill:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 2px 5px rgba(0, 0, 0, 0.2);
+            filter: brightness(1.03);
+        }
+        .cc-pill-up {
+            background-color: #92d050;
+            color: #ffffff;
+            text-shadow: 0 0.5px 1px rgba(0, 0, 0, 0.18);
+        }
+        .cc-pill-dact {
+            background-color: #c00000;
+            color: #ffffff;
+        }
+        .cc-pill-pm {
+            background-color: #ffc000;
+            color: #212529;
+        }
+        </style>
+        <div class="cc-mod-sum-wrap">
+        <table class="cc-mod-sum-table">
+            <thead>
+                <tr>
+                    <th style="width: 38px; text-align: center; padding: 8px 6px;"></th>
+                    <th style="width: 92px;">Module</th>
+                    <th style="width: 108px;">當站Wafer數</th>
+                    <th style="width: 155px;">本週停機</th>
+                    <th class="cc-th-status">模組機台狀態</th>
+                </tr>
+            </thead>
+            <tbody>
+        """
+    ]
 
-    styled_mod_df = df_mod_sum.style.apply(_style_mod_table, axis=1)
-    mod_h = len(df_mod_sum) * 35 + 40
+    for m_row in module_summary_rows:
+        m_nm = str(m_row["Module"])
+        wip_cnt = int(m_row.get("當站Wafer數", 0))
+        down_str = str(m_row.get("本週停機", "")).strip()
+        is_sel = (m_nm == sel_mod_curr)
+        has_down = (down_str != "")
 
-    mod_sel = st.dataframe(
-        styled_mod_df,
-        use_container_width=True,
-        hide_index=True,
-        height=mod_h,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="case_module_summary_table",
-        column_config={
-            "Module": st.column_config.TextColumn("Module", width="small"),
-            "當站Wafer數": st.column_config.NumberColumn("當站Wafer數", format="%d"),
-            "本週停機": st.column_config.TextColumn("本週停機", width="large"),
-        },
-    )
+        chk_cls = "cc-ms-chk checked" if is_sel else "cc-ms-chk"
+        sel_td_cls = " class='cc-ms-sel-td'" if is_sel else ""
+        sel_td_style = "background-color:#e7f1ff; color:#0d6efd; font-weight:bold;" if is_sel else ""
 
-    picked_mod_rows = mod_sel.get("selection", {}).get("rows", [])
-    if picked_mod_rows:
-        new_mod = module_summary_rows[picked_mod_rows[0]]["Module"]
-        if new_mod != st.session_state.case_selected_module:
-            st.session_state.case_selected_module = new_mod
-            st.session_state.case_tool_table_ver += 1
+        if has_down:
+            down_td_cls = " class='cc-ms-down-td'"
+            down_bg = "#e7f1ff" if is_sel else "#fff5f5"
+            down_style = f"background-color:{down_bg}; color:#c92a2a; font-weight:bold;"
+        else:
+            down_td_cls = sel_td_cls
+            down_style = sel_td_style
+
+        pills_html_list = []
+        for t_pill in m_row.get("_tool_pills", []):
+            p_lbl = t_pill["label"]
+            p_state = str(t_pill.get("state", "UP")).upper()
+            p_dbk = t_pill["db_key"]
+            p_tname = t_pill.get("tool_name", "")
+            p_wip = int(t_pill.get("wip", 0))
+            if p_state == "DACT":
+                p_cls = "cc-tool-pill cc-pill-dact"
+            elif p_state == "PM":
+                p_cls = "cc-tool-pill cc-pill-pm"
+            else:
+                p_cls = "cc-tool-pill cc-pill-up"
+
+            tip_txt = f"[{p_state}] {p_lbl} ({p_tname}) ｜ 當站 WIP: {p_wip} 片（點擊直接開啟機台 NotePad）"
+            trig_np = html_lib.escape(f"__CC_PILL__::{m_nm}::{p_dbk}")
+            pills_html_list.append(
+                f"<span class='{p_cls}' data-cc-pill-btn='{trig_np}' title='{html_lib.escape(tip_txt)}'>"
+                f"{html_lib.escape(p_lbl)}</span>"
+            )
+
+        trig_mod = html_lib.escape(f"__CC_MOD__::{m_nm}")
+        mod_sum_parts.append(
+            f"<tr class='cc-mod-sum-tr' data-cc-mod-btn='{trig_mod}' title='點擊切換至 {html_lib.escape(m_nm)} 機台明細'>"
+            f"<td style='text-align:center; padding:6px;'>"
+            f"<span class='{chk_cls}'>✓</span></td>"
+            f"<td{sel_td_cls} style='{sel_td_style}'>{html_lib.escape(m_nm)}</td>"
+            f"<td{sel_td_cls} style='text-align:right; font-variant-numeric:tabular-nums; {sel_td_style}'>{wip_cnt}</td>"
+            f"<td{down_td_cls} style='{down_style}'>{html_lib.escape(down_str)}</td>"
+            f"<td><div class='cc-pill-grid'>{''.join(pills_html_list)}</div></td>"
+            f"</tr>"
+        )
+
+    mod_sum_parts.append("</tbody></table></div>")
+    st.markdown("".join(mod_sum_parts), unsafe_allow_html=True)
 
     active_mod = st.session_state.case_selected_module
     st.markdown("---")
@@ -7119,7 +7337,7 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
             "PM": "background-color:#ffc107; color:#212529; font-weight:900; font-size:14.5px; letter-spacing:0.5px;",
         }
 
-        # 將連續相同 Tool ID 的機台列分組 (例如 SE-003 之 Sputter-Ti/Al 與 Sputter-Cu 共用機台編號、機況與 WIP)
+        # 將連續相同 Tool ID 的機台列分組 (如 SE-003 之 Sputter-Ti/Al 與 Sputter-Cu 共用 Module / Tool ID / WIP，但各自擁有獨立機況與紀錄)
         idx_t = 0
         total_sub = len(sub_tools)
         while idx_t < total_sub:
@@ -7130,13 +7348,10 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
             grp_span = grp_end - idx_t
             grp_slice = sub_tools[idx_t:grp_end]
 
-            grp_state = str(grp_slice[0].get("機況", "UP")).strip().upper()
-            if grp_state not in ("UP", "DACT", "PM"):
-                grp_state = "UP"
-            grp_had_down = bool(grp_slice[0].get("_had_down", False))
-            grp_hrs_s = str(grp_slice[0].get("_down_hrs", "0"))
-            grp_any_down = (grp_had_down or grp_state == "DACT")
-            grp_has_any_rec = any(str(it.get("_raw_record", "")).strip() != "" for it in grp_slice)
+            grp_any_down = any(
+                bool(it.get("_had_down", False)) or str(it.get("機況", "UP")).strip().upper() == "DACT"
+                for it in grp_slice
+            )
 
             for offset_i, t_item in enumerate(grp_slice):
                 tid_c = t_item["Tool ID"]
@@ -7144,28 +7359,31 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                 wip_c = int(t_item.get("WIP", 0))
                 raw_rec = str(t_item.get("_raw_record", ""))
                 raw_oth = str(t_item.get("_raw_others", ""))
+                row_state = str(t_item.get("機況", "UP")).strip().upper()
+                if row_state not in ("UP", "DACT", "PM"):
+                    row_state = "UP"
+                row_had_down = bool(t_item.get("_had_down", False))
+                row_hrs_s = str(t_item.get("_down_hrs", "0"))
+                row_is_down = (row_had_down or row_state == "DACT")
 
-                tr_cls = "cc-clickable-tr cc-tr-down" if grp_any_down else "cc-clickable-tr"
-                row_txt_style = "color:#c92a2a; font-weight:bold;" if grp_any_down else "color:#212529;"
+                tr_cls = "cc-clickable-tr cc-tr-down" if row_is_down else "cc-clickable-tr"
+                row_txt_style = "color:#c92a2a; font-weight:bold;" if row_is_down else "color:#212529;"
                 shared_txt_style = "color:#c92a2a; font-weight:bold;" if grp_any_down else "color:#212529;"
                 shared_bg_style = "background-color:#fff8f8;" if grp_any_down else "background-color:#ffffff;"
                 wip_style = "color:#0d6efd; font-weight:bold; font-size:15px;" if wip_c > 0 else "color:#6c757d;"
-                st_cell_css = state_cell_styles.get(grp_state, state_cell_styles["UP"])
+                st_cell_css = state_cell_styles.get(row_state, state_cell_styles["UP"])
 
-                show_down_badge_here = grp_had_down and (
-                    grp_span == 1 or bool(raw_rec.strip()) or (not grp_has_any_rec and offset_i == 0)
-                )
                 down_badge_html = ""
-                if show_down_badge_here:
+                if row_had_down:
                     down_badge_html = (
                         f"<div style='margin-bottom:8px;'>"
                         f"<span style='background:#ffe3e3; color:#c92a2a; font-weight:bold; "
                         f"padding:3px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
-                        f"🔴 本週停機 {html_lib.escape(grp_hrs_s)}h"
+                        f"🔴 本週停機 {html_lib.escape(row_hrs_s)}h"
                         f"</span></div>"
                     )
                 rec_html = down_badge_html + render_case_rich_html(raw_rec)
-                if (grp_had_down or grp_state in ("DACT", "PM")) and not grp_has_any_rec and offset_i == 0:
+                if (row_had_down or row_state in ("DACT", "PM")) and not raw_rec.strip():
                     rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充機況與維修/保養進度)</span>"
 
                 others_html = render_case_rich_html(raw_oth)
@@ -7183,11 +7401,11 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                     )
 
                 row_cells.append(f"<td style='vertical-align:middle; {row_txt_style}'>{html_lib.escape(tname_c)}</td>")
+                row_cells.append(
+                    f"<td class='cc-state-td' style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_cell_css}'>{html_lib.escape(row_state)}</td>"
+                )
 
                 if offset_i == 0:
-                    row_cells.append(
-                        f"<td class='cc-state-td'{span_attr} style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_cell_css}'>{html_lib.escape(grp_state)}</td>"
-                    )
                     row_cells.append(
                         f"<td{shared_cls}{span_attr} style='text-align:center; vertical-align:middle; {shared_bg_style} {wip_style}'>{wip_c}</td>"
                     )
@@ -7202,59 +7420,91 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         table_parts.append("</tbody></table></div>")
         st.markdown("".join(table_parts), unsafe_allow_html=True)
 
-        # 修復關鍵：在儲存機況 st.rerun() 重建此 iframe 時，先移除舊監聽器再掛載最新實例，並精準比對完整按鈕名稱以區分 Sputter-Ti/Al 與 Sputter-Cu！
-        components.html(
-            """
-            <script>
-            (function() {
-                try {
-                    const pWin = window.parent;
-                    const pDoc = pWin.document;
-                    if (pWin.__ccRowClickHandler) {
-                        pDoc.removeEventListener('click', pWin.__ccRowClickHandler, true);
-                    }
-                    pWin.__ccRowClickHandler = function(e) {
-                        if (e.target && e.target.closest && e.target.closest('.cc-no-row-open')) {
-                            return;
-                        }
-                        const tr = e.target && e.target.closest ? e.target.closest('tr.cc-clickable-tr') : null;
-                        if (!tr) return;
-                        const sel = pWin.getSelection ? pWin.getSelection().toString() : '';
-                        if (sel && sel.length > 0) return;
-                        const targetExact = tr.getAttribute('data-cc-btn');
-                        if (!targetExact) return;
-                        const btns = pDoc.querySelectorAll('button');
-                        for (const b of btns) {
-                            const txt = (b.innerText || b.textContent || '').trim();
-                            if (txt === targetExact || txt.indexOf(targetExact) !== -1) {
-                                b.click();
-                                break;
+        if clicked_from_pill is None and clicked_tool_item is not None:
+            clicked_from_pill = (active_mod, clicked_tool_item)
+
+    # 統一綁定上方 Module 總表 (點擊色塊開啟 NotePad / 點擊列切換 Module) 與下方機台明細表點擊事件
+    components.html(
+        """
+        <script>
+        (function() {
+            try {
+                const pWin = window.parent;
+                const pDoc = pWin.document;
+
+                function hideHiddenTriggerButtons() {
+                    const btns = pDoc.querySelectorAll('button');
+                    for (const b of btns) {
+                        const t = (b.textContent || '').trim();
+                        if (t.indexOf('__CC_MOD__::') === 0 || t.indexOf('__CC_PILL__::') === 0) {
+                            const ec = b.closest('[data-testid="stElementContainer"]') || b.closest('.element-container') || b.parentElement;
+                            if (ec) {
+                                ec.style.cssText = 'position:fixed !important;left:-9999px !important;top:0 !important;width:1px !important;height:1px !important;overflow:hidden !important;opacity:0 !important;pointer-events:none !important;margin:0 !important;padding:0 !important;';
                             }
                         }
-                    };
-                    pDoc.addEventListener('click', pWin.__ccRowClickHandler, true);
-                } catch (err) {}
-            })();
-            </script>
-            """,
-            height=0,
-        )
+                    }
+                }
+                hideHiddenTriggerButtons();
 
-        if clicked_tool_item is not None:
-            tid_sel = clicked_tool_item["Tool ID"]
-            tname_sel = clicked_tool_item["Tool Name"]
-            dbk_sel = clicked_tool_item.get("_db_key", get_case_tool_db_key(tid_sel, tname_sel))
-            st.session_state.pop(f"cc_notepad_txt_{dbk_sel}", None)
-            st.session_state.pop(f"cc_others_txt_{dbk_sel}", None)
-            st.session_state.case_notepad_open = True
-            show_case_notepad_dialog(
-                active_mod,
-                tid_sel,
-                tname_sel,
-                dbk_sel,
-                tool_wip_wafers_map.get((active_mod, tid_sel), []),
-                case_db_map.get(dbk_sel.upper(), {}),
-            )
+                function clickButtonByLabel(exactLbl) {
+                    if (!exactLbl) return false;
+                    const btns = pDoc.querySelectorAll('button');
+                    for (const b of btns) {
+                        const txt = (b.textContent || b.innerText || '').trim();
+                        if (txt === exactLbl || txt.indexOf(exactLbl) !== -1) {
+                            b.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                if (pWin.__ccRowClickHandler) {
+                    pDoc.removeEventListener('click', pWin.__ccRowClickHandler, true);
+                }
+                pWin.__ccRowClickHandler = function(e) {
+                    if (e.target && e.target.closest && e.target.closest('.cc-no-row-open')) {
+                        return;
+                    }
+                    const sel = pWin.getSelection ? pWin.getSelection().toString() : '';
+                    if (sel && sel.length > 0) return;
+
+                    // 1. 優先檢查是否直接點擊了 Module 總表的機台色塊 (Pill)
+                    const pill = e.target && e.target.closest ? e.target.closest('.cc-tool-pill[data-cc-pill-btn]') : null;
+                    if (pill) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        clickButtonByLabel(pill.getAttribute('data-cc-pill-btn'));
+                        return;
+                    }
+
+                    // 2. 檢查是否點擊了 Module 總表的某個 Module 列
+                    const modTr = e.target && e.target.closest ? e.target.closest('tr.cc-mod-sum-tr[data-cc-mod-btn]') : null;
+                    if (modTr) {
+                        clickButtonByLabel(modTr.getAttribute('data-cc-mod-btn'));
+                        return;
+                    }
+
+                    // 3. 檢查是否點擊了下方機台明細表列
+                    const tr = e.target && e.target.closest ? e.target.closest('tr.cc-clickable-tr') : null;
+                    if (tr) {
+                        clickButtonByLabel(tr.getAttribute('data-cc-btn'));
+                    }
+                };
+                pDoc.addEventListener('click', pWin.__ccRowClickHandler, true);
+            } catch (err) {}
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+    if clicked_from_pill is not None:
+        m_open, item_open = clicked_from_pill
+        tid_sel = item_open["Tool ID"]
+        tname_sel = item_open["Tool Name"]
+        dbk_sel = item_open.get("_db_key", get_case_tool_db_key(tid_sel, tname_sel))
+        _open_case_notepad_clean(m_open, tid_sel, tname_sel, dbk_sel, tool_wip_wafers_map, case_db_map)
 
 
 # =========================================================================
@@ -10272,33 +10522,33 @@ with all_tabs[5]:
             else:
                 return "Dicing Process"
 
-    # 解析 Case Center 中目前處於 DACT 或 PM 之機台清單 (共用機台如 SE-003 以最新更新之共用機況為準)
+    # 解析 Case Center 中目前處於 DACT 或 PM 之機台清單 (雙腔體如 SE-003-Ti / SE-003-Cu 若任一為 DACT 或 PM 則依嚴重度 DACT > PM 標示)
     ksr_tool_state_map = {}
     if df_ksr_case is not None and not df_ksr_case.empty:
         tid_kc = next((c for c in df_ksr_case.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        tname_kc = next((c for c in df_ksr_case.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
         down_kc = next((c for c in df_ksr_case.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
         rec_kc = next((c for c in df_ksr_case.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
         st_kc = next((c for c in df_ksr_case.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
-        upd_kc = next((c for c in df_ksr_case.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
-        latest_upd_per_tk = {}
+        chamber_states_per_phys = {}
         for _, cr_k in df_ksr_case.iterrows():
-            raw_tk_u = str(cr_k.get(tid_kc, "")).strip().upper()
-            if not raw_tk_u:
+            raw_tid_k = str(cr_k.get(tid_kc, "")).strip()
+            if not raw_tid_k:
                 continue
-            tk_u = map_case_db_key_to_physical_tid(raw_tk_u).upper()
+            db_k_u = get_case_tool_db_key(raw_tid_k, str(cr_k.get(tname_kc, ""))).upper()
+            tk_u = map_case_db_key_to_physical_tid(db_k_u).upper()
             if tk_u in ME_TOOLS_UPPER_SET:
                 continue
-            upd_str = str(cr_k.get(upd_kc, "")).strip()
-            if tk_u in latest_upd_per_tk and upd_str < latest_upd_per_tk[tk_u]:
-                continue
-            latest_upd_per_tk[tk_u] = upd_str
             hd_k = str(cr_k.get(down_kc, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
             exp_sk = str(cr_k.get(st_kc, "")).strip() if st_kc else ""
             st_parsed, _ = extract_tool_state_and_record(cr_k.get(rec_kc, ""), exp_sk, hd_k)
-            if st_parsed in ("DACT", "PM"):
-                ksr_tool_state_map[tk_u] = st_parsed
-            else:
-                ksr_tool_state_map.pop(tk_u, None)
+            chamber_states_per_phys.setdefault(tk_u, {})[db_k_u] = st_parsed
+        for tk_u, ch_map in chamber_states_per_phys.items():
+            vals_st = set(ch_map.values())
+            if "DACT" in vals_st:
+                ksr_tool_state_map[tk_u] = "DACT"
+            elif "PM" in vals_st:
+                ksr_tool_state_map[tk_u] = "PM"
 
     if not df_ksr.empty:
         wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
@@ -10491,35 +10741,6 @@ with all_tabs[6]:
                 "updated_at": str(crow.get(upd_col_cc, "")).strip(),
             }
 
-        # 針對共用同一 Tool ID 之子項目 (如 SE-003 的 Sputter-Ti/Al 與 Sputter-Cu)，以最新更新時間同步共用「機況」與「本週停機時數」
-        shared_groups = {}
-        for m_s, tid_s, tname_s in CASE_CENTER_TOOLS:
-            shared_groups.setdefault((m_s, tid_s), []).append(get_case_tool_db_key(tid_s, tname_s).upper())
-        for (_, _), db_keys in shared_groups.items():
-            if len(db_keys) <= 1:
-                continue
-            existing_recs = [db_m[k] for k in db_keys if k in db_m]
-            if not existing_recs:
-                continue
-            latest_rec = max(existing_recs, key=lambda r: str(r.get("updated_at", "")))
-            sh_state = latest_rec["tool_state"]
-            sh_down = latest_rec["had_downtime"]
-            sh_hrs = latest_rec["downtime_hours"]
-            sh_upd = latest_rec["updated_at"]
-            for k in db_keys:
-                if k in db_m:
-                    db_m[k]["tool_state"] = sh_state
-                    db_m[k]["had_downtime"] = sh_down
-                    db_m[k]["downtime_hours"] = sh_hrs
-                else:
-                    db_m[k] = {
-                        "tool_state": sh_state,
-                        "had_downtime": sh_down,
-                        "downtime_hours": sh_hrs,
-                        "tool_record": "",
-                        "others_record": "",
-                        "updated_at": sh_upd,
-                    }
         return db_m
 
     case_db_map = _parse_case_db_to_map(df_case_db)
@@ -10604,29 +10825,7 @@ with all_tabs[6]:
             raw_oth_local,
         )
 
-        # 收集需要同步共用機況之同編號兄弟腔體 (如 SE-003 Ti/Al 與 Cu)
         sibling_jobs = []
-        for sib_mod, sib_tid, sib_tname in CASE_CENTER_TOOLS:
-            if sib_mod == ca["module"] and sib_tid == ca["tool_id"]:
-                sib_db_key = get_case_tool_db_key(sib_tid, sib_tname)
-                if sib_db_key.upper() != save_db_key.upper() and sib_db_key.upper() in case_db_map:
-                    sib_prev = case_db_map[sib_db_key.upper()]
-                    sib_rec = sib_prev.get("tool_record", "")
-                    sib_oth = sib_prev.get("others_record", "")
-                    if sib_rec or sib_oth or sib_prev.get("tool_state") != chosen_state or sib_prev.get("had_downtime") != ca["had_downtime"]:
-                        sib_packed = pack_tool_state_and_record(chosen_state, sib_rec, sib_oth)
-                        df_c_opt = _upsert_local_case_row(
-                            df_c_opt,
-                            sib_db_key,
-                            sib_mod,
-                            sib_tname,
-                            chosen_state,
-                            ca["had_downtime"],
-                            ca["downtime_hours"],
-                            sib_packed,
-                            sib_oth,
-                        )
-                        sibling_jobs.append((sib_mod, sib_db_key, sib_tname, sib_rec, sib_oth))
 
         set_optimistic_sheet_df("case_center", df_c_opt)
         df_case_db = df_c_opt
@@ -10759,32 +10958,42 @@ with all_tabs[6]:
 
     for m_name in CASE_CENTER_MODULES:
         down_badges = []
-        seen_badge_tids = set()
+        module_tool_pills = []
         for mod_k, tid, tname in CASE_CENTER_TOOLS:
             if mod_k != m_name:
                 continue
             db_key_cur = get_case_tool_db_key(tid, tname)
+            badge_lbl = get_case_tool_badge_label(tid, tname)
             db_rec = case_db_map.get(db_key_cur.upper(), {})
             had_d = bool(db_rec.get("had_downtime", False))
             t_state_cur = str(db_rec.get("tool_state", "DACT" if had_d else "UP")).strip().upper()
+            if t_state_cur not in ("UP", "DACT", "PM"):
+                t_state_cur = "UP"
             hrs_s = _format_hours_str(db_rec.get("downtime_hours", "0"))
             raw_note = str(db_rec.get("tool_record", "")).strip()
             raw_others = str(db_rec.get("others_record", "")).strip()
+            wip_val = tool_wip_counts.get((m_name, tid), 0)
 
-            if tid not in seen_badge_tids:
-                if had_d or t_state_cur == "DACT":
-                    down_badges.append(f"{tid} ({hrs_s}h)")
-                    seen_badge_tids.add(tid)
-                elif t_state_cur == "PM":
-                    down_badges.append(f"{tid} (PM)")
-                    seen_badge_tids.add(tid)
+            if had_d or t_state_cur == "DACT":
+                down_badges.append(f"{badge_lbl} ({hrs_s}h)")
+            elif t_state_cur == "PM":
+                down_badges.append(f"{badge_lbl} (PM)")
+
+            module_tool_pills.append({
+                "label": badge_lbl,
+                "tool_id": tid,
+                "tool_name": tname,
+                "db_key": db_key_cur,
+                "state": t_state_cur,
+                "wip": wip_val,
+            })
 
             tool_detail_map[m_name].append({
                 "Module": m_name,
                 "Tool ID": tid,
                 "Tool Name": tname,
                 "機況": t_state_cur,
-                "WIP": tool_wip_counts.get((m_name, tid), 0),
+                "WIP": wip_val,
                 "機台紀錄": raw_note,
                 "Others": raw_others,
                 "_db_key": db_key_cur,
@@ -10798,6 +11007,7 @@ with all_tabs[6]:
             "Module": m_name,
             "當站Wafer數": module_wip_counts.get(m_name, 0),
             "本週停機": "、".join(down_badges) if down_badges else "",
+            "_tool_pills": module_tool_pills,
         })
 
     if df_route_cc.empty:
