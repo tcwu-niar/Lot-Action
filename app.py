@@ -258,6 +258,25 @@ def map_case_db_key_to_physical_tid(db_key):
             return tid
     return str(db_key).strip()
 
+def get_latest_saturday_noon_tw(now_tw=None):
+    """回傳台灣時區 (UTC+8) 最近一次已到達的『週六中午 12:00:00』時間點，作為每週停機時數自動歸零基準"""
+    if now_tw is None:
+        tw_tz = datetime.timezone(datetime.timedelta(hours=8))
+        now_tw = datetime.datetime.now(tw_tz).replace(tzinfo=None)
+    days_since_sat = (now_tw.weekday() - 5) % 7
+    cand_sat_noon = datetime.datetime.combine(
+        now_tw.date() - datetime.timedelta(days=days_since_sat),
+        datetime.time(12, 0, 0),
+    )
+    if now_tw < cand_sat_noon:
+        cand_sat_noon -= datetime.timedelta(days=7)
+    return cand_sat_noon
+
+def extract_downtime_ts_tag(raw_record):
+    """擷取內嵌於紀錄中的停機時數時間戳記 [DTS:YYYY-MM-DD HH:MM:SS]（若無則回傳空字串）"""
+    m = re.search(r"\[DTS:([^\]]+)\]", str(raw_record or ""), flags=re.IGNORECASE)
+    return m.group(1).strip() if m else ""
+
 def extract_tool_state_record_and_others(raw_record, explicit_status="", explicit_others="", had_downtime=False):
     """從雲端紀錄解析機況 (UP / DACT / PM)、機台紀錄與 Others 欄位，並剝除內部標籤前綴"""
     rec = str(raw_record or "")
@@ -272,6 +291,7 @@ def extract_tool_state_record_and_others(raw_record, explicit_status="", explici
         return ""
 
     rec = re.sub(r"\[OTHERS\](.*?)\[/OTHERS\]", _collect_others, rec, flags=re.DOTALL | re.IGNORECASE)
+    rec = re.sub(r"\s*\[DTS:[^\]]*\]\s*", "\n", rec, flags=re.IGNORECASE)
 
     st_code = ""
     exp_u = str(explicit_status or "").strip().upper()
@@ -301,17 +321,20 @@ def extract_tool_state_and_record(raw_record, explicit_status="", had_downtime=F
     )
     return st_code, clean_rec
 
-def pack_tool_state_and_record(tool_state, clean_record, others_record=""):
-    """儲存至雲端前將機況 (UP / DACT / PM) 與 Others 欄位一併封裝入紀錄，免改 GAS 即可永久保存"""
+def pack_tool_state_and_record(tool_state, clean_record, others_record="", downtime_ts=""):
+    """儲存至雲端前將機況 (UP / DACT / PM)、停機時數週期戳記與 Others 欄位一併封裝入紀錄，免改 GAS 即可永久保存"""
     st_u = str(tool_state or "UP").strip().upper()
     if st_u not in ("UP", "DACT", "PM"):
         st_u = "UP"
     cleaned = re.sub(r"\[OTHERS\](.*?)\[/OTHERS\]", "", str(clean_record or ""), flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"\s*\[DTS:[^\]]*\]\s*", "\n", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"^\s*\[STATE:(UP|DACT|PM)\]\s*", "", cleaned, flags=re.IGNORECASE).strip()
 
     cleaned_others = re.sub(r"\[/?OTHERS\]", "", str(others_record or ""), flags=re.IGNORECASE).strip()
+    dts_clean = re.sub(r"[\[\]]", "", str(downtime_ts or "").strip())
 
-    packed = f"[STATE:{st_u}]\n{cleaned}" if cleaned else f"[STATE:{st_u}]"
+    header_tag = f"[STATE:{st_u}]" + (f"[DTS:{dts_clean}]" if dts_clean else "")
+    packed = f"{header_tag}\n{cleaned}" if cleaned else header_tag
     if cleaned_others:
         packed = f"{packed}\n[OTHERS]{cleaned_others}[/OTHERS]"
     return packed
@@ -556,6 +579,37 @@ components.html(
                 }
             };
             pDoc.addEventListener('click', pWin.__ccRowClickHandler, true);
+
+            // 每週六中午 12:00 (台灣時間 UTC+8) 若畫面維持開啟，自動觸發刷新以即時歸零本週停機時數
+            if (!pWin.__ccSatNoonTimerInstalled) {
+                pWin.__ccSatNoonTimerInstalled = true;
+                function scheduleNextSatNoonRefresh() {
+                    const nowUtcMs = Date.now();
+                    const twMs = nowUtcMs + 8 * 3600 * 1000;
+                    const twDate = new Date(twMs);
+                    const wd = twDate.getUTCDay(); // 0=Sun .. 6=Sat
+                    let daysUntilSat = (6 - wd + 7) % 7;
+                    const targetTw = new Date(twMs);
+                    targetTw.setUTCDate(twDate.getUTCDate() + daysUntilSat);
+                    targetTw.setUTCHours(12, 0, 2, 0);
+                    if (targetTw.getTime() <= twMs) {
+                        targetTw.setUTCDate(targetTw.getUTCDate() + 7);
+                    }
+                    const waitMs = Math.min(targetTw.getTime() - twMs, 2147483000);
+                    setTimeout(() => {
+                        if (Date.now() + 8 * 3600 * 1000 >= targetTw.getTime() - 1000) {
+                            const refBtn = pDoc.querySelector('.st-key-case_center_refresh button');
+                            if (refBtn) {
+                                refBtn.click();
+                            } else {
+                                pWin.location.reload();
+                            }
+                        }
+                        scheduleNextSatNoonRefresh();
+                    }, waitMs);
+                }
+                scheduleNextSatNoonRefresh();
+            }
         } catch (err) {}
     })();
     </script>
@@ -621,6 +675,7 @@ def _get_bg_sync_manager():
         "sheet_overrides": {},      # sheet_name -> (ts_float, df_patched)
         "dirty_sheets": set(),      # 背景寫入完成後標記需於下次讀取時自動背景刷新之分頁
         "refreshing_sheets": set(),
+        "weekly_reset_keys": set(), # 記錄本週六 12:00 週期已自動同步歸零至雲端之 (cycle_str, db_key)
     }
 
 def get_optimistic_sheet_df(sheet_name):
@@ -6432,6 +6487,7 @@ CASE_COLOR_MAP = {
 def strip_case_rich_tags(raw_text):
     """供 PPT 週報匯出或純文字摘要使用：自動移除狀態前綴、Others 區塊、顏色、粗體與貼圖標記，保留乾淨純文字"""
     s = re.sub(r"\[OTHERS\](.*?)\[/OTHERS\]", "", str(raw_text or ""), flags=re.DOTALL | re.IGNORECASE)
+    s = re.sub(r"\s*\[DTS:[^\]]*\]\s*", "\n", s, flags=re.IGNORECASE)
     s = re.sub(r"^\s*\[STATE:(UP|DACT|PM)\]\s*", "", s, flags=re.IGNORECASE)
     s = re.sub(r"\[img\](.+?)\[/img\]", "[附圖]", s, flags=re.DOTALL | re.IGNORECASE)
     for _ in range(3):
@@ -6448,6 +6504,7 @@ def strip_case_rich_tags(raw_text):
 def extract_case_last_line(raw_text):
     """擷取 Case Center 機台紀錄中最後一行有效純文字（自動忽略狀態前綴、Others 區塊、貼圖標籤與空白行）"""
     raw_s = re.sub(r"\[OTHERS\](.*?)\[/OTHERS\]", "", str(raw_text or ""), flags=re.DOTALL | re.IGNORECASE)
+    raw_s = re.sub(r"\s*\[DTS:[^\]]*\]\s*", "\n", raw_s, flags=re.IGNORECASE)
     has_img = bool(re.search(r"\[img\](.+?)\[/img\]", raw_s, flags=re.DOTALL | re.IGNORECASE))
     s = re.sub(r"^\s*\[STATE:(UP|DACT|PM)\]\s*", "", raw_s, flags=re.IGNORECASE)
     s = re.sub(r"\[img\](.+?)\[/img\]", "", s, flags=re.DOTALL | re.IGNORECASE)
@@ -7267,13 +7324,13 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
         wip_cnt = int(m_row.get("當站Wafer數", 0))
         down_str = str(m_row.get("本週停機", "")).strip()
         is_sel = (m_nm == sel_mod_curr)
-        has_down = (down_str != "")
+        has_active_dact = bool(m_row.get("_has_active_dact", False))
 
         chk_cls = "cc-ms-chk checked" if is_sel else "cc-ms-chk"
         sel_td_cls = " class='cc-ms-sel-td'" if is_sel else ""
         sel_td_style = "background-color:#e7f1ff; color:#0d6efd; font-weight:bold;" if is_sel else ""
 
-        if has_down:
+        if has_active_dact and down_str:
             down_td_cls = " class='cc-ms-down-td'"
             down_bg = "#e7f1ff" if is_sel else "#fff5f5"
             down_style = f"background-color:{down_bg}; color:#c92a2a; font-weight:bold;"
@@ -7453,8 +7510,9 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                 grp_span = grp_end - idx_t
                 grp_slice = sub_tools[idx_t:grp_end]
 
+                # 僅當目前機況為 DACT 時才將列背景與文字反紅；若機況已復歸為 UP (僅本週曾有停機紀錄)，維持白底黑字不反紅
                 grp_any_down = any(
-                    bool(it.get("_had_down", False)) or str(it.get("機況", "UP")).strip().upper() == "DACT"
+                    str(it.get("機況", "UP")).strip().upper() == "DACT"
                     for it in grp_slice
                 )
 
@@ -7470,7 +7528,7 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
                         row_state = "UP"
                     row_had_down = bool(t_item.get("_had_down", False))
                     row_hrs_s = str(t_item.get("_down_hrs", "0"))
-                    row_is_down = (row_had_down or row_state == "DACT")
+                    row_is_down = (row_state == "DACT")
 
                     tr_cls = "cc-clickable-tr cc-tr-down" if row_is_down else "cc-clickable-tr"
                     row_txt_style = "color:#c92a2a; font-weight:bold;" if row_is_down else "color:#212529;"
@@ -7481,15 +7539,24 @@ def render_case_center_fragment(module_summary_rows, tool_detail_map, tool_wip_w
 
                     down_badge_html = ""
                     if row_had_down:
-                        down_badge_html = (
-                            f"<div style='margin-bottom:8px;'>"
-                            f"<span style='background:#ffe3e3; color:#c92a2a; font-weight:bold; "
-                            f"padding:3px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
-                            f"🔴 本週停機 {html_lib.escape(row_hrs_s)}h"
-                            f"</span></div>"
-                        )
+                        if row_is_down:
+                            down_badge_html = (
+                                f"<div style='margin-bottom:8px;'>"
+                                f"<span style='background:#ffe3e3; color:#c92a2a; font-weight:bold; "
+                                f"padding:3px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
+                                f"🔴 本週停機 {html_lib.escape(row_hrs_s)}h"
+                                f"</span></div>"
+                            )
+                        else:
+                            down_badge_html = (
+                                f"<div style='margin-bottom:8px;'>"
+                                f"<span style='background:#f1f3f5; color:#495057; border:1px solid #dee2e6; font-weight:600; "
+                                f"padding:2px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
+                                f"⏱️ 本週停機 {html_lib.escape(row_hrs_s)}h"
+                                f"</span></div>"
+                            )
                     rec_html = down_badge_html + render_case_rich_html(raw_rec)
-                    if (row_had_down or row_state in ("DACT", "PM")) and not raw_rec.strip():
+                    if row_state in ("DACT", "PM") and not raw_rec.strip():
                         rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充機況與維修/保養進度)</span>"
 
                     others_html = render_case_rich_html(raw_oth)
@@ -10815,10 +10882,15 @@ with all_tabs[6]:
     df_route_cc, cc_route_status = fetch_route_data_via_csv("route_template")
     df_case_db, _ = fetch_route_data_via_csv("case_center")
 
-    def _parse_case_db_to_map(df_c_in):
+    latest_sat_noon_cc = get_latest_saturday_noon_tw()
+    sat_cycle_str_cc = latest_sat_noon_cc.strftime("%Y-%m-%d %H:%M:%S")
+
+    def _parse_case_db_to_map(df_c_in, sat_cutoff_dt=latest_sat_noon_cc):
         db_m = {}
+        expired_reset_jobs = []
         if df_c_in is None or df_c_in.empty:
-            return db_m
+            return db_m, expired_reset_jobs
+        mod_col_cc = next((c for c in df_c_in.columns if "module" in str(c).lower()), "Module")
         tid_col_cc = next((c for c in df_c_in.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
         tname_col_cc = next((c for c in df_c_in.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
         down_col_cc = next((c for c in df_c_in.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
@@ -10828,35 +10900,133 @@ with all_tabs[6]:
         st_col_cc = next((c for c in df_c_in.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
         oth_col_cc = next((c for c in df_c_in.columns if "other" in str(c).lower() or "其他" in str(c)), "")
 
-        for _, crow in df_c_in.iterrows():
+        for idx_row, crow in df_c_in.iterrows():
             raw_tid_val = str(crow.get(tid_col_cc, "")).strip()
             if not raw_tid_val:
                 continue
+            raw_mod_val = str(crow.get(mod_col_cc, "")).strip()
             raw_tname_val = str(crow.get(tname_col_cc, "")).strip()
-            t_key = get_case_tool_db_key(raw_tid_val, raw_tname_val).upper()
+            db_key_orig = get_case_tool_db_key(raw_tid_val, raw_tname_val)
+            t_key = db_key_orig.upper()
             raw_down = str(crow.get(down_col_cc, "")).strip().upper()
             had_d = raw_down in ["TRUE", "1", "YES", "Y", "DOWN"]
             hrs_s = _format_hours_str(crow.get(hrs_col_cc, "0"))
+            raw_rec_cell = crow.get(rec_col_cc, "")
+            dts_tag_str = extract_downtime_ts_tag(raw_rec_cell)
+            upd_str_val = str(crow.get(upd_col_cc, "")).strip()
             exp_st = str(crow.get(st_col_cc, "")).strip() if st_col_cc else ""
             exp_oth = str(crow.get(oth_col_cc, "")).strip() if oth_col_cc else ""
+
             t_state_parsed, clean_tool_rec, clean_others_rec = extract_tool_state_record_and_others(
-                crow.get(rec_col_cc, ""),
+                raw_rec_cell,
                 explicit_status=exp_st,
                 explicit_others=exp_oth,
                 had_downtime=had_d,
             )
+
+            try:
+                hrs_num_val = float(hrs_s or 0.0)
+            except Exception:
+                hrs_num_val = 0.0
+
+            # 每週六中午 12:00 (台灣時間) 自動清除過期的「本週曾停機」與「本週停機時數」
+            if sat_cutoff_dt is not None and (had_d or hrs_num_val > 0):
+                ref_dt = _ppt_parse_dt(dts_tag_str) or _ppt_parse_dt(upd_str_val)
+                if ref_dt is not None and ref_dt < sat_cutoff_dt:
+                    had_d = False
+                    hrs_s = "0"
+                    dts_tag_str = ""
+                    expired_reset_jobs.append({
+                        "row_idx": idx_row,
+                        "db_key": db_key_orig,
+                        "module": raw_mod_val,
+                        "tool_name": raw_tname_val,
+                        "tool_state": t_state_parsed,
+                        "tool_record": clean_tool_rec,
+                        "others_record": clean_others_rec,
+                        "orig_updated_at": upd_str_val,
+                    })
+
             db_m[t_key] = {
                 "tool_state": t_state_parsed,
                 "had_downtime": had_d,
                 "downtime_hours": hrs_s,
+                "downtime_ts": dts_tag_str,
                 "tool_record": clean_tool_rec,
                 "others_record": clean_others_rec,
-                "updated_at": str(crow.get(upd_col_cc, "")).strip(),
+                "updated_at": upd_str_val,
             }
 
-        return db_m
+        return db_m, expired_reset_jobs
 
-    case_db_map = _parse_case_db_to_map(df_case_db)
+    case_db_map, expired_weekly_rows = _parse_case_db_to_map(df_case_db)
+
+    # 若偵測到跨過週六中午 12:00 尚未歸零之舊停機時數，自動於背景將雲端試算表同步歸零 (保留原本機況與機台紀錄)
+    if expired_weekly_rows and "case_center_save_action" not in st.session_state and df_case_db is not None and not df_case_db.empty:
+        mgr_cc = _get_bg_sync_manager()
+        pending_cloud_resets = []
+        with mgr_cc["lock"]:
+            for ej in expired_weekly_rows:
+                cyc_k = (sat_cycle_str_cc, ej["db_key"].upper())
+                if cyc_k not in mgr_cc["weekly_reset_keys"]:
+                    mgr_cc["weekly_reset_keys"].add(cyc_k)
+                    pending_cloud_resets.append(ej)
+
+        if pending_cloud_resets:
+            df_c_rst = df_case_db.copy()
+            down_c_r = next((c for c in df_c_rst.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+            hrs_c_r = next((c for c in df_c_rst.columns if "hours" in str(c).lower() or "時數" in str(c)), "Downtime Hours")
+            rec_c_r = next((c for c in df_c_rst.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+            upd_c_r = next((c for c in df_c_rst.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
+
+            for ej in pending_cloud_resets:
+                r_i = ej["row_idx"]
+                if r_i in df_c_rst.index:
+                    df_c_rst.at[r_i, down_c_r] = "FALSE"
+                    df_c_rst.at[r_i, hrs_c_r] = "0"
+                    df_c_rst.at[r_i, rec_c_r] = pack_tool_state_and_record(
+                        ej["tool_state"], ej["tool_record"], ej["others_record"], downtime_ts=""
+                    )
+                    if upd_c_r in df_c_rst.columns:
+                        df_c_rst.at[r_i, upd_c_r] = sat_cycle_str_cc
+
+            set_optimistic_sheet_df("case_center", df_c_rst)
+            df_case_db = df_c_rst
+
+            def _bg_weekly_reset_job(jobs_snap=list(pending_cloud_resets), ts_reset=sat_cycle_str_cc):
+                for item_r in jobs_snap:
+                    mod_r = item_r["module"]
+                    tname_r = item_r["tool_name"]
+                    if not mod_r or not tname_r:
+                        for cm_k, c_tid, c_tname in CASE_CENTER_TOOLS:
+                            if get_case_tool_db_key(c_tid, c_tname).upper() == item_r["db_key"].upper():
+                                mod_r = mod_r or cm_k
+                                tname_r = tname_r or c_tname
+                                break
+                    res_rec_r = _resolve_pasted_images_before_save(item_r["tool_record"])
+                    res_oth_r = _resolve_pasted_images_before_save(item_r["others_record"])
+                    pl_rst = {
+                        "action": "update_tool_case",
+                        "module": mod_r,
+                        "tool_id": item_r["db_key"],
+                        "tool_name": tname_r,
+                        "tool_status": item_r["tool_state"],
+                        "had_downtime": False,
+                        "downtime_hours": "0",
+                        "tool_record": pack_tool_state_and_record(item_r["tool_state"], res_rec_r, res_oth_r, downtime_ts=""),
+                        "others": res_oth_r,
+                        "updated_at": ts_reset,
+                    }
+                    resp_r = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_rst, timeout=30)
+                    if not (resp_r.status_code == 200 and "Success" in resp_r.text):
+                        return f"週六 12:00 停機時數自動歸零失敗 ({resp_r.status_code}): {resp_r.text[:160]}"
+                return ""
+
+            enqueue_background_cloud_job(
+                "Case Center 週六 12:00 停機時數自動歸零",
+                _bg_weekly_reset_job,
+                affected_sheets=("case_center",),
+            )
 
     if "case_center_save_action" in st.session_state:
         ca = st.session_state.case_center_save_action
@@ -10869,7 +11039,12 @@ with all_tabs[6]:
         chosen_state = str(ca.get("tool_state", "UP")).strip().upper()
         raw_rec_local = str(ca.get("tool_record", "")).strip()
         raw_oth_local = str(ca.get("others_record", "")).strip()
-        packed_local = pack_tool_state_and_record(chosen_state, raw_rec_local, raw_oth_local)
+        try:
+            has_down_to_save = bool(ca.get("had_downtime")) or float(ca.get("downtime_hours") or 0.0) > 0
+        except Exception:
+            has_down_to_save = bool(ca.get("had_downtime"))
+        dts_to_save = now_cc_str if has_down_to_save else ""
+        packed_local = pack_tool_state_and_record(chosen_state, raw_rec_local, raw_oth_local, downtime_ts=dts_to_save)
 
         # 1. 立即更新本地記憶體中的 df_case_db (包含貼上的 data:image 截圖亦可瞬間渲染，無須等待圖床與 GAS)
         std_cc_cols = ["Module", "Tool ID", "Tool Name", "Had Downtime", "Downtime Hours", "Tool Record", "Updated At"]
@@ -10942,13 +11117,13 @@ with all_tabs[6]:
 
         set_optimistic_sheet_df("case_center", df_c_opt)
         df_case_db = df_c_opt
-        case_db_map = _parse_case_db_to_map(df_case_db)
+        case_db_map, _ = _parse_case_db_to_map(df_case_db)
 
         # 2. 將貼圖上傳圖床與 GAS POST 寫入丟到背景執行緒，本輪當下直接繼續渲染更新後的表格 (連 st.rerun 都省掉！)
-        def _bg_case_save_job(ca_snap=dict(ca), db_k=save_db_key, st_snap=chosen_state, ts_snap=now_cc_str, sibs=list(sibling_jobs)):
+        def _bg_case_save_job(ca_snap=dict(ca), db_k=save_db_key, st_snap=chosen_state, ts_snap=now_cc_str, dts_snap=dts_to_save, sibs=list(sibling_jobs)):
             res_rec = _resolve_pasted_images_before_save(ca_snap.get("tool_record", ""))
             res_oth = _resolve_pasted_images_before_save(ca_snap.get("others_record", ""))
-            pk_main = pack_tool_state_and_record(st_snap, res_rec, res_oth)
+            pk_main = pack_tool_state_and_record(st_snap, res_rec, res_oth, downtime_ts=dts_snap)
 
             payloads = [{
                 "action": "update_tool_case",
@@ -11120,6 +11295,7 @@ with all_tabs[6]:
             "Module": m_name,
             "當站Wafer數": module_wip_counts.get(m_name, 0),
             "本週停機": "、".join(down_badges) if down_badges else "",
+            "_has_active_dact": any(p["state"] == "DACT" for p in module_tool_pills),
             "_tool_pills": module_tool_pills,
         })
 
