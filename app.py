@@ -752,20 +752,10 @@ def get_optimistic_sheet_df(sheet_name):
     mgr = _get_bg_sync_manager()
     with mgr["lock"]:
         entry = mgr["sheet_overrides"].get(sheet_name)
-        pending = mgr["pending_count"]
     if not entry:
         return None
-    ts_ov, df_ov = entry
-    age = time.time() - ts_ov
-    # 背景尚有任務或剛完成 35 秒內優先顯示本地即時更新版本 (避免 Google CSV 匯出延遲造成舊畫面閃回)
-    if pending > 0 or age < 35.0:
-        return df_ov
-    with mgr["lock"]:
-        if mgr["pending_count"] == 0:
-            cur = mgr["sheet_overrides"].get(sheet_name)
-            if cur and cur[0] == ts_ov:
-                mgr["sheet_overrides"].pop(sheet_name, None)
-    return None
+    _, df_ov = entry
+    return df_ov
 
 def set_optimistic_sheet_df(sheet_name, df_new):
     mgr = _get_bg_sync_manager()
@@ -773,6 +763,7 @@ def set_optimistic_sheet_df(sheet_name, df_new):
     with mgr["lock"]:
         mgr["sheet_overrides"][sheet_name] = (time.time(), cp)
     st.session_state[f"_last_good_df_{sheet_name}"] = cp
+    st.session_state.pop("_cc_assembled_cache", None)
 
 def clear_all_caches_and_overrides():
     """使用者手動點擊 Refresh Data 時強制清空本地暫存與快取，重新從 Google Sheets 拉取最新狀態"""
@@ -780,6 +771,7 @@ def clear_all_caches_and_overrides():
     with mgr["lock"]:
         mgr["sheet_overrides"].clear()
         mgr["dirty_sheets"].clear()
+    st.session_state.pop("_cc_assembled_cache", None)
     st.cache_data.clear()
 
 def _trigger_silent_sheet_revalidation(sheet_name):
@@ -1024,7 +1016,7 @@ def _get_http_session():
     sess.mount("https://", adapter)
     return sess
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(show_spinner=False)
 def _discover_sheet_gid_map():
     sess = _get_http_session()
     gid_map = {"route_template": "0"}
@@ -1041,7 +1033,7 @@ def _discover_sheet_gid_map():
         pass
     return gid_map
 
-@st.cache_data(ttl=180, show_spinner=False)
+@st.cache_data(show_spinner=False)
 def _download_sheet_from_google(sheet_name="route_template"):
     sess = _get_http_session()
     clean_target = str(sheet_name).strip()
@@ -7887,16 +7879,20 @@ def _open_abnormal_case_dialog_clean(case_item, abnormal_case_db_map):
         abnormal_case_db_map.get(db_key.upper(), {}),
     )
 
+def _clean_md_html(raw_html):
+    """移除 HTML 多行字串每行前導空白，徹底杜絕 Markdown CommonMark 因縮排 >= 4 空白誤判為程式碼區塊"""
+    return "\n".join(ln.lstrip() for ln in str(raw_html).splitlines() if ln.strip())
+
 @optional_fragment
 def render_case_center_fragment(
     module_summary_rows,
     tool_detail_map,
     tool_wip_wafers_map,
     case_db_map,
-    view_mode="機況",
     ooc_cases_list=None,
     defect_cases_list=None,
     abnormal_case_db_map=None,
+    route_err_msg="",
 ):
     if ooc_cases_list is None:
         ooc_cases_list = []
@@ -7904,6 +7900,25 @@ def render_case_center_fragment(
         defect_cases_list = []
     if abnormal_case_db_map is None:
         abnormal_case_db_map = {}
+
+    cc_h1, cc_h_flt, cc_h2 = st.columns([2.45, 1.15, 0.85], vertical_alignment="center")
+    with cc_h1:
+        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Case Center</div>", unsafe_allow_html=True)
+    with cc_h_flt:
+        view_mode = st.selectbox(
+            "case_center_view_filter",
+            options=["機況", "SPC OOC Case", "Defect Case"],
+            key="case_center_view_mode",
+            label_visibility="collapsed",
+        )
+    with cc_h2:
+        if st.button("Refresh Data", use_container_width=True, key="case_center_refresh"):
+            clear_all_caches_and_overrides()
+            st.session_state.case_tool_table_ver += 1
+            st.rerun()
+
+    if route_err_msg:
+        st.warning(f"⚠️ 目前無法連線讀取雲端母表計算即時 WIP：{route_err_msg}")
 
     if (
         st.session_state.case_notepad_open
@@ -8225,7 +8240,7 @@ def render_case_center_fragment(
         )
 
     mod_sum_parts.append("</tbody></table></div>")
-    st.markdown("".join(mod_sum_parts), unsafe_allow_html=True)
+    st.markdown(_clean_md_html("".join(mod_sum_parts)), unsafe_allow_html=True)
 
     active_mod = st.session_state.case_selected_module
     st.markdown("---")
@@ -8441,7 +8456,7 @@ def render_case_center_fragment(
                     idx_t = grp_end
 
                 table_parts.append("</tbody></table></div>")
-                st.markdown("".join(table_parts), unsafe_allow_html=True)
+                st.markdown(_clean_md_html("".join(table_parts)), unsafe_allow_html=True)
 
     elif view_mode == "SPC OOC Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
@@ -8521,7 +8536,7 @@ def render_case_center_fragment(
                     f"</tr>"
                 )
             ooc_parts.append("</tbody></table></div>")
-            st.markdown("".join(ooc_parts), unsafe_allow_html=True)
+            st.markdown(_clean_md_html("".join(ooc_parts)), unsafe_allow_html=True)
 
     elif view_mode == "Defect Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
@@ -8614,7 +8629,7 @@ def render_case_center_fragment(
                     f"</tr>"
                 )
             def_parts.append("</tbody></table></div>")
-            st.markdown("".join(def_parts), unsafe_allow_html=True)
+            st.markdown(_clean_md_html("".join(def_parts)), unsafe_allow_html=True)
 
     # 雙重保險：於 Case Center 頁籤內同步確保全域點擊代理監聽器已掛載 (height=1 避免瀏覽器忽略 0px iframe)
     components.html(
@@ -11959,22 +11974,6 @@ with all_tabs[5]:
 # 🛠️ 頁籤 7: Case Center (上下顯示：上方 Module 總表 + 下方篩選機台與 NotePad 雲端機況管理)
 # =========================================================================
 with all_tabs[6]:
-    cc_h1, cc_h_flt, cc_h2 = st.columns([2.45, 1.15, 0.85], vertical_alignment="center")
-    with cc_h1:
-        st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Case Center</div>", unsafe_allow_html=True)
-    with cc_h_flt:
-        cc_view_mode = st.selectbox(
-            "case_center_view_filter",
-            options=["機況", "SPC OOC Case", "Defect Case"],
-            key="case_center_view_mode",
-            label_visibility="collapsed",
-        )
-    with cc_h2:
-        if st.button("Refresh Data", use_container_width=True, key="case_center_refresh"):
-            clear_all_caches_and_overrides()
-            st.session_state.case_tool_table_ver += 1
-            st.rerun()
-
     df_route_cc, cc_route_status = fetch_route_data_via_csv("route_template")
     df_case_db, _ = fetch_route_data_via_csv("case_center")
     df_spc_cc, _ = fetch_route_data_via_csv("SPC Viewer")
@@ -12380,367 +12379,382 @@ with all_tabs[6]:
         except Exception:
             pass
 
-    module_wip_counts = {m: 0 for m in CASE_CENTER_MODULES}
-    module_ooc_counts = {m: 0 for m in CASE_CENTER_MODULES}
-    module_defect_counts = {m: 0 for m in CASE_CENTER_MODULES}
-    module_ooc_details = {m: [] for m in CASE_CENTER_MODULES}
-    module_defect_details = {m: [] for m in CASE_CENTER_MODULES}
-    ooc_cases_list = []
-    defect_cases_list = []
-    tool_wip_counts = {}
-    tool_wip_wafers_map = {}
-    for m, tid, _ in CASE_CENTER_TOOLS:
-        tool_wip_counts[(m, tid)] = 0
-        tool_wip_wafers_map[(m, tid)] = []
-    mod_norm_lookup = {m.upper(): m for m in CASE_CENTER_MODULES}
+    _cc_cache_sig = (id(df_route_cc), id(df_case_db), id(df_spc_cc), sat_cycle_str_cc)
+    _cc_cached_bundle = st.session_state.get("_cc_assembled_cache")
+    if _cc_cached_bundle and _cc_cached_bundle.get("sig") == _cc_cache_sig:
+        module_summary_rows = _cc_cached_bundle["module_summary_rows"]
+        tool_detail_map = _cc_cached_bundle["tool_detail_map"]
+        tool_wip_wafers_map = _cc_cached_bundle["tool_wip_wafers_map"]
+        ooc_cases_list = _cc_cached_bundle["ooc_cases_list"]
+        defect_cases_list = _cc_cached_bundle["defect_cases_list"]
+    else:
+        module_wip_counts = {m: 0 for m in CASE_CENTER_MODULES}
+        module_ooc_counts = {m: 0 for m in CASE_CENTER_MODULES}
+        module_defect_counts = {m: 0 for m in CASE_CENTER_MODULES}
+        module_ooc_details = {m: [] for m in CASE_CENTER_MODULES}
+        module_defect_details = {m: [] for m in CASE_CENTER_MODULES}
+        ooc_cases_list = []
+        defect_cases_list = []
+        tool_wip_counts = {}
+        tool_wip_wafers_map = {}
+        for m, tid, _ in CASE_CENTER_TOOLS:
+            tool_wip_counts[(m, tid)] = 0
+            tool_wip_wafers_map[(m, tid)] = []
+        mod_norm_lookup = {m.upper(): m for m in CASE_CENTER_MODULES}
 
-    spc_specs_cc, spc_recs_cc = build_spc_group_specs_and_records(df_route_cc, df_spc_cc)
+        spc_specs_cc, spc_recs_cc = build_spc_group_specs_and_records(df_route_cc, df_spc_cc)
 
-    if not df_route_cc.empty:
-        w_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-        s_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-        m_col = next((c for c in df_route_cc.columns if "module" in str(c).lower()), "Module")
-        t_col = next((c for c in df_route_cc.columns if "tool" in str(c).lower()), "Process Tool")
-        rec_p_col = next((c for c in df_route_cc.columns if "recipe" in str(c).lower()), "Recipe")
-        cp_c_cc = next((c for c in df_route_cc.columns if "check point" in str(c).lower()), "Check point")
-        res_img_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "result"), "Result")
-        f_col = next((c for c in df_route_cc.columns if "check out" in str(c).lower()), "Check out Time")
-        d_col = next((c for c in df_route_cc.columns if "description" in str(c).lower()), "Step description")
-        spc_d_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "spc data"), "")
-        spc_g_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ("spc group", "spc_group")), "")
-        tgt_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "target"), "")
-        ucl_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "ucl"), "")
-        lcl_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "lcl"), "")
-        spc_r_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ("spc result", "spc_result")), "")
+        if not df_route_cc.empty:
+            w_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+            s_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+            m_col = next((c for c in df_route_cc.columns if "module" in str(c).lower()), "Module")
+            t_col = next((c for c in df_route_cc.columns if "tool" in str(c).lower()), "Process Tool")
+            rec_p_col = next((c for c in df_route_cc.columns if "recipe" in str(c).lower()), "Recipe")
+            cp_c_cc = next((c for c in df_route_cc.columns if "check point" in str(c).lower()), "Check point")
+            res_img_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "result"), "Result")
+            f_col = next((c for c in df_route_cc.columns if "check out" in str(c).lower()), "Check out Time")
+            d_col = next((c for c in df_route_cc.columns if "description" in str(c).lower()), "Step description")
+            spc_d_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "spc data"), "")
+            spc_g_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ("spc group", "spc_group")), "")
+            tgt_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "target"), "")
+            ucl_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "ucl"), "")
+            lcl_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "lcl"), "")
+            spc_r_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ("spc result", "spc_result")), "")
 
-        if w_col in df_route_cc.columns:
-            w_list_cc = df_route_cc[w_col].tolist()
-            f_opt_raw = [str(x).strip() for x in df_route_cc[f_col].tolist()] if f_col in df_route_cc.columns else [""] * len(w_list_cc)
-            f_list_cc = [x.upper() for x in f_opt_raw]
-            m_list_cc = df_route_cc[m_col].tolist() if m_col in df_route_cc.columns else [""] * len(w_list_cc)
-            t_list_cc = df_route_cc[t_col].tolist() if t_col in df_route_cc.columns else [""] * len(w_list_cc)
-            rec_p_list = df_route_cc[rec_p_col].tolist() if rec_p_col in df_route_cc.columns else [""] * len(w_list_cc)
-            cp_list_cc = df_route_cc[cp_c_cc].tolist() if cp_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
-            res_img_list = df_route_cc[res_img_col].tolist() if res_img_col in df_route_cc.columns else [""] * len(w_list_cc)
-            s_list_cc = df_route_cc[s_col].tolist() if s_col in df_route_cc.columns else [""] * len(w_list_cc)
-            d_list_cc = df_route_cc[d_col].tolist() if d_col in df_route_cc.columns else [""] * len(w_list_cc)
-            spc_d_list = df_route_cc[spc_d_col].tolist() if spc_d_col and spc_d_col in df_route_cc.columns else [""] * len(w_list_cc)
-            spc_g_list = df_route_cc[spc_g_col].tolist() if spc_g_col and spc_g_col in df_route_cc.columns else [""] * len(w_list_cc)
-            tgt_list_cc = df_route_cc[tgt_c_cc].tolist() if tgt_c_cc and tgt_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
-            ucl_list_cc = df_route_cc[ucl_c_cc].tolist() if ucl_c_cc and ucl_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
-            lcl_list_cc = df_route_cc[lcl_c_cc].tolist() if lcl_c_cc and lcl_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
-            spc_r_list = df_route_cc[spc_r_col].tolist() if spc_r_col and spc_r_col in df_route_cc.columns else [""] * len(w_list_cc)
+            if w_col in df_route_cc.columns:
+                w_list_cc = df_route_cc[w_col].tolist()
+                f_opt_raw = [str(x).strip() for x in df_route_cc[f_col].tolist()] if f_col in df_route_cc.columns else [""] * len(w_list_cc)
+                f_list_cc = [x.upper() for x in f_opt_raw]
+                m_list_cc = df_route_cc[m_col].tolist() if m_col in df_route_cc.columns else [""] * len(w_list_cc)
+                t_list_cc = df_route_cc[t_col].tolist() if t_col in df_route_cc.columns else [""] * len(w_list_cc)
+                rec_p_list = df_route_cc[rec_p_col].tolist() if rec_p_col in df_route_cc.columns else [""] * len(w_list_cc)
+                cp_list_cc = df_route_cc[cp_c_cc].tolist() if cp_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+                res_img_list = df_route_cc[res_img_col].tolist() if res_img_col in df_route_cc.columns else [""] * len(w_list_cc)
+                s_list_cc = df_route_cc[s_col].tolist() if s_col in df_route_cc.columns else [""] * len(w_list_cc)
+                d_list_cc = df_route_cc[d_col].tolist() if d_col in df_route_cc.columns else [""] * len(w_list_cc)
+                spc_d_list = df_route_cc[spc_d_col].tolist() if spc_d_col and spc_d_col in df_route_cc.columns else [""] * len(w_list_cc)
+                spc_g_list = df_route_cc[spc_g_col].tolist() if spc_g_col and spc_g_col in df_route_cc.columns else [""] * len(w_list_cc)
+                tgt_list_cc = df_route_cc[tgt_c_cc].tolist() if tgt_c_cc and tgt_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+                ucl_list_cc = df_route_cc[ucl_c_cc].tolist() if ucl_c_cc and ucl_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+                lcl_list_cc = df_route_cc[lcl_c_cc].tolist() if lcl_c_cc and lcl_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+                spc_r_list = df_route_cc[spc_r_col].tolist() if spc_r_col and spc_r_col in df_route_cc.columns else [""] * len(w_list_cc)
 
-            # 同步彙整母表 (route_template) 各 SPC Group 已有數值之點位，確保即使未填 5 點亦能於 SPC Chart 完整繪出並標紅點
-            route_spc_pts_by_grp = {}
-            for r_i_all in range(len(w_list_cc)):
-                if f_list_cc[r_i_all] == "SKIP":
-                    continue
-                g_s_all = str(spc_g_list[r_i_all] or "").strip()
-                w_s_all = str(w_list_cc[r_i_all] or "").strip()
-                v_f_all = _parse_first_float(spc_d_list[r_i_all])
-                if g_s_all and w_s_all and v_f_all is not None:
-                    route_spc_pts_by_grp.setdefault(g_s_all.upper(), []).append({
-                        "wafer_id": w_s_all,
-                        "avg": v_f_all,
-                        "time": format_spc_time_str(f_opt_raw[r_i_all]),
-                    })
-
-            def _build_merged_spc_series(grp_name, focus_w, focus_val_num):
-                g_u = str(grp_name or "").strip().upper()
-                matched_k = _find_matching_spc_group_key(spc_recs_cc, grp_name)
-                base_pts = [
-                    {"wafer_id": str(p["wafer_id"]).strip(), "avg": float(p["avg"]), "time": str(p.get("time", ""))}
-                    for p in (spc_recs_cc.get(matched_k, []) if matched_k else [])
-                ]
-                seen_w = {p["wafer_id"].upper(): idx_p for idx_p, p in enumerate(base_pts)}
-                for rp in route_spc_pts_by_grp.get(g_u, []):
-                    wu = rp["wafer_id"].upper()
-                    if wu not in seen_w:
-                        seen_w[wu] = len(base_pts)
-                        base_pts.append(dict(rp))
-                    elif wu == str(focus_w).strip().upper() and focus_val_num is not None:
-                        base_pts[seen_w[wu]]["avg"] = float(focus_val_num)
-                if focus_val_num is not None and str(focus_w).strip().upper() not in seen_w:
-                    base_pts.append({"wafer_id": str(focus_w).strip(), "avg": float(focus_val_num), "time": ""})
-                return base_pts
-
-            def _resolve_case_module_and_tool(wafer_idxs, pos_in_wafer):
-                """回傳異常歸屬之 (Module, Tool ID, Tool Name)：若為 ME 站點則自動回溯前一個非量測、非 SKIP 製程站點"""
-                row_i = wafer_idxs[pos_in_wafer]
-                c_mod = mod_norm_lookup.get(str(m_list_cc[row_i]).strip().upper(), "")
-                c_tool = _match_route_tool_to_canonical(str(t_list_cc[row_i]).strip())
-                target_idx = None
-                if c_mod and c_mod != "ME":
-                    target_idx = row_i
-                elif not c_mod and c_tool:
-                    for cm_cand, ctid_cand, _ in CASE_CENTER_TOOLS:
-                        if ctid_cand.upper() == c_tool.upper() and cm_cand != "ME":
-                            target_idx = row_i
-                            break
-
-                if target_idx is None:
-                    for back_p in range(pos_in_wafer - 1, -1, -1):
-                        bi = wafer_idxs[back_p]
-                        if f_list_cc[bi] == "SKIP":
-                            continue
-                        bm_raw = str(m_list_cc[bi]).strip()
-                        bt_canon = _match_route_tool_to_canonical(str(t_list_cc[bi]).strip())
-                        if is_me_measurement_step(bm_raw, bt_canon):
-                            continue
-                        target_idx = bi
-                        break
-
-                if target_idx is None:
-                    target_idx = row_i
-
-                t_mod_raw = str(m_list_cc[target_idx]).strip()
-                t_tool_raw = str(t_list_cc[target_idx]).strip()
-                t_desc_raw = str(d_list_cc[target_idx]).strip()
-                t_rec_raw = str(rec_p_list[target_idx]).strip()
-                canon_tid = _match_route_tool_to_canonical(t_tool_raw)
-                canon_mod = mod_norm_lookup.get(t_mod_raw.upper(), "")
-                resolved_tname = ""
-
-                if canon_tid.upper() == "SE-003":
-                    comb_u = f"{t_tool_raw} {t_desc_raw} {t_rec_raw}".upper()
-                    if "CU" in comb_u and "TI" not in comb_u and "AL" not in comb_u:
-                        resolved_tname = "Sputter-Cu"
-                    elif ("TI" in comb_u or "AL" in comb_u) and "CU" in comb_u:
-                        resolved_tname = "Sputter-Ti/Al & Cu"
-                    else:
-                        resolved_tname = "Sputter-Ti/Al"
-                    canon_mod = canon_mod or "PVD"
-                else:
-                    for cm_cand, ctid_cand, ctname_cand in CASE_CENTER_TOOLS:
-                        if ctid_cand.upper() == canon_tid.upper():
-                            resolved_tname = ctname_cand
-                            if not canon_mod:
-                                canon_mod = cm_cand
-                            break
-
-                final_mod = canon_mod or "ME"
-                final_tid = canon_tid or "—"
-                final_tname = resolved_tname or t_desc_raw or final_tid
-                return final_mod, final_tid, final_tname
-
-            wafer_buckets = {}
-            for idx_cc, wid_raw in enumerate(w_list_cc):
-                wid_s = str(wid_raw).strip()
-                if wid_s:
-                    wafer_buckets.setdefault(wid_s, []).append(idx_cc)
-
-            for wid_s, idxs in wafer_buckets.items():
-                # 掃描此晶圓各站點之 SPC OOC Case 與 Wafer Check Defect Case (忽略 SKIP 站點)
-                for pos_i, r_idx in enumerate(idxs):
-                    if f_list_cc[r_idx] == "SKIP":
+                # 同步彙整母表 (route_template) 各 SPC Group 已有數值之點位，確保即使未填 5 點亦能於 SPC Chart 完整繪出並標紅點
+                route_spc_pts_by_grp = {}
+                for r_i_all in range(len(w_list_cc)):
+                    if f_list_cc[r_i_all] == "SKIP":
                         continue
-                    auto_ev = evaluate_spc_result_value(
-                        spc_d_list[r_idx],
-                        spc_g_list[r_idx],
-                        tgt_list_cc[r_idx],
-                        ucl_list_cc[r_idx],
-                        lcl_list_cc[r_idx],
-                    )
-                    saved_res_u = str(spc_r_list[r_idx] or "").strip().upper()
-                    eff_res_u = auto_ev.upper() if auto_ev else saved_res_u
-
-                    if eff_res_u == "OOC":
-                        attr_mod, attr_tid, attr_tname = _resolve_case_module_and_tool(idxs, pos_i)
-                        st_lbl = clean_step(s_list_cc[r_idx])
-                        grp_lbl = str(spc_g_list[r_idx] or "").strip()
-                        val_lbl = str(spc_d_list[r_idx] or "").strip()
-                        desc_lbl = str(d_list_cc[r_idx] or "").strip()
-                        c_db_key = make_abnormal_case_db_key("OOC", wid_s, st_lbl)
-                        saved_abn = abnormal_case_db_map.get(c_db_key, {})
-                        c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
-                        c_fb = str(saved_abn.get("feedback", "")).strip()
-
-                        tgt_num = _parse_first_float(tgt_list_cc[r_idx])
-                        ucl_num = _parse_first_float(ucl_list_cc[r_idx])
-                        lcl_num = _parse_first_float(lcl_list_cc[r_idx])
-                        val_num = _parse_first_float(val_lbl)
-                        merged_pts = _build_merged_spc_series(grp_lbl, wid_s, val_num)
-                        svg_chart = build_inline_spc_ooc_svg(grp_lbl, tgt_num, ucl_num, lcl_num, merged_pts, focus_wid=wid_s)
-
-                        ooc_cases_list.append({
-                            "case_kind": "OOC",
-                            "db_key": c_db_key,
-                            "Module": attr_mod,
-                            "Tool ID": attr_tid,
-                            "Tool Name": attr_tname,
-                            "Status": c_status,
-                            "spc_group": grp_lbl,
-                            "spc_val": val_lbl,
-                            "target_str": str(tgt_list_cc[r_idx] or "").strip(),
-                            "ucl_str": str(ucl_list_cc[r_idx] or "").strip(),
-                            "lcl_str": str(lcl_list_cc[r_idx] or "").strip(),
-                            "wafer_id": wid_s,
-                            "step": st_lbl,
-                            "step_desc": desc_lbl,
-                            "_raw_feedback": c_fb,
-                            "_chart_svg": svg_chart,
+                    g_s_all = str(spc_g_list[r_i_all] or "").strip()
+                    w_s_all = str(w_list_cc[r_i_all] or "").strip()
+                    v_f_all = _parse_first_float(spc_d_list[r_i_all])
+                    if g_s_all and w_s_all and v_f_all is not None:
+                        route_spc_pts_by_grp.setdefault(g_s_all.upper(), []).append({
+                            "wafer_id": w_s_all,
+                            "avg": v_f_all,
+                            "time": format_spc_time_str(f_opt_raw[r_i_all]),
                         })
 
-                        if attr_mod in module_ooc_counts:
-                            tag_s = f"{wid_s} S{st_lbl} [{c_status}]" + (f" {grp_lbl}: {val_lbl}" if grp_lbl else "")
-                            module_ooc_details[attr_mod].append(tag_s)
-                            if c_status != "Close":
-                                module_ooc_counts[attr_mod] += 1
+                def _build_merged_spc_series(grp_name, focus_w, focus_val_num):
+                    g_u = str(grp_name or "").strip().upper()
+                    matched_k = _find_matching_spc_group_key(spc_recs_cc, grp_name)
+                    base_pts = [
+                        {"wafer_id": str(p["wafer_id"]).strip(), "avg": float(p["avg"]), "time": str(p.get("time", ""))}
+                        for p in (spc_recs_cc.get(matched_k, []) if matched_k else [])
+                    ]
+                    seen_w = {p["wafer_id"].upper(): idx_p for idx_p, p in enumerate(base_pts)}
+                    for rp in route_spc_pts_by_grp.get(g_u, []):
+                        wu = rp["wafer_id"].upper()
+                        if wu not in seen_w:
+                            seen_w[wu] = len(base_pts)
+                            base_pts.append(dict(rp))
+                        elif wu == str(focus_w).strip().upper() and focus_val_num is not None:
+                            base_pts[seen_w[wu]]["avg"] = float(focus_val_num)
+                    if focus_val_num is not None and str(focus_w).strip().upper() not in seen_w:
+                        base_pts.append({"wafer_id": str(focus_w).strip(), "avg": float(focus_val_num), "time": ""})
+                    return base_pts
 
-                    elif eff_res_u == "DEFECT":
-                        attr_mod, attr_tid, attr_tname = _resolve_case_module_and_tool(idxs, pos_i)
-                        st_lbl = clean_step(s_list_cc[r_idx])
-                        desc_lbl = str(d_list_cc[r_idx] or "").strip()
-                        cp_raw_s = re.sub(r"\s+", " ", str(cp_list_cc[r_idx] or "").strip())
-                        img_raw_s = str(res_img_list[r_idx] or "").strip()
-                        c_db_key = make_abnormal_case_db_key("DEF", wid_s, st_lbl)
-                        saved_abn = abnormal_case_db_map.get(c_db_key, {})
-                        c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
-                        c_dtype = str(saved_abn.get("defect_type", "")).strip() or cp_raw_s or "待分類"
-                        c_fb = str(saved_abn.get("feedback", "")).strip()
+                def _resolve_case_module_and_tool(wafer_idxs, pos_in_wafer):
+                    """回傳異常歸屬之 (Module, Tool ID, Tool Name)：若為 ME 站點則自動回溯前一個非量測、非 SKIP 製程站點"""
+                    row_i = wafer_idxs[pos_in_wafer]
+                    c_mod = mod_norm_lookup.get(str(m_list_cc[row_i]).strip().upper(), "")
+                    c_tool = _match_route_tool_to_canonical(str(t_list_cc[row_i]).strip())
+                    target_idx = None
+                    if c_mod and c_mod != "ME":
+                        target_idx = row_i
+                    elif not c_mod and c_tool:
+                        for cm_cand, ctid_cand, _ in CASE_CENTER_TOOLS:
+                            if ctid_cand.upper() == c_tool.upper() and cm_cand != "ME":
+                                target_idx = row_i
+                                break
 
-                        defect_cases_list.append({
-                            "case_kind": "DEF",
-                            "db_key": c_db_key,
-                            "Module": attr_mod,
-                            "Tool ID": attr_tid,
-                            "Tool Name": attr_tname,
-                            "Status": c_status,
-                            "Defect Type": c_dtype,
-                            "wafer_id": wid_s,
-                            "step": st_lbl,
-                            "step_desc": desc_lbl,
-                            "check_point": cp_raw_s,
-                            "defect_img_url": img_raw_s,
-                            "_raw_feedback": c_fb,
-                        })
-
-                        if attr_mod in module_defect_counts:
-                            tag_d = f"{wid_s} S{st_lbl} [{c_status}] ({c_dtype})"
-                            module_defect_details[attr_mod].append(tag_d)
-                            if c_status != "Close":
-                                module_defect_counts[attr_mod] += 1
-
-                if any(f_list_cc[i] == "SCRP" for i in idxs):
-                    continue
-                act_i = None
-                is_banked = False
-                for i in idxs:
-                    fv = f_list_cc[i]
-                    if fv in ["", "NAN", "INPR", "HOLD", "BANK"]:
-                        if fv == "BANK":
-                            is_banked = True
-                        else:
-                            act_i = i
-                        break
-                if is_banked or act_i is None:
-                    continue
-
-                raw_mod = str(m_list_cc[act_i]).strip()
-                raw_tool = str(t_list_cc[act_i]).strip()
-                canon_mod = mod_norm_lookup.get(raw_mod.upper(), "")
-                canon_tool = _match_route_tool_to_canonical(raw_tool)
-
-                if canon_mod in module_wip_counts:
-                    module_wip_counts[canon_mod] += 1
-
-                matched_pair = None
-                if (canon_mod, canon_tool) in tool_wip_counts:
-                    matched_pair = (canon_mod, canon_tool)
-                else:
-                    for cand_m, cand_tid, _ in CASE_CENTER_TOOLS:
-                        if cand_tid.upper() == canon_tool.upper():
-                            matched_pair = (cand_m, cand_tid)
+                    if target_idx is None:
+                        for back_p in range(pos_in_wafer - 1, -1, -1):
+                            bi = wafer_idxs[back_p]
+                            if f_list_cc[bi] == "SKIP":
+                                continue
+                            bm_raw = str(m_list_cc[bi]).strip()
+                            bt_canon = _match_route_tool_to_canonical(str(t_list_cc[bi]).strip())
+                            if is_me_measurement_step(bm_raw, bt_canon):
+                                continue
+                            target_idx = bi
                             break
 
-                if matched_pair is not None:
-                    tool_wip_counts[matched_pair] += 1
-                    tool_wip_wafers_map[matched_pair].append({
-                        "wid": wid_s,
-                        "step": clean_step(s_list_cc[act_i]),
-                        "desc": str(d_list_cc[act_i]).strip(),
-                    })
+                    if target_idx is None:
+                        target_idx = row_i
 
-    module_summary_rows = []
-    tool_detail_map = {m: [] for m in CASE_CENTER_MODULES}
+                    t_mod_raw = str(m_list_cc[target_idx]).strip()
+                    t_tool_raw = str(t_list_cc[target_idx]).strip()
+                    t_desc_raw = str(d_list_cc[target_idx]).strip()
+                    t_rec_raw = str(rec_p_list[target_idx]).strip()
+                    canon_tid = _match_route_tool_to_canonical(t_tool_raw)
+                    canon_mod = mod_norm_lookup.get(t_mod_raw.upper(), "")
+                    resolved_tname = ""
 
-    for m_name in CASE_CENTER_MODULES:
-        down_badges = []
-        module_tool_pills = []
-        for mod_k, tid, tname in CASE_CENTER_TOOLS:
-            if mod_k != m_name:
-                continue
-            db_key_cur = get_case_tool_db_key(tid, tname)
-            badge_lbl = get_case_tool_badge_label(tid, tname)
-            db_rec = case_db_map.get(db_key_cur.upper(), {})
-            had_d = bool(db_rec.get("had_downtime", False))
-            t_state_cur = str(db_rec.get("tool_state", "DACT" if had_d else "UP")).strip().upper()
-            if t_state_cur not in ("UP", "DACT", "PM"):
-                t_state_cur = "UP"
-            hrs_s = _format_hours_str(db_rec.get("downtime_hours", "0"))
-            raw_note = str(db_rec.get("tool_record", "")).strip()
-            raw_others = str(db_rec.get("others_record", "")).strip()
-            wip_val = tool_wip_counts.get((m_name, tid), 0)
+                    if canon_tid.upper() == "SE-003":
+                        comb_u = f"{t_tool_raw} {t_desc_raw} {t_rec_raw}".upper()
+                        if "CU" in comb_u and "TI" not in comb_u and "AL" not in comb_u:
+                            resolved_tname = "Sputter-Cu"
+                        elif ("TI" in comb_u or "AL" in comb_u) and "CU" in comb_u:
+                            resolved_tname = "Sputter-Ti/Al & Cu"
+                        else:
+                            resolved_tname = "Sputter-Ti/Al"
+                        canon_mod = canon_mod or "PVD"
+                    else:
+                        for cm_cand, ctid_cand, ctname_cand in CASE_CENTER_TOOLS:
+                            if ctid_cand.upper() == canon_tid.upper():
+                                resolved_tname = ctname_cand
+                                if not canon_mod:
+                                    canon_mod = cm_cand
+                                break
 
-            if had_d or t_state_cur == "DACT":
-                down_badges.append(f"{badge_lbl} ({hrs_s}h)")
-            elif t_state_cur == "PM":
-                down_badges.append(f"{badge_lbl} (PM)")
+                    final_mod = canon_mod or "ME"
+                    final_tid = canon_tid or "—"
+                    final_tname = resolved_tname or t_desc_raw or final_tid
+                    return final_mod, final_tid, final_tname
 
-            module_tool_pills.append({
-                "label": badge_lbl,
-                "tool_id": tid,
-                "tool_name": tname,
-                "db_key": db_key_cur,
-                "state": t_state_cur,
-                "wip": wip_val,
-            })
+                wafer_buckets = {}
+                for idx_cc, wid_raw in enumerate(w_list_cc):
+                    wid_s = str(wid_raw).strip()
+                    if wid_s:
+                        wafer_buckets.setdefault(wid_s, []).append(idx_cc)
 
-            tool_detail_map[m_name].append({
+                for wid_s, idxs in wafer_buckets.items():
+                    # 掃描此晶圓各站點之 SPC OOC Case 與 Wafer Check Defect Case (忽略 SKIP 站點)
+                    for pos_i, r_idx in enumerate(idxs):
+                        if f_list_cc[r_idx] == "SKIP":
+                            continue
+                        auto_ev = evaluate_spc_result_value(
+                            spc_d_list[r_idx],
+                            spc_g_list[r_idx],
+                            tgt_list_cc[r_idx],
+                            ucl_list_cc[r_idx],
+                            lcl_list_cc[r_idx],
+                        )
+                        saved_res_u = str(spc_r_list[r_idx] or "").strip().upper()
+                        eff_res_u = auto_ev.upper() if auto_ev else saved_res_u
+
+                        if eff_res_u == "OOC":
+                            attr_mod, attr_tid, attr_tname = _resolve_case_module_and_tool(idxs, pos_i)
+                            st_lbl = clean_step(s_list_cc[r_idx])
+                            grp_lbl = str(spc_g_list[r_idx] or "").strip()
+                            val_lbl = str(spc_d_list[r_idx] or "").strip()
+                            desc_lbl = str(d_list_cc[r_idx] or "").strip()
+                            c_db_key = make_abnormal_case_db_key("OOC", wid_s, st_lbl)
+                            saved_abn = abnormal_case_db_map.get(c_db_key, {})
+                            c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
+                            c_fb = str(saved_abn.get("feedback", "")).strip()
+
+                            tgt_num = _parse_first_float(tgt_list_cc[r_idx])
+                            ucl_num = _parse_first_float(ucl_list_cc[r_idx])
+                            lcl_num = _parse_first_float(lcl_list_cc[r_idx])
+                            val_num = _parse_first_float(val_lbl)
+                            merged_pts = _build_merged_spc_series(grp_lbl, wid_s, val_num)
+                            svg_chart = build_inline_spc_ooc_svg(grp_lbl, tgt_num, ucl_num, lcl_num, merged_pts, focus_wid=wid_s)
+
+                            ooc_cases_list.append({
+                                "case_kind": "OOC",
+                                "db_key": c_db_key,
+                                "Module": attr_mod,
+                                "Tool ID": attr_tid,
+                                "Tool Name": attr_tname,
+                                "Status": c_status,
+                                "spc_group": grp_lbl,
+                                "spc_val": val_lbl,
+                                "target_str": str(tgt_list_cc[r_idx] or "").strip(),
+                                "ucl_str": str(ucl_list_cc[r_idx] or "").strip(),
+                                "lcl_str": str(lcl_list_cc[r_idx] or "").strip(),
+                                "wafer_id": wid_s,
+                                "step": st_lbl,
+                                "step_desc": desc_lbl,
+                                "_raw_feedback": c_fb,
+                                "_chart_svg": svg_chart,
+                            })
+
+                            if attr_mod in module_ooc_counts:
+                                tag_s = f"{wid_s} S{st_lbl} [{c_status}]" + (f" {grp_lbl}: {val_lbl}" if grp_lbl else "")
+                                module_ooc_details[attr_mod].append(tag_s)
+                                if c_status != "Close":
+                                    module_ooc_counts[attr_mod] += 1
+
+                        elif eff_res_u == "DEFECT":
+                            attr_mod, attr_tid, attr_tname = _resolve_case_module_and_tool(idxs, pos_i)
+                            st_lbl = clean_step(s_list_cc[r_idx])
+                            desc_lbl = str(d_list_cc[r_idx] or "").strip()
+                            cp_raw_s = re.sub(r"\s+", " ", str(cp_list_cc[r_idx] or "").strip())
+                            img_raw_s = str(res_img_list[r_idx] or "").strip()
+                            c_db_key = make_abnormal_case_db_key("DEF", wid_s, st_lbl)
+                            saved_abn = abnormal_case_db_map.get(c_db_key, {})
+                            c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
+                            c_dtype = str(saved_abn.get("defect_type", "")).strip() or cp_raw_s or "待分類"
+                            c_fb = str(saved_abn.get("feedback", "")).strip()
+
+                            defect_cases_list.append({
+                                "case_kind": "DEF",
+                                "db_key": c_db_key,
+                                "Module": attr_mod,
+                                "Tool ID": attr_tid,
+                                "Tool Name": attr_tname,
+                                "Status": c_status,
+                                "Defect Type": c_dtype,
+                                "wafer_id": wid_s,
+                                "step": st_lbl,
+                                "step_desc": desc_lbl,
+                                "check_point": cp_raw_s,
+                                "defect_img_url": img_raw_s,
+                                "_raw_feedback": c_fb,
+                            })
+
+                            if attr_mod in module_defect_counts:
+                                tag_d = f"{wid_s} S{st_lbl} [{c_status}] ({c_dtype})"
+                                module_defect_details[attr_mod].append(tag_d)
+                                if c_status != "Close":
+                                    module_defect_counts[attr_mod] += 1
+
+                    if any(f_list_cc[i] == "SCRP" for i in idxs):
+                        continue
+                    act_i = None
+                    is_banked = False
+                    for i in idxs:
+                        fv = f_list_cc[i]
+                        if fv in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                            if fv == "BANK":
+                                is_banked = True
+                            else:
+                                act_i = i
+                            break
+                    if is_banked or act_i is None:
+                        continue
+
+                    raw_mod = str(m_list_cc[act_i]).strip()
+                    raw_tool = str(t_list_cc[act_i]).strip()
+                    canon_mod = mod_norm_lookup.get(raw_mod.upper(), "")
+                    canon_tool = _match_route_tool_to_canonical(raw_tool)
+
+                    if canon_mod in module_wip_counts:
+                        module_wip_counts[canon_mod] += 1
+
+                    matched_pair = None
+                    if (canon_mod, canon_tool) in tool_wip_counts:
+                        matched_pair = (canon_mod, canon_tool)
+                    else:
+                        for cand_m, cand_tid, _ in CASE_CENTER_TOOLS:
+                            if cand_tid.upper() == canon_tool.upper():
+                                matched_pair = (cand_m, cand_tid)
+                                break
+
+                    if matched_pair is not None:
+                        tool_wip_counts[matched_pair] += 1
+                        tool_wip_wafers_map[matched_pair].append({
+                            "wid": wid_s,
+                            "step": clean_step(s_list_cc[act_i]),
+                            "desc": str(d_list_cc[act_i]).strip(),
+                        })
+
+        module_summary_rows = []
+        tool_detail_map = {m: [] for m in CASE_CENTER_MODULES}
+
+        for m_name in CASE_CENTER_MODULES:
+            down_badges = []
+            module_tool_pills = []
+            for mod_k, tid, tname in CASE_CENTER_TOOLS:
+                if mod_k != m_name:
+                    continue
+                db_key_cur = get_case_tool_db_key(tid, tname)
+                badge_lbl = get_case_tool_badge_label(tid, tname)
+                db_rec = case_db_map.get(db_key_cur.upper(), {})
+                had_d = bool(db_rec.get("had_downtime", False))
+                t_state_cur = str(db_rec.get("tool_state", "DACT" if had_d else "UP")).strip().upper()
+                if t_state_cur not in ("UP", "DACT", "PM"):
+                    t_state_cur = "UP"
+                hrs_s = _format_hours_str(db_rec.get("downtime_hours", "0"))
+                raw_note = str(db_rec.get("tool_record", "")).strip()
+                raw_others = str(db_rec.get("others_record", "")).strip()
+                wip_val = tool_wip_counts.get((m_name, tid), 0)
+
+                if had_d or t_state_cur == "DACT":
+                    down_badges.append(f"{badge_lbl} ({hrs_s}h)")
+                elif t_state_cur == "PM":
+                    down_badges.append(f"{badge_lbl} (PM)")
+
+                module_tool_pills.append({
+                    "label": badge_lbl,
+                    "tool_id": tid,
+                    "tool_name": tname,
+                    "db_key": db_key_cur,
+                    "state": t_state_cur,
+                    "wip": wip_val,
+                })
+
+                tool_detail_map[m_name].append({
+                    "Module": m_name,
+                    "Tool ID": tid,
+                    "Tool Name": tname,
+                    "機況": t_state_cur,
+                    "WIP": wip_val,
+                    "機台紀錄": raw_note,
+                    "Others": raw_others,
+                    "_db_key": db_key_cur,
+                    "_raw_record": raw_note,
+                    "_raw_others": raw_others,
+                    "_down_hrs": hrs_s,
+                    "_had_down": had_d,
+                })
+
+            module_summary_rows.append({
                 "Module": m_name,
-                "Tool ID": tid,
-                "Tool Name": tname,
-                "機況": t_state_cur,
-                "WIP": wip_val,
-                "機台紀錄": raw_note,
-                "Others": raw_others,
-                "_db_key": db_key_cur,
-                "_raw_record": raw_note,
-                "_raw_others": raw_others,
-                "_down_hrs": hrs_s,
-                "_had_down": had_d,
+                "當站Wafer數": module_wip_counts.get(m_name, 0),
+                "本週停機": "、".join(down_badges) if down_badges else "",
+                "SPC OOC": module_ooc_counts.get(m_name, 0),
+                "Defect Case": module_defect_counts.get(m_name, 0),
+                "_ooc_details": module_ooc_details.get(m_name, []),
+                "_defect_details": module_defect_details.get(m_name, []),
+                "_has_active_dact": any(p["state"] == "DACT" for p in module_tool_pills),
+                "_tool_pills": module_tool_pills,
             })
 
-        module_summary_rows.append({
-            "Module": m_name,
-            "當站Wafer數": module_wip_counts.get(m_name, 0),
-            "本週停機": "、".join(down_badges) if down_badges else "",
-            "SPC OOC": module_ooc_counts.get(m_name, 0),
-            "Defect Case": module_defect_counts.get(m_name, 0),
-            "_ooc_details": module_ooc_details.get(m_name, []),
-            "_defect_details": module_defect_details.get(m_name, []),
-            "_has_active_dact": any(p["state"] == "DACT" for p in module_tool_pills),
-            "_tool_pills": module_tool_pills,
-        })
+        st_order_cc = {"Open": 0, "Ongoing": 1, "Close": 2}
+        mod_order_cc = {m: idx_m for idx_m, m in enumerate(CASE_CENTER_MODULES)}
+        ooc_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
+        defect_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
 
-    if df_route_cc.empty:
-        st.warning(f"⚠️ 目前無法連線讀取雲端母表計算即時 WIP：{cc_route_status}")
-
-    st_order_cc = {"Open": 0, "Ongoing": 1, "Close": 2}
-    mod_order_cc = {m: idx_m for idx_m, m in enumerate(CASE_CENTER_MODULES)}
-    ooc_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
-    defect_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
+        st.session_state["_cc_assembled_cache"] = {
+            "sig": _cc_cache_sig,
+            "module_summary_rows": module_summary_rows,
+            "tool_detail_map": tool_detail_map,
+            "tool_wip_wafers_map": tool_wip_wafers_map,
+            "ooc_cases_list": ooc_cases_list,
+            "defect_cases_list": defect_cases_list,
+        }
 
     render_case_center_fragment(
         module_summary_rows,
         tool_detail_map,
         tool_wip_wafers_map,
         case_db_map,
-        view_mode=cc_view_mode,
         ooc_cases_list=ooc_cases_list,
         defect_cases_list=defect_cases_list,
         abnormal_case_db_map=abnormal_case_db_map,
+        route_err_msg=(cc_route_status if df_route_cc.empty else ""),
     )
 
 
