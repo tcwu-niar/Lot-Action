@@ -177,6 +177,7 @@ def load_builtin_template_df(tpl_key):
             "UCL": ucl,
             "LCL": lcl,
             "SPC Result": "",
+            "Defect Description": "",
             "Tech.": "TSV1.5"
         })
     return pd.DataFrame(rows)
@@ -225,6 +226,19 @@ def is_me_measurement_step(mod_val, canon_tool_val):
     if str(mod_val or "").strip().upper() == "ME":
         return True
     return str(canon_tool_val or "").strip().upper() in ME_TOOLS_UPPER_SET
+
+def map_module_to_issue_code(mod_val):
+    """將製程 Module 對應至四大製程模組縮寫：LIT->LI, ETC/WET->ET, CVD/PVD->TF, Package/ECP/CMP->PK"""
+    m_u = str(mod_val or "").strip().upper()
+    if m_u in ("LIT", "LITHO", "LI"):
+        return "LI"
+    if m_u in ("ETC", "ETCH", "WET", "ET"):
+        return "ET"
+    if m_u in ("CVD", "PVD", "TF"):
+        return "TF"
+    if m_u in ("PACKAGE", "PKG", "ECP", "CMP", "PK"):
+        return "PK"
+    return m_u or "ME"
 
 def is_abnormal_case_db_key(raw_tid):
     """判斷 case_center 儲存鍵值是否為 SPC OOC Case 或 Defect Case 追蹤紀錄"""
@@ -608,6 +622,13 @@ components.html(
             }
             pWin.__ccRowClickHandler = function(e) {
                 if (!e || !e.target || !e.target.closest) return;
+                const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl]');
+                if (rptBtn) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    triggerCcBtn(rptBtn.getAttribute('data-cc-target-key'), rptBtn.getAttribute('data-cc-target-lbl'));
+                    return;
+                }
                 if (e.target.closest('.cc-no-row-open')) return;
 
                 // 1. 直接點擊 Module 總表的機台色塊 (Pill) -> 切換 Module 並開啟該機台 NotePad
@@ -946,6 +967,17 @@ def find_mother_record_col(columns):
             return c
     return None
 
+def find_defect_desc_col(columns):
+    for c in columns:
+        cl = str(c).strip().lower()
+        if cl in ["defect description", "defect_description", "defect desc"]:
+            return c
+    for c in columns:
+        cl = str(c).strip().lower()
+        if "defect description" in cl or "defect_description" in cl:
+            return c
+    return None
+
 def extract_first_non_empty(w_group, col_name):
     if not col_name or col_name not in w_group.columns:
         return ""
@@ -1169,6 +1201,8 @@ def _apply_optimistic_route_and_log_patch(
 
             if col_updates:
                 for c_k, c_v in col_updates.items():
+                    if c_k not in df_r.columns and str(c_k).strip().lower() == "defect description":
+                        df_r[c_k] = ""
                     if c_k in df_r.columns:
                         df_r.loc[row_mask, c_k] = str(c_v).strip()
 
@@ -1919,7 +1953,8 @@ def is_wafer_check_row(row_dict):
     if not row_dict:
         return False
     for k, v in row_dict.items():
-        if "description" in str(k).strip().lower():
+        kl = str(k).strip().lower()
+        if "step description" in kl or ("description" in kl and "defect" not in kl):
             return "wafer check" in str(v or "").strip().lower()
     return False
 
@@ -2316,19 +2351,34 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
 
     is_wc_ongoing = is_wafer_check_row(target_row_dict)
     wc_result_ongoing = None
+    wc_def_desc_ongoing = ""
     if is_wc_ongoing:
         spc_res_k_og = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
         prev_wc_og = str(target_row_dict.get(spc_res_k_og, "")).strip().upper()
         def_wc_idx_og = 1 if prev_wc_og == "DEFECT" else 0
-        st.markdown("**🔍 Wafer Check Result** *(未特別選擇將自動預設為 Pass)*")
-        wc_result_ongoing = st.radio(
-            "Wafer Check Result",
-            options=["Pass", "Defect"],
-            index=def_wc_idx_og,
-            horizontal=True,
-            label_visibility="collapsed",
-            key=f"og_wc_res_{tw_id}_{safe_ts_no}",
-        )
+        def_desc_k_og = find_defect_desc_col(target_row_dict.keys()) or "Defect Description"
+        prev_def_desc_og = str(target_row_dict.get(def_desc_k_og, "")).strip()
+
+        wc_c1, wc_c2 = st.columns([1.0, 1.8])
+        with wc_c1:
+            st.markdown("**🔍 Wafer Check Result** *(預設 Pass)*")
+            wc_result_ongoing = st.radio(
+                "Wafer Check Result",
+                options=["Pass", "Defect"],
+                index=def_wc_idx_og,
+                horizontal=True,
+                label_visibility="collapsed",
+                key=f"og_wc_res_{tw_id}_{safe_ts_no}",
+            )
+        with wc_c2:
+            st.markdown("**📝 Defect Description**")
+            wc_def_desc_ongoing = st.text_input(
+                "Defect Description",
+                value=prev_def_desc_og,
+                placeholder="若有異常可填寫缺陷描述（自動寫入試算表並帶入 Defect Report）...",
+                label_visibility="collapsed",
+                key=f"og_def_desc_{tw_id}_{safe_ts_no}",
+            )
 
     result_images = st.file_uploader(
         "**Result Images (可一次選取或拖曳多張圖片上傳)**",
@@ -2393,6 +2443,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
             "spc_5pts": spc_5pts_ongoing,
             "is_wafer_check": is_wc_ongoing,
             "wafer_check_res": wc_result_ongoing,
+            "defect_desc": wc_def_desc_ongoing,
             "imgs": result_images, 
             "jump_step": jump_target, 
             "comment": comment,
@@ -2449,7 +2500,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                     target_cols_order = [
                         "step", "stage owner", "step description", "process tool", "recipe", 
                         "check point", "spc data", "result", "check out time", "q time", 
-                        "spc group", "target", "ucl", "lcl", "spc result"
+                        "spc group", "target", "ucl", "lcl", "spc result", "defect description"
                     ]
                     final_cols = []
                     for tgt in target_cols_order:
@@ -2470,7 +2521,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                         c_lower = str(col_name).lower().strip()
                         if c_lower in ["hold note", "hold_note", "action record"]:
                             col_cfg[col_name] = st.column_config.TextColumn("Action Record", width="large")
-                        elif c_lower in ["step description", "recipe"]:
+                        elif c_lower in ["step description", "recipe", "defect description", "defect_description"]:
                             col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
                     styled_display_route = display_route_show.style.apply(
@@ -2538,6 +2589,17 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             label_visibility="collapsed",
             key=f"hist_wc_res_{tw_id}_{safe_s_no}",
         )
+
+    def_desc_k_h = find_defect_desc_col(target_row_dict.keys()) or "Defect Description"
+    prev_def_desc_h = str(target_row_dict.get(def_desc_k_h, "")).strip()
+    st.markdown("**📝 Defect Description**")
+    edit_defect_desc = st.text_input(
+        "Update Defect Description:",
+        value=prev_def_desc_h,
+        placeholder="可填寫或事後補登異常缺陷描述（將同步寫入試算表並自動帶入 Defect Report）...",
+        label_visibility="collapsed",
+        key=f"hist_def_desc_{tw_id}_{safe_s_no}",
+    )
 
     spc_group_hist = extract_row_spc_group(target_row_dict)
     spc_5pts_hist = render_spc_5pt_expander(spc_group_hist, tw_id, safe_s_no, "hist_spc", "Update SPC Data:")
@@ -2623,6 +2685,7 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "spc_5pts": spc_5pts_hist,
             "is_wafer_check": is_wc_hist,
             "manual_check_res": manual_res_choice,
+            "defect_desc": edit_defect_desc,
             "imgs": result_images,
             "img_mode": img_mode,
             "existing_imgs": existing_img_urls,
@@ -2687,7 +2750,7 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
         c_lower = str(col_name).lower().strip()
         if c_lower in ["hold note", "hold_note", "action record"]:
             col_cfg[col_name] = st.column_config.TextColumn("Action Record", width="large")
-        elif c_lower in ["step description", "recipe"]:
+        elif c_lower in ["step description", "recipe", "defect description", "defect_description"]:
             col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
     spc_res_col_frag = next((c for c in display_route_show.columns if str(c).strip().lower() in ("spc result", "spc_result")), "SPC Result")
@@ -3210,7 +3273,7 @@ def build_spc_group_specs_and_records(df_route, df_spc):
         mod_col = next((c for c in df_route.columns if "module" in str(c).lower()), None)
         tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), None)
         rec_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), None)
-        desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), None)
+        desc_col = next((c for c in df_route.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), None)
         fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), None)
 
         if sg_col:
@@ -3975,7 +4038,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     owner_col = next((c for c in df_route.columns if "owner" in str(c).lower()), "Stage Owner")
     team_col = next((c for c in df_route.columns if "customer" in str(c).lower()), "Customer")
     fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
-    desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
+    desc_col = next((c for c in df_route.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
     tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
     mod_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
     hold_note_col = find_mother_record_col(df_route.columns) or "Hold Note"
@@ -7613,9 +7676,11 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
 
     kind_badge = "SPC OOC Case" if case_kind == "OOC" else "Defect Case"
     icon_hdr = "📉" if case_kind == "OOC" else "🔍"
+    iss_id_hdr = str(case_item.get("issue_id", "")).strip()
+    iss_part_hdr = f"[{html_lib.escape(iss_id_hdr)}] " if iss_id_hdr else ""
     st.markdown(
         f"<div style='font-size: 18px; font-weight: bold; color: #0d6efd; margin-bottom: 4px;'>"
-        f"{icon_hdr} [{html_lib.escape(mod_name)}] {html_lib.escape(tool_id)} — {html_lib.escape(tool_name)} ｜ {kind_badge}"
+        f"{icon_hdr} {iss_part_hdr}[{html_lib.escape(mod_name)}] {html_lib.escape(tool_id)} — {html_lib.escape(tool_name)} ｜ {kind_badge}"
         f"</div>",
         unsafe_allow_html=True,
     )
@@ -7624,6 +7689,12 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
     if upd_time:
         st.caption(f"🕒 最後更新時間：{upd_time}")
 
+    p_sec_s = str(case_item.get("proc_section", "")).strip()
+    p_stp_s = str(case_item.get("proc_step", "")).strip()
+    p_dsc_s = str(case_item.get("proc_step_desc", "")).strip()
+    def_dsc_s = str(case_item.get("defect_desc", "")).strip()
+    proc_meta_line = f"**製程 Section：** `{p_sec_s}` ｜ **製程步驟：** `Step {p_stp_s} ({p_dsc_s})` ｜ " if p_sec_s else ""
+
     if case_kind == "OOC":
         grp_s = str(case_item.get("spc_group", ""))
         val_s = str(case_item.get("spc_val", ""))
@@ -7631,13 +7702,14 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
         ucl_s = str(case_item.get("ucl_str", ""))
         lcl_s = str(case_item.get("lcl_str", ""))
         st.error(
-            f"📍 **異常站點：** `{wid_s}` — Step `{step_s}` ({desc_s}) ｜ "
+            f"📍 {proc_meta_line}**量測站點：** `{wid_s}` — Step `{step_s}` ({desc_s}) ｜ "
             f"**SPC Group：** `{grp_s}` ｜ **實測值：** `{val_s}` *(Target: {tgt_s} / UCL: {ucl_s} / LCL: {lcl_s})*"
         )
     else:
         cp_s = str(case_item.get("check_point", "")).strip()
         cp_part = f" ｜ **Check Point：** `{cp_s}`" if cp_s else ""
-        st.warning(f"📍 **檢驗異常站點：** `{wid_s}` — Step `{step_s}` ({desc_s}){cp_part}")
+        dd_part = f"\n\n📝 **Defect Description：** {def_dsc_s}" if def_dsc_s else ""
+        st.warning(f"📍 {proc_meta_line}**檢驗站點：** `{wid_s}` — Step `{step_s}` ({desc_s}){cp_part}{dd_part}")
 
     st.markdown("---")
     status_opts = ["Open", "Ongoing", "Close"]
@@ -8017,6 +8089,467 @@ def _open_abnormal_case_dialog_clean(case_item, abnormal_case_db_map):
         abnormal_case_db_map.get(db_key.upper(), {}),
     )
 
+@st.cache_data(show_spinner=False)
+def _download_cached_img_bytes_for_ppt(img_url):
+    try:
+        sess = _get_http_session()
+        r = sess.get(img_url, timeout=12)
+        if r.status_code == 200 and r.content:
+            return r.content
+    except Exception:
+        pass
+    return b""
+
+def _prepare_normalized_ppt_image(raw_url_or_data):
+    """將 http(s) 或 data:image 圖片轉為 (png_or_jpeg_bytes, width_px, height_px)，確保 python-pptx 100% 相容且維持長寬比"""
+    u = str(raw_url_or_data or "").strip()
+    if not u:
+        return None
+    raw_bytes = b""
+    if u.lower().startswith("data:image/"):
+        try:
+            b64_p = u.split(",", 1)[1] if "," in u else u
+            raw_bytes = base64.b64decode(b64_p)
+        except Exception:
+            raw_bytes = b""
+    elif u.lower().startswith(("http://", "https://")):
+        raw_bytes = _download_cached_img_bytes_for_ppt(u)
+    if not raw_bytes:
+        return None
+    try:
+        from PIL import Image as PILImage
+        with PILImage.open(BytesIO(raw_bytes)) as im:
+            w_px, h_px = im.size
+            if w_px <= 0 or h_px <= 0:
+                return None
+            fmt = (im.format or "").upper()
+            if fmt in ("PNG", "JPEG", "JPG") and im.mode in ("RGB", "RGBA", "L"):
+                return (raw_bytes, w_px, h_px)
+            conv = im.convert("RGBA" if "A" in im.mode else "RGB")
+            buf = BytesIO()
+            conv.save(buf, format="PNG")
+            return (buf.getvalue(), w_px, h_px)
+    except Exception:
+        return (raw_bytes, 4, 3)
+
+def _format_issue_time_ampm(raw_time_str):
+    """將檢驗時間轉為『YYYY/MM/DD\nAM/PM HH:MM』雙行格式；若無有效日期則回傳 (placeholder_str, False)"""
+    dt = _ppt_parse_dt(raw_time_str)
+    if dt is None:
+        return ("日期\nAM/PM", False)
+    ampm = "AM" if dt.hour < 12 else "PM"
+    hr12 = dt.hour % 12 or 12
+    return (f"{dt.strftime('%Y/%m/%d')}\n{ampm} {hr12:02d}:{dt.minute:02d}", True)
+
+def _ppt_set_custom_borders(cell, top_c=None, bottom_c="E9ECEF", left_c=None, right_c=None, width_emu="12700"):
+    tcPr = cell._tc.get_or_add_tcPr()
+    edge_map = {"lnT": top_c, "lnB": bottom_c, "lnL": left_c, "lnR": right_c}
+    for tag_e, col_hex in edge_map.items():
+        old = tcPr.find(qn(f"a:{tag_e}"))
+        if old is not None:
+            tcPr.remove(old)
+        ln = OxmlElement(f"a:{tag_e}")
+        if col_hex:
+            ln.set("w", str(width_emu))
+            ln.set("cap", "flat")
+            ln.set("cmpd", "sng")
+            ln.set("algn", "ctr")
+            sf = OxmlElement("a:solidFill")
+            srgb = OxmlElement("a:srgbClr")
+            srgb.set("val", col_hex)
+            sf.append(srgb)
+            ln.append(sf)
+        else:
+            ln.append(OxmlElement("a:noFill"))
+        tcPr.append(ln)
+
+def generate_defect_report_pptx_bytes(case_item):
+    """依指定『Issue & Action | 異常與改善追蹤 (各PI)』版面產出單頁 100% 原生可編輯 PowerPoint (.pptx)"""
+    prs = Presentation()
+    _ppt_apply_default_jhenghei_theme(prs)
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+
+    NAVY_RGB = (18, 53, 82)       # #123552 深藍表頭與主標題
+    TEAL_RGB = (14, 124, 123)     # #0E7C7B 左側青綠飾條
+    GOLD_RGB = (191, 144, 0)      # #BF9000 金色分隔線
+    CREAM_BOX_RGB = (254, 252, 230)
+    CREAM_CELL_RGB = (253, 242, 208)
+    DARK_TXT = (33, 37, 41)
+    GRAY_HINT = (150, 150, 150)
+
+    case_kind = str(case_item.get("case_kind", "DEF")).upper()
+    wid_s = str(case_item.get("wafer_id", "")).strip() or "—"
+    detect_owner = str(case_item.get("detect_owner", "")).strip()
+    issue_id = str(case_item.get("issue_id", "ISS-ME-01")).strip()
+    qc_id = str(case_item.get("qc_id", "QC-ME-01")).strip()
+    act_id = str(case_item.get("act_id", "ACT-ME-01")).strip()
+    proc_sec = str(case_item.get("proc_section", "")).strip()
+    proc_step = str(case_item.get("proc_step", "")).strip()
+    proc_desc = str(case_item.get("proc_step_desc", "")).strip()
+    defect_desc = str(case_item.get("defect_desc", "")).strip()
+    time_ampm_str, has_valid_time = _format_issue_time_ampm(case_item.get("detect_time_raw", ""))
+
+    # 1. 左上主標題 + 金色橫線 + Wafer ID / 發現異常人員
+    tb_title = slide.shapes.add_textbox(Inches(0.45), Inches(0.30), Inches(7.25), Inches(0.62))
+    tf_t = tb_title.text_frame
+    tf_t.word_wrap = True
+    tf_t.margin_left = tf_t.margin_top = tf_t.margin_right = tf_t.margin_bottom = 0
+    p_t = tf_t.paragraphs[0]
+    r_t = p_t.add_run()
+    r_t.text = "Issue & Action | 異常與改善追蹤 (各PI)"
+    _ppt_set_run_font(r_t, font_size=24, bold=True, color=NAVY_RGB)
+
+    g_line = slide.shapes.add_connector(
+        MSO_CONNECTOR.STRAIGHT, Inches(0.45), Inches(1.00), Inches(7.78), Inches(1.00)
+    )
+    g_line.line.color.rgb = RGBColor(*GOLD_RGB)
+    g_line.line.width = Pt(2.5)
+
+    tb_sub = slide.shapes.add_textbox(Inches(0.45), Inches(1.08), Inches(7.25), Inches(0.38))
+    tf_sub = tb_sub.text_frame
+    tf_sub.word_wrap = True
+    tf_sub.margin_left = tf_sub.margin_top = tf_sub.margin_right = tf_sub.margin_bottom = 0
+    p_sub = tf_sub.paragraphs[0]
+
+    r_w_lbl = p_sub.add_run()
+    r_w_lbl.text = "Wafer ID : "
+    _ppt_set_run_font(r_w_lbl, font_size=13.5, bold=False, color=(0, 0, 0))
+    r_w_val = p_sub.add_run()
+    r_w_val.text = wid_s
+    _ppt_set_run_font(r_w_val, font_size=13.5, bold=True, color=DARK_TXT)
+
+    r_sep = p_sub.add_run()
+    r_sep.text = "    |    發現異常人員: "
+    _ppt_set_run_font(r_sep, font_size=13.5, bold=False, color=(0, 0, 0))
+    r_own_val = p_sub.add_run()
+    r_own_val.text = detect_owner if detect_owner else "量測當站Stage Owner"
+    _ppt_set_run_font(r_own_val, font_size=13.5, bold=bool(detect_owner), color=(DARK_TXT if detect_owner else GRAY_HINT))
+
+    # 2. 右上角米黃色圓角框：自動撈取 Defect 圖片 或 原生可編輯 SPC Chart
+    box_l, box_t, box_w, box_h = 7.78, 0.08, 5.40, 1.84
+    media_box = slide.shapes.add_shape(
+        MSO_SHAPE.ROUNDED_RECTANGLE, Inches(box_l), Inches(box_t), Inches(box_w), Inches(box_h)
+    )
+    media_box.adjustments[0] = 0.14
+    media_box.fill.solid()
+    media_box.fill.fore_color.rgb = RGBColor(*CREAM_BOX_RGB)
+    media_box.line.color.rgb = RGBColor(73, 80, 87)
+    media_box.line.width = Pt(0.9)
+
+    embedded_media_ok = False
+    if case_kind == "OOC":
+        pts_raw = list(case_item.get("_spc_series_pts") or [])
+        if pts_raw:
+            max_p = 18
+            if len(pts_raw) > max_p:
+                f_i = next(
+                    (i for i, p in enumerate(pts_raw) if str(p.get("wafer_id", "")).strip().upper() == wid_s.upper()),
+                    len(pts_raw) - 1,
+                )
+                st_i = max(0, min(len(pts_raw) - max_p, f_i - max_p + 4))
+                pts_raw = pts_raw[st_i : st_i + max_p]
+
+            tgt_v = case_item.get("_tgt_num")
+            ucl_v = case_item.get("_ucl_num")
+            lcl_v = case_item.get("_lcl_num")
+            grp_nm = str(case_item.get("spc_group", "SPC")).strip()
+            val_s_ooc = str(case_item.get("spc_val", "")).strip()
+
+            tb_ch_hdr = slide.shapes.add_textbox(
+                Inches(box_l + 0.14), Inches(box_t + 0.04), Inches(box_w - 0.28), Inches(0.24)
+            )
+            tf_ch = tb_ch_hdr.text_frame
+            tf_ch.margin_left = tf_ch.margin_top = tf_ch.margin_right = tf_ch.margin_bottom = 0
+            r_ch = tf_ch.paragraphs[0].add_run()
+            r_ch.text = f"📉 {grp_nm}  (Wafer: {wid_s} ｜ 實測: {val_s_ooc})"
+            _ppt_set_run_font(r_ch, font_size=9.5, bold=True, color=NAVY_RGB)
+
+            cats_c = [str(p.get("wafer_id", "")) for p in pts_raw]
+            vals_c = tuple(float(p["avg"]) for p in pts_raw)
+            n_c = len(cats_c)
+
+            cd_ooc = CategoryChartData()
+            cd_ooc.categories = cats_c
+            cd_ooc.add_series(grp_nm or "Mean", vals_c)
+            roles_c = ["main"]
+            if tgt_v is not None:
+                cd_ooc.add_series("Target", tuple([float(tgt_v)] * n_c))
+                roles_c.append("target")
+            if ucl_v is not None:
+                cd_ooc.add_series("UCL", tuple([float(ucl_v)] * n_c))
+                roles_c.append("ucl")
+            if lcl_v is not None:
+                cd_ooc.add_series("LCL", tuple([float(lcl_v)] * n_c))
+                roles_c.append("lcl")
+
+            ch_sh = slide.shapes.add_chart(
+                XL_CHART_TYPE.LINE_MARKERS,
+                Inches(box_l + 0.08),
+                Inches(box_t + 0.27),
+                Inches(box_w - 0.16),
+                Inches(box_h - 0.33),
+                cd_ooc,
+            )
+            ch_obj = ch_sh.chart
+            ch_obj.has_legend = False
+            ch_obj.has_title = False
+            c_xml = ch_obj._chartSpace.find(qn("c:chart"))
+            if c_xml is not None:
+                old_t = c_xml.find(qn("c:title"))
+                if old_t is not None:
+                    c_xml.remove(old_t)
+                atd = c_xml.find(qn("c:autoTitleDeleted"))
+                if atd is None:
+                    atd = OxmlElement("c:autoTitleDeleted")
+                    c_xml.insert(0, atd)
+                atd.set("val", "1")
+
+            for s_idx, r_role in enumerate(roles_c):
+                ser_o = ch_obj.series[s_idx]
+                if r_role == "main":
+                    ser_o.format.line.color.rgb = RGBColor(13, 110, 253)
+                    ser_o.format.line.width = Pt(1.6)
+                    ser_o.marker.style = XL_MARKER_STYLE.CIRCLE
+                    ser_o.marker.size = 5
+                    ser_o.marker.format.fill.solid()
+                    ser_o.marker.format.fill.fore_color.rgb = RGBColor(13, 110, 253)
+                    ser_o.marker.format.line.color.rgb = RGBColor(13, 110, 253)
+                    for p_i, v_p in enumerate(vals_c):
+                        is_ooc_p = (ucl_v is not None and v_p > float(ucl_v)) or (lcl_v is not None and v_p < float(lcl_v))
+                        if is_ooc_p:
+                            pt_m = ser_o.points[p_i]
+                            pt_m.marker.style = XL_MARKER_STYLE.CIRCLE
+                            pt_m.marker.size = 8 if cats_c[p_i].strip().upper() == wid_s.upper() else 6
+                            pt_m.marker.format.fill.solid()
+                            pt_m.marker.format.fill.fore_color.rgb = RGBColor(220, 53, 69)
+                            pt_m.marker.format.line.color.rgb = RGBColor(180, 20, 35)
+                elif r_role == "target":
+                    ser_o.format.line.color.rgb = RGBColor(25, 135, 84)
+                    ser_o.format.line.width = Pt(1.3)
+                    ser_o.marker.style = XL_MARKER_STYLE.NONE
+                else:
+                    ser_o.format.line.color.rgb = RGBColor(220, 53, 69)
+                    ser_o.format.line.width = Pt(1.3)
+                    ser_o.format.line.dash_style = MSO_LINE_DASH_STYLE.ROUND_DOT
+                    ser_o.marker.style = XL_MARKER_STYLE.NONE
+
+            all_yv = list(vals_c) + [float(x) for x in (tgt_v, ucl_v, lcl_v) if x is not None]
+            ymn, ymx = min(all_yv), max(all_yv)
+            ypad = (ymx - ymn) * 0.18 if ymx > ymn else (abs(ymx) * 0.15 or 5.0)
+            vax = ch_obj.value_axis
+            vax.minimum_scale = round(ymn - ypad, 2)
+            vax.maximum_scale = round(ymx + ypad, 2) if round(ymx + ypad, 2) > round(ymn - ypad, 2) else round(ymn - ypad, 2) + 10.0
+            vax.tick_labels.font.size = Pt(7.5)
+            vax.tick_labels.font.name = PPT_DEFAULT_FONT
+            if vax.has_major_gridlines:
+                vax.major_gridlines.format.line.color.rgb = RGBColor(233, 236, 239)
+            cax = ch_obj.category_axis
+            cax.tick_labels.font.size = Pt(7.2)
+            cax.tick_labels.font.name = PPT_DEFAULT_FONT
+            embedded_media_ok = True
+    else:
+        img_urls = parse_result_image_urls(case_item.get("defect_img_url", ""))
+        loaded_imgs = []
+        for iu in img_urls[:3]:
+            prep = _prepare_normalized_ppt_image(iu)
+            if prep is not None:
+                loaded_imgs.append(prep)
+        if loaded_imgs:
+            pad_in = 0.10
+            gap_in = 0.10
+            n_im = len(loaded_imgs)
+            avail_w = box_w - 2 * pad_in - gap_in * (n_im - 1)
+            slot_w = avail_w / float(n_im)
+            avail_h = box_h - 2 * pad_in
+
+            rendered_dims = []
+            for b_im, w_px, h_px in loaded_imgs:
+                aspect = float(w_px) / float(h_px)
+                draw_w = slot_w
+                draw_h = draw_w / aspect
+                if draw_h > avail_h:
+                    draw_h = avail_h
+                    draw_w = draw_h * aspect
+                rendered_dims.append((b_im, draw_w, draw_h))
+
+            tot_group_w = sum(d[1] for d in rendered_dims) + gap_in * (n_im - 1)
+            cur_x = box_l + (box_w - tot_group_w) / 2.0
+            for b_im, dw, dh in rendered_dims:
+                cur_y = box_t + (box_h - dh) / 2.0
+                slide.shapes.add_picture(
+                    BytesIO(b_im), Inches(cur_x), Inches(cur_y), width=Inches(dw), height=Inches(dh)
+                )
+                cur_x += dw + gap_in
+            embedded_media_ok = True
+
+    if not embedded_media_ok:
+        media_box.vertical_anchor = MSO_ANCHOR.MIDDLE
+        p_mb = media_box.text_frame.paragraphs[0]
+        p_mb.alignment = PP_ALIGN.CENTER
+        r_mb = p_mb.add_run()
+        r_mb.text = "圖片 or SPC Chart (系統自動撈取)"
+        _ppt_set_run_font(r_mb, font_size=13.5, bold=False, color=GRAY_HINT)
+
+    def _add_sec_heading(top_y, title_str):
+        bar = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(0.45), Inches(top_y + 0.03), Inches(0.06), Inches(0.27)
+        )
+        bar.fill.solid()
+        bar.fill.fore_color.rgb = RGBColor(*TEAL_RGB)
+        bar.line.fill.background()
+
+        tb_h = slide.shapes.add_textbox(Inches(0.57), Inches(top_y), Inches(6.90), Inches(0.34))
+        tf_h = tb_h.text_frame
+        tf_h.margin_left = tf_h.margin_top = tf_h.margin_right = tf_h.margin_bottom = 0
+        rh = tf_h.paragraphs[0].add_run()
+        rh.text = title_str
+        _ppt_set_run_font(rh, font_size=15.0, bold=True, color=NAVY_RGB)
+
+    def _build_report_table(top_y, hdr_h, row_h, col_widths_list, headers_list, cells_spec):
+        n_c = len(col_widths_list)
+        t_sh = slide.shapes.add_table(
+            2, n_c, Inches(0.55), Inches(top_y), Inches(sum(col_widths_list)), Inches(hdr_h + row_h)
+        )
+        tbl = t_sh.table
+        t_pr = tbl._tbl.tblPr
+        st_el = t_pr.find(qn("a:tableStyleId"))
+        if st_el is not None:
+            t_pr.remove(st_el)
+
+        for ci, cw in enumerate(col_widths_list):
+            tbl.columns[ci].width = Inches(cw)
+        tbl.rows[0].height = Inches(hdr_h)
+        tbl.rows[1].height = Inches(row_h)
+
+        for ci, h_txt in enumerate(headers_list):
+            hc = tbl.cell(0, ci)
+            hc.fill.solid()
+            hc.fill.fore_color.rgb = RGBColor(*NAVY_RGB)
+            _ppt_set_custom_borders(
+                hc,
+                top_c="FFFFFF",
+                bottom_c="FFFFFF",
+                left_c=("FFFFFF" if ci > 0 else None),
+                right_c=("FFFFFF" if ci < n_c - 1 else None),
+                width_emu="12700",
+            )
+            _ppt_set_cell_text(hc, h_txt, font_size=10.0, bold=True, color=(255, 255, 255), align=PP_ALIGN.CENTER)
+
+        for ci, c_sp in enumerate(cells_spec):
+            dc = tbl.cell(1, ci)
+            dc.fill.solid()
+            dc.fill.fore_color.rgb = RGBColor(*c_sp.get("bg", (255, 255, 255)))
+            _ppt_set_custom_borders(dc, top_c="FFFFFF", bottom_c="E9ECEF", left_c=None, right_c=None, width_emu="9525")
+            _ppt_set_cell_text(
+                dc,
+                c_sp.get("text", ""),
+                font_size=c_sp.get("size", 9.5),
+                bold=c_sp.get("bold", False),
+                color=c_sp.get("color", DARK_TXT),
+                align=c_sp.get("align", PP_ALIGN.LEFT),
+            )
+
+    # 3. Section 1: Issue Log | 保留異常事實、影響與處置
+    _add_sec_heading(1.56, "Issue Log | 保留異常事實、影響與處置")
+    proc_step_line = f"Step {proc_step}: {proc_desc}" if (proc_step and proc_desc) else (proc_desc or f"Step {proc_step}")
+    proc_cell_txt = f"{proc_sec}\n{proc_step_line}".strip() if proc_sec else proc_step_line
+
+    if defect_desc:
+        abn_fact_txt, abn_fact_col = defect_desc, DARK_TXT
+    elif case_kind == "OOC":
+        g_s = str(case_item.get("spc_group", "")).strip()
+        v_s = str(case_item.get("spc_val", "")).strip()
+        l_s = str(case_item.get("lcl_str", "")).strip()
+        u_s = str(case_item.get("ucl_str", "")).strip()
+        abn_fact_txt = f"[{g_s}] 實測 {v_s} OOC\n(Spec: {l_s} ~ {u_s})"
+        abn_fact_col = DARK_TXT
+    else:
+        abn_fact_txt, abn_fact_col = "自行填寫", GRAY_HINT
+
+    _build_report_table(
+        top_y=1.98,
+        hdr_h=0.40,
+        row_h=0.84,
+        col_widths_list=[1.26, 1.98, 1.68, 1.66, 1.28, 1.62, 1.44, 1.26],
+        headers_list=["Issue", "時間", "製程", "異常事實", "證據紀錄", "評估後製程風險", "暫行 or 過站", "備註"],
+        cells_spec=[
+            {"text": issue_id, "bold": True, "color": DARK_TXT},
+            {"text": time_ampm_str, "color": (DARK_TXT if has_valid_time else GRAY_HINT)},
+            {"text": proc_cell_txt, "color": DARK_TXT, "size": 9.0},
+            {"text": abn_fact_txt, "color": abn_fact_col, "size": 9.0},
+            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": "自行填寫", "color": GRAY_HINT},
+        ],
+    )
+
+    # 4. Section 2: 異常QC檢驗紀錄
+    _add_sec_heading(3.34, "異常QC檢驗紀錄")
+    _build_report_table(
+        top_y=3.70,
+        hdr_h=0.68,
+        row_h=0.80,
+        col_widths_list=[1.18, 1.02, 1.12, 2.50, 1.12, 3.00, 1.22, 1.02],
+        headers_list=[
+            "QC ID",
+            "檢驗時間",
+            "Issue編號",
+            "異常檢驗紀錄",
+            "Owner",
+            "判定:\n報廢or Rework or 過站\n(原因)",
+            "重新進站\n時間",
+            "重新進站\n收件人",
+        ],
+        cells_spec=[
+            {"text": qc_id, "bold": True, "color": DARK_TXT},
+            {"text": time_ampm_str, "color": (DARK_TXT if has_valid_time else GRAY_HINT)},
+            {"text": issue_id, "bold": True, "color": DARK_TXT},
+            {"text": "自行填寫", "color": GRAY_HINT},
+            {
+                "text": (detect_owner if detect_owner else "量測站點工程師"),
+                "color": (DARK_TXT if detect_owner else GRAY_HINT),
+                "align": PP_ALIGN.CENTER,
+            },
+            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": "自行填寫", "color": GRAY_HINT, "bg": CREAM_CELL_RGB, "align": PP_ALIGN.CENTER},
+            {"text": "自行填寫", "color": GRAY_HINT, "align": PP_ALIGN.CENTER},
+        ],
+    )
+
+    # 5. Section 3: Action Item | 異常追蹤與結案
+    _add_sec_heading(5.34, "Action Item | 異常追蹤與結案")
+    _build_report_table(
+        top_y=5.70,
+        hdr_h=0.54,
+        row_h=0.78,
+        col_widths_list=[1.42, 1.32, 2.44, 1.18, 2.80, 1.38, 1.64],
+        headers_list=[
+            "Action ID",
+            "Issue編號",
+            "改善措施",
+            "Owner",
+            "立案日期/結案日期",
+            "狀態",
+            "工程證據\nEvidence",
+        ],
+        cells_spec=[
+            {"text": act_id, "bold": True, "color": DARK_TXT},
+            {"text": issue_id, "bold": True, "color": DARK_TXT},
+            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": "自行填寫", "color": GRAY_HINT, "align": PP_ALIGN.CENTER},
+            {"text": "", "color": DARK_TXT},
+            {"text": "自行填寫", "color": GRAY_HINT, "bg": CREAM_CELL_RGB, "align": PP_ALIGN.CENTER},
+            {"text": "", "color": DARK_TXT, "bg": CREAM_CELL_RGB},
+        ],
+    )
+
+    out_io = BytesIO()
+    prs.save(out_io)
+    return out_io.getvalue()
+
 def _clean_md_html(raw_html):
     """移除 HTML 多行字串每行前導空白，徹底杜絕 Markdown CommonMark 因縮排 >= 4 空白誤判為程式碼區塊"""
     return "\n".join(ln.lstrip() for ln in str(raw_html).splitlines() if ln.strip())
@@ -8080,9 +8613,10 @@ def render_case_center_fragment(
                 pill_lookup_map[pill_seq_idx] = (m_nm, t_list[offset_p])
             pill_seq_idx += 1
 
-    # 隱藏觸發按鈕池：涵蓋 Module 切換、機台色塊、機況明細列、SPC OOC Case 列與 Defect Case 列點擊開啟
+    # 隱藏觸發按鈕池：涵蓋 Module 切換、機台色塊、機況明細列、SPC OOC / Defect Case 列與單頁 Defect Report 匯出按鈕
     clicked_from_pill = None
     clicked_abnormal_case = None
+    clicked_report_case = None
     try:
         hidden_ctx = st.container(key="cc_hidden_triggers_box")
     except TypeError:
@@ -8117,11 +8651,15 @@ def render_case_center_fragment(
             for o_idx, o_case in enumerate(vis_ooc_btns):
                 if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
                     clicked_abnormal_case = o_case
+                if st.button(f"CCRPTOOC-{o_idx}", key=f"cc_hid_rptooc_{o_idx}_{ver_cur}"):
+                    clicked_report_case = o_case
         elif view_mode == "Defect Case":
             vis_def_btns = [c for c in defect_cases_list if (not active_mod_for_btns or c["Module"] == active_mod_for_btns)]
             for d_idx, d_case in enumerate(vis_def_btns):
                 if st.button(f"CCDEF-{d_idx}", key=f"cc_hid_def_{d_idx}_{ver_cur}"):
                     clicked_abnormal_case = d_case
+                if st.button(f"CCRPTDEF-{d_idx}", key=f"cc_hid_rptdef_{d_idx}_{ver_cur}"):
+                    clicked_report_case = d_case
 
     st.markdown(
         "<div style='font-size: 16px; font-weight: bold; margin-bottom: 6px;'>"
@@ -8140,7 +8678,9 @@ def render_case_center_fragment(
         div[class*="st-key-cc_hid_pill_"],
         div[class*="st-key-cc_hid_tool_"],
         div[class*="st-key-cc_hid_ooc_"],
-        div[class*="st-key-cc_hid_def_"] {
+        div[class*="st-key-cc_hid_def_"],
+        div[class*="st-key-cc_hid_rptooc_"],
+        div[class*="st-key-cc_hid_rptdef_"] {
             position: fixed !important;
             left: -9999px !important;
             top: 0px !important;
@@ -8446,17 +8986,40 @@ def render_case_center_fragment(
     table.cc-detail-table tbody td:last-child {
         border-right: none;
     }
+    table.cc-case-wide-table {
+        min-width: 1320px;
+    }
     .cc-td-box {
         min-height: 120px;
         word-break: break-word;
+    }
+    .cc-rpt-dl-btn {
+        cursor: pointer;
+        padding: 7px 12px;
+        border-radius: 6px;
+        border: 1px solid #123552;
+        background-color: #123552;
+        color: #ffffff;
+        font-family: 'Microsoft JhengHei', sans-serif;
+        font-size: 12.5px;
+        font-weight: 700;
+        white-space: nowrap;
+        box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+        transition: all 0.14s ease;
+    }
+    .cc-rpt-dl-btn:hover {
+        background-color: #0d6efd;
+        border-color: #0d6efd;
+        transform: translateY(-1px);
+        box-shadow: 0 3px 7px rgba(13,110,253,0.25);
     }
     </style>
     """
 
     case_status_cell_styles = {
         "Open": "background-color:#dc3545; color:#ffffff; font-weight:900; font-size:13.5px; letter-spacing:0.4px;",
-        "Ongoing": "background-color:#ffc107; color:#212529; font-weight:900; font-size:13.5px; letter-spacing:0.4px;",
-        "Close": "background-color:#28a745; color:#ffffff; font-weight:900; font-size:13.5px; letter-spacing:0.4px;",
+        "Ongoing": "background-color:#28a745; color:#ffffff; font-weight:900; font-size:13.5px; letter-spacing:0.4px;",
+        "Close": "background-color:#6c757d; color:#ffffff; font-weight:900; font-size:13.5px; letter-spacing:0.4px;",
     }
 
     if view_mode == "機況":
@@ -8602,7 +9165,7 @@ def render_case_center_fragment(
             f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
             f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
             f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-            f"（點擊 Feedback 或任一案件列即可填寫文字 / Ctrl+V 貼圖，並修改 Status 為 Open / Ongoing / Close；取消勾選上方 Module 總表可檢視全部模組）</span></div>",
+            f"（點擊 Feedback 或任一案件列可編輯圖文與 Status；點擊右側按鈕可直接下載單頁可編輯 PowerPoint Defect Report）</span></div>",
             unsafe_allow_html=True,
         )
         vis_ooc = [c for c in ooc_cases_list if (not active_mod or c["Module"] == active_mod)]
@@ -8616,29 +9179,38 @@ def render_case_center_fragment(
                 detail_common_css,
                 """
                 <div class="cc-detail-wrap">
-                <table class="cc-detail-table">
+                <table class="cc-detail-table cc-case-wide-table">
                     <thead>
                         <tr>
-                            <th style="width: 6%; text-align: center;">Module</th>
-                            <th style="width: 9%; text-align: center;">Tool ID</th>
-                            <th style="width: 11%;">Tool Name</th>
-                            <th style="width: 8%; text-align: center;">Status</th>
-                            <th style="width: 14%;">SPC Group</th>
-                            <th style="width: 25%;">Feedback</th>
-                            <th style="width: 27%;">SPC Chart</th>
+                            <th style="width: 8%; text-align: center;">Issue ID</th>
+                            <th style="width: 5%; text-align: center;">Module</th>
+                            <th style="width: 10%;">製程Section</th>
+                            <th style="width: 11%;">製程步驟</th>
+                            <th style="width: 7%; text-align: center;">Tool ID</th>
+                            <th style="width: 8%;">Tool Name</th>
+                            <th style="width: 6%; text-align: center;">Status</th>
+                            <th style="width: 11%;">SPC Group</th>
+                            <th style="width: 14%;">Feedback</th>
+                            <th style="width: 13%;">SPC Chart</th>
+                            <th style="width: 7%; text-align: center;">Defect Report</th>
                         </tr>
                     </thead>
                     <tbody>
                 """,
             ]
             for o_idx, oc in enumerate(vis_ooc):
+                c_iss = oc.get("issue_id", "")
                 c_mod = oc["Module"]
+                c_psec = oc.get("proc_section", "")
+                c_pstep = oc.get("proc_step", "")
+                c_pdesc = oc.get("proc_step_desc", "")
                 c_tid = oc["Tool ID"]
                 c_tname = oc["Tool Name"]
                 c_st = normalize_case_track_status(oc.get("Status", "Open"))
                 c_grp = oc.get("spc_group", "")
                 c_wid = oc.get("wafer_id", "")
                 c_step = oc.get("step", "")
+                c_desc = oc.get("step_desc", "")
                 c_val = oc.get("spc_val", "")
                 c_tgt = oc.get("target_str", "")
                 c_ucl = oc.get("ucl_str", "")
@@ -8651,26 +9223,52 @@ def render_case_center_fragment(
                     if raw_fb
                     else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並更新 Status)</span>"
                 )
+                iss_cell_html = (
+                    f"<div style='font-weight:900; color:#123552; background:#e7f5ff; border:1px solid #a5d8ff; "
+                    f"border-radius:5px; padding:2px 7px; display:inline-block; font-size:12.5px; margin-bottom:4px;'>"
+                    f"{html_lib.escape(c_iss)}</div>"
+                    f"<div style='font-size:12px; font-weight:700; color:#495057;'>{html_lib.escape(c_wid)}</div>"
+                )
+                det_sub_html = (
+                    f"<div style='font-size:11px; color:#868e96; margin-top:3px;'>量測: S{html_lib.escape(c_step)} {html_lib.escape(c_desc)}</div>"
+                    if str(c_pstep) != str(c_step) else ""
+                )
+                pstep_cell_html = (
+                    f"<div style='font-weight:700; color:#212529; font-size:13px;'>Step {html_lib.escape(c_pstep)}</div>"
+                    f"<div style='font-size:12px; color:#495057;'>{html_lib.escape(c_pdesc)}</div>"
+                    f"{det_sub_html}"
+                )
                 grp_cell_html = (
-                    f"<div style='font-weight:bold; color:#212529; font-size:14px; margin-bottom:4px;'>{html_lib.escape(c_grp)}</div>"
-                    f"<div style='font-size:12px; color:#c92a2a; font-weight:600;'>🔴 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)})</div>"
+                    f"<div style='font-weight:bold; color:#212529; font-size:13.5px; margin-bottom:3px;'>{html_lib.escape(c_grp)}</div>"
                     f"<div style='font-size:12px; color:#495057;'>實測: <b style='color:#c92a2a;'>{html_lib.escape(c_val)}</b></div>"
                     f"<div style='font-size:11.5px; color:#868e96;'>Spec: {html_lib.escape(c_lcl)} ~ {html_lib.escape(c_ucl)} (T:{html_lib.escape(c_tgt)})</div>"
                 )
                 chart_svg_html = oc.get("_chart_svg", "")
                 t_key_ooc = f"cc_hid_ooc_{o_idx}_{ver_cur}"
                 t_lbl_ooc = f"CCOOC-{o_idx}"
+                rpt_key_ooc = f"cc_hid_rptooc_{o_idx}_{ver_cur}"
+                rpt_lbl_ooc = f"CCRPTOOC-{o_idx}"
+                rpt_btn_html = (
+                    f"<button type='button' class='cc-no-row-open cc-rpt-dl-btn' "
+                    f"data-cc-target-key='{rpt_key_ooc}' data-cc-target-lbl='{rpt_lbl_ooc}' "
+                    f"title='點擊直接下載 {html_lib.escape(c_iss)} 可編輯單頁 PowerPoint 簡報 (.pptx)'>"
+                    f"📥 輸出 PPT</button>"
+                )
 
                 ooc_parts.append(
                     f"<tr class='cc-clickable-tr' data-cc-target-key='{t_key_ooc}' data-cc-btn='{t_lbl_ooc}' "
-                    f"title='點擊編輯 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)}) SPC OOC Case Feedback 與 Status'>"
+                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) Feedback 與 Status'>"
+                    f"<td style='text-align:center; vertical-align:middle;'>{iss_cell_html}</td>"
                     f"<td style='text-align:center; vertical-align:middle;'>{html_lib.escape(c_mod)}</td>"
+                    f"<td style='vertical-align:middle; font-weight:600; color:#123552;'>{html_lib.escape(c_psec)}</td>"
+                    f"<td style='vertical-align:middle;'>{pstep_cell_html}</td>"
                     f"<td style='text-align:center; font-weight:bold; vertical-align:middle;'>{html_lib.escape(c_tid)}</td>"
                     f"<td style='vertical-align:middle;'>{html_lib.escape(c_tname)}</td>"
                     f"<td class='cc-state-td' style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_css}'>{html_lib.escape(c_st)}</td>"
                     f"<td style='vertical-align:middle;'>{grp_cell_html}</td>"
                     f"<td><div class='cc-td-box'>{fb_html}</div></td>"
-                    f"<td style='vertical-align:middle; padding:10px;'>{chart_svg_html}</td>"
+                    f"<td style='vertical-align:middle; padding:8px;'>{chart_svg_html}</td>"
+                    f"<td class='cc-no-row-open' style='text-align:center; vertical-align:middle;'>{rpt_btn_html}</td>"
                     f"</tr>"
                 )
             ooc_parts.append("</tbody></table></div>")
@@ -8682,7 +9280,7 @@ def render_case_center_fragment(
             f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
             f"🔍 {mod_scope_lbl} — Defect Case 追蹤明細 "
             f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-            f"（點擊 Feedback 或任一案件列即可填寫文字 / Ctrl+V 貼圖，並修改 Status 與 Defect Type；取消勾選上方 Module 總表可檢視全部模組）</span></div>",
+            f"（點擊 Feedback 或任一案件列可編輯圖文、Status 與 Defect Type；點擊右側按鈕可直接下載單頁可編輯 PowerPoint Defect Report）</span></div>",
             unsafe_allow_html=True,
         )
         vis_def = [c for c in defect_cases_list if (not active_mod or c["Module"] == active_mod)]
@@ -8696,23 +9294,31 @@ def render_case_center_fragment(
                 detail_common_css,
                 """
                 <div class="cc-detail-wrap">
-                <table class="cc-detail-table">
+                <table class="cc-detail-table cc-case-wide-table">
                     <thead>
                         <tr>
-                            <th style="width: 6%; text-align: center;">Module</th>
-                            <th style="width: 9%; text-align: center;">Tool ID</th>
-                            <th style="width: 11%;">Tool Name</th>
-                            <th style="width: 8%; text-align: center;">Status</th>
-                            <th style="width: 15%;">Defect Type</th>
-                            <th style="width: 30%;">Feedback</th>
-                            <th style="width: 21%; text-align: center;">Defect圖片</th>
+                            <th style="width: 8%; text-align: center;">Issue ID</th>
+                            <th style="width: 5%; text-align: center;">Module</th>
+                            <th style="width: 10%;">製程Section</th>
+                            <th style="width: 11%;">製程步驟</th>
+                            <th style="width: 7%; text-align: center;">Tool ID</th>
+                            <th style="width: 8%;">Tool Name</th>
+                            <th style="width: 6%; text-align: center;">Status</th>
+                            <th style="width: 11%;">Defect Type</th>
+                            <th style="width: 14%;">Feedback</th>
+                            <th style="width: 13%; text-align: center;">Defect圖片</th>
+                            <th style="width: 7%; text-align: center;">Defect Report</th>
                         </tr>
                     </thead>
                     <tbody>
                 """,
             ]
             for d_idx, dc in enumerate(vis_def):
+                c_iss = dc.get("issue_id", "")
                 c_mod = dc["Module"]
+                c_psec = dc.get("proc_section", "")
+                c_pstep = dc.get("proc_step", "")
+                c_pdesc = dc.get("proc_step_desc", "")
                 c_tid = dc["Tool ID"]
                 c_tname = dc["Tool Name"]
                 c_st = normalize_case_track_status(dc.get("Status", "Open"))
@@ -8720,6 +9326,7 @@ def render_case_center_fragment(
                 c_wid = dc.get("wafer_id", "")
                 c_step = dc.get("step", "")
                 c_desc = dc.get("step_desc", "")
+                c_def_desc = str(dc.get("defect_desc", "")).strip()
                 raw_fb = str(dc.get("_raw_feedback", "")).strip()
                 raw_img = str(dc.get("defect_img_url", "")).strip()
 
@@ -8729,39 +9336,70 @@ def render_case_center_fragment(
                     if raw_fb
                     else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並修改 Status 與 Defect Type)</span>"
                 )
+                iss_cell_html = (
+                    f"<div style='font-weight:900; color:#123552; background:#e7f5ff; border:1px solid #a5d8ff; "
+                    f"border-radius:5px; padding:2px 7px; display:inline-block; font-size:12.5px; margin-bottom:4px;'>"
+                    f"{html_lib.escape(c_iss)}</div>"
+                    f"<div style='font-size:12px; font-weight:700; color:#495057;'>{html_lib.escape(c_wid)}</div>"
+                )
+                det_sub_html = (
+                    f"<div style='font-size:11px; color:#868e96; margin-top:3px;'>檢驗: S{html_lib.escape(c_step)} {html_lib.escape(c_desc)}</div>"
+                    if str(c_pstep) != str(c_step) else ""
+                )
+                pstep_cell_html = (
+                    f"<div style='font-weight:700; color:#212529; font-size:13px;'>Step {html_lib.escape(c_pstep)}</div>"
+                    f"<div style='font-size:12px; color:#495057;'>{html_lib.escape(c_pdesc)}</div>"
+                    f"{det_sub_html}"
+                )
+                dd_sub_html = (
+                    f"<div style='font-size:12px; color:#212529; margin-top:4px; line-height:1.45;'>"
+                    f"📝 {html_lib.escape(c_def_desc)}</div>"
+                    if c_def_desc else ""
+                )
                 dtype_cell_html = (
-                    f"<div style='margin-bottom:5px;'><span style='background:#fff3cd; color:#664d03; border:1px solid #ffecb5; "
-                    f"font-weight:bold; padding:2px 9px; border-radius:4px; font-size:13px; display:inline-block;'>"
+                    f"<div style='margin-bottom:4px;'><span style='background:#fff3cd; color:#664d03; border:1px solid #ffecb5; "
+                    f"font-weight:bold; padding:2px 9px; border-radius:4px; font-size:12.5px; display:inline-block;'>"
                     f"{html_lib.escape(c_dtype)}</span></div>"
-                    f"<div style='font-size:12px; color:#c92a2a; font-weight:600;'>🟠 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)})</div>"
-                    f"<div style='font-size:11.5px; color:#6c757d;'>{html_lib.escape(c_desc)}</div>"
+                    f"{dd_sub_html}"
                 )
                 parsed_def_imgs = parse_result_image_urls(raw_img)
                 if parsed_def_imgs:
-                    thumb_w = 195 if len(parsed_def_imgs) == 1 else 118
-                    thumb_h = 140 if len(parsed_def_imgs) == 1 else 96
+                    thumb_w = 180 if len(parsed_def_imgs) == 1 else 108
+                    thumb_h = 132 if len(parsed_def_imgs) == 1 else 90
                     img_cell_html = render_multi_images_gallery_html(
                         raw_img, max_w=thumb_w, max_h=thumb_h, extra_cls="cc-no-row-open"
                     )
                 else:
                     img_cell_html = (
-                        "<div style='color:#adb5bd; font-size:12.5px; text-align:center; padding-top:38px;'>"
-                        "尚無站點圖片<br><span style='font-size:11px;'>(由異常站點 Result 圖片自動帶入)</span></div>"
+                        "<div style='color:#adb5bd; font-size:12px; text-align:center; padding-top:36px;'>"
+                        "尚無站點圖片<br><span style='font-size:10.5px;'>(由異常站點 Result 自動帶入)</span></div>"
                     )
 
                 t_key_def = f"cc_hid_def_{d_idx}_{ver_cur}"
                 t_lbl_def = f"CCDEF-{d_idx}"
+                rpt_key_def = f"cc_hid_rptdef_{d_idx}_{ver_cur}"
+                rpt_lbl_def = f"CCRPTDEF-{d_idx}"
+                rpt_btn_html = (
+                    f"<button type='button' class='cc-no-row-open cc-rpt-dl-btn' "
+                    f"data-cc-target-key='{rpt_key_def}' data-cc-target-lbl='{rpt_lbl_def}' "
+                    f"title='點擊直接下載 {html_lib.escape(c_iss)} 可編輯單頁 PowerPoint 簡報 (.pptx)'>"
+                    f"📥 輸出 PPT</button>"
+                )
 
                 def_parts.append(
                     f"<tr class='cc-clickable-tr' data-cc-target-key='{t_key_def}' data-cc-btn='{t_lbl_def}' "
-                    f"title='點擊編輯 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)}) Defect Case Feedback、Status 與 Defect Type'>"
+                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) Feedback、Status 與 Defect Type'>"
+                    f"<td style='text-align:center; vertical-align:middle;'>{iss_cell_html}</td>"
                     f"<td style='text-align:center; vertical-align:middle;'>{html_lib.escape(c_mod)}</td>"
+                    f"<td style='vertical-align:middle; font-weight:600; color:#123552;'>{html_lib.escape(c_psec)}</td>"
+                    f"<td style='vertical-align:middle;'>{pstep_cell_html}</td>"
                     f"<td style='text-align:center; font-weight:bold; vertical-align:middle;'>{html_lib.escape(c_tid)}</td>"
                     f"<td style='vertical-align:middle;'>{html_lib.escape(c_tname)}</td>"
                     f"<td class='cc-state-td' style='text-align:center; vertical-align:middle; border-bottom:1px solid #dee2e6; {st_css}'>{html_lib.escape(c_st)}</td>"
                     f"<td style='vertical-align:middle;'>{dtype_cell_html}</td>"
                     f"<td><div class='cc-td-box'>{fb_html}</div></td>"
                     f"<td style='vertical-align:middle; text-align:center;'>{img_cell_html}</td>"
+                    f"<td class='cc-no-row-open' style='text-align:center; vertical-align:middle;'>{rpt_btn_html}</td>"
                     f"</tr>"
                 )
             def_parts.append("</tbody></table></div>")
@@ -8802,6 +9440,13 @@ def render_case_center_fragment(
                 }
                 pWin.__ccRowClickHandler = function(e) {
                     if (!e || !e.target || !e.target.closest) return;
+                    const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl]');
+                    if (rptBtn) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        triggerCcBtn(rptBtn.getAttribute('data-cc-target-key'), rptBtn.getAttribute('data-cc-target-lbl'));
+                        return;
+                    }
                     if (e.target.closest('.cc-no-row-open')) return;
 
                     const pill = e.target.closest('.cc-tool-pill[data-cc-target-key], .cc-tool-pill[data-cc-target-lbl]');
@@ -8844,7 +9489,60 @@ def render_case_center_fragment(
         height=1,
     )
 
-    if clicked_from_pill is not None:
+    if clicked_report_case is not None:
+        if not HAS_PPTX_GEN:
+            st.error("⚠️ 雲端環境尚未安裝 `python-pptx` 套件，請在 `requirements.txt` 加入 `python-pptx` 後重新部署。")
+        else:
+            pptx_bytes_rpt = generate_defect_report_pptx_bytes(clicked_report_case)
+            b64_rpt = base64.b64encode(pptx_bytes_rpt).decode("ascii")
+            safe_iss = re.sub(r"[^A-Za-z0-9_-]", "_", str(clicked_report_case.get("issue_id", "ISS")))
+            safe_wid = re.sub(r"[^A-Za-z0-9_-]", "_", str(clicked_report_case.get("wafer_id", "Wafer")))
+            safe_stp = re.sub(r"[^A-Za-z0-9_.-]", "_", str(clicked_report_case.get("step", "0")))
+            dl_fname = f"Defect_Report_{safe_iss}_{safe_wid}_S{safe_stp}.pptx"
+            dl_nonce = int(time.time() * 1000)
+            components.html(
+                f"""
+                <script>
+                (function() {{
+                    // nonce: {dl_nonce}
+                    try {{
+                        const b64 = {json.dumps(b64_rpt)};
+                        const fileName = {json.dumps(dl_fname)};
+                        const binStr = atob(b64);
+                        const len = binStr.length;
+                        const bytes = new Uint8Array(len);
+                        for (let i = 0; i < len; i++) {{
+                            bytes[i] = binStr.charCodeAt(i);
+                        }}
+                        const blob = new Blob([bytes], {{
+                            type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+                        }});
+                        const targetDoc = (window.parent && window.parent.document) ? window.parent.document : document;
+                        const targetWin = (window.parent && window.parent.URL) ? window.parent : window;
+                        const url = targetWin.URL.createObjectURL(blob);
+                        const a = targetDoc.createElement('a');
+                        a.style.display = 'none';
+                        a.href = url;
+                        a.download = fileName;
+                        targetDoc.body.appendChild(a);
+                        a.click();
+                        setTimeout(() => {{
+                            try {{ targetDoc.body.removeChild(a); }} catch (e) {{}}
+                            try {{ targetWin.URL.revokeObjectURL(url); }} catch (e) {{}}
+                        }}, 1500);
+                    }} catch (err) {{
+                        console.error('Defect Report download error:', err);
+                    }}
+                }})();
+                </script>
+                """,
+                height=1,
+            )
+            try:
+                st.toast(f"📥 已直接下載 {dl_fname}", icon="✅")
+            except Exception:
+                pass
+    elif clicked_from_pill is not None:
         m_open, item_open = clicked_from_pill
         tid_sel = item_open["Tool ID"]
         tname_sel = item_open["Tool Name"]
@@ -10353,6 +11051,9 @@ with all_tabs[0]:
             local_col_updates["Result"] = join_result_image_urls(existing_og_imgs + opt_data_urls_og)
 
         fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"]}
+        if pa.get("is_wafer_check"):
+            dd_col_og = find_defect_desc_col(pa["orig_row"].keys()) or "Defect Description"
+            fields[dd_col_og] = pa.get("defect_desc", "")
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
@@ -10551,7 +11252,7 @@ with all_tabs[0]:
         wafer_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
         step_col = next((c for c in df_route.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
         owner_col = next((c for c in df_route.columns if "owner" in str(c).lower()), "Stage Owner")
-        desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
+        desc_col = next((c for c in df_route.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
         fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
         tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
         recipe_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), "Recipe")
@@ -10792,7 +11493,14 @@ with all_tabs[1]:
                 f"&column_name={requests.utils.quote(spc_res_col_h_save)}&new_value={requests.utils.quote(safe_res_v)}"
             )
 
-        fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"], "Check out Time": pa.get("fco", "")}
+        dd_col_h = find_defect_desc_col(pa["orig_row"].keys()) or "Defect Description"
+        fields = {
+            "Process Tool": pa["tool"],
+            "Recipe": pa["recipe"],
+            "Check point": pa["cp"],
+            "Check out Time": pa.get("fco", ""),
+            dd_col_h: pa.get("defect_desc", ""),
+        }
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
@@ -10922,7 +11630,7 @@ with all_tabs[1]:
             target_cols_order = [
                 "step", "stage owner", "step description", "process tool", "recipe", 
                 "check point", "spc data", "result", "check out time", "q time", 
-                "spc group", "target", "ucl", "lcl", "spc result"
+                "spc group", "target", "ucl", "lcl", "spc result", "defect description"
             ]
             final_cols = []
             for tgt in target_cols_order:
@@ -11560,7 +12268,7 @@ with all_tabs[4]:
         owner_col = next((c for c in df_route.columns if "owner" in str(c).lower()), "Stage Owner")
         team_col = next((c for c in df_route.columns if "customer" in str(c).lower()), "Customer")
         fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
-        desc_col = next((c for c in df_route.columns if "description" in str(c).lower()), "Step description")
+        desc_col = next((c for c in df_route.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
         est_ship_col = find_est_ship_col(df_route.columns)
         tech_col = find_tech_col(df_route.columns)
         
@@ -12005,7 +12713,7 @@ with all_tabs[5]:
         step_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
         shuttle_col = next((c for c in df_ksr.columns if "shuttle" in str(c).lower()), "Shuttle Name")
         fco_col = next((c for c in df_ksr.columns if "check out" in str(c).lower()), "Check out Time")
-        desc_col = next((c for c in df_ksr.columns if "description" in str(c).lower()), "Step description")
+        desc_col = next((c for c in df_ksr.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
         mod_col = next((c for c in df_ksr.columns if "module" in str(c).lower()), "Module")
         tool_col = next((c for c in df_ksr.columns if "tool" in str(c).lower()), "Process Tool")
         hold_note_col = find_mother_record_col(df_ksr.columns) or "Hold Note"
@@ -12145,6 +12853,7 @@ with all_tabs[6]:
     df_route_cc, cc_route_status = fetch_route_data_via_csv("route_template")
     df_case_db, _ = fetch_route_data_via_csv("case_center")
     df_spc_cc, _ = fetch_route_data_via_csv("SPC Viewer")
+    df_logs_cc, _ = fetch_route_data_via_csv("wafer_status")
 
     latest_sat_noon_cc = get_latest_saturday_noon_tw()
     sat_cycle_str_cc = latest_sat_noon_cc.strftime("%Y-%m-%d %H:%M:%S")
@@ -12547,7 +13256,7 @@ with all_tabs[6]:
         except Exception:
             pass
 
-    _cc_cache_sig = (id(df_route_cc), id(df_case_db), id(df_spc_cc), sat_cycle_str_cc)
+    _cc_cache_sig = (id(df_route_cc), id(df_case_db), id(df_spc_cc), id(df_logs_cc), sat_cycle_str_cc)
     _cc_cached_bundle = st.session_state.get("_cc_assembled_cache")
     if _cc_cached_bundle and _cc_cached_bundle.get("sig") == _cc_cache_sig:
         module_summary_rows = _cc_cached_bundle["module_summary_rows"]
@@ -12572,6 +13281,17 @@ with all_tabs[6]:
 
         spc_specs_cc, spc_recs_cc = build_spc_group_specs_and_records(df_route_cc, df_spc_cc)
 
+        log_latest_time_map = {}
+        if df_logs_cc is not None and not df_logs_cc.empty:
+            lw_c = [c for c in df_logs_cc.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+            ls_c = next((c for c in df_logs_cc.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+            lt_c = next((c for c in df_logs_cc.columns if "check out" in str(c).lower() or "time" in str(c).lower()), "Check out Time")
+            if lw_c and ls_c in df_logs_cc.columns and lt_c in df_logs_cc.columns:
+                for wv_l, sv_l, tv_l in zip(df_logs_cc[lw_c[0]].tolist(), df_logs_cc[ls_c].tolist(), df_logs_cc[lt_c].tolist()):
+                    tv_s = str(tv_l or "").strip()
+                    if _ppt_parse_dt(tv_s) is not None:
+                        log_latest_time_map[(str(wv_l).strip().upper(), clean_step(sv_l))] = tv_s
+
         if not df_route_cc.empty:
             w_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
             s_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
@@ -12579,9 +13299,17 @@ with all_tabs[6]:
             t_col = next((c for c in df_route_cc.columns if "tool" in str(c).lower()), "Process Tool")
             rec_p_col = next((c for c in df_route_cc.columns if "recipe" in str(c).lower()), "Recipe")
             cp_c_cc = next((c for c in df_route_cc.columns if "check point" in str(c).lower()), "Check point")
+            own_c_cc = next((c for c in df_route_cc.columns if "owner" in str(c).lower()), "Stage Owner")
             res_img_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "result"), "Result")
             f_col = next((c for c in df_route_cc.columns if "check out" in str(c).lower()), "Check out Time")
-            d_col = next((c for c in df_route_cc.columns if "description" in str(c).lower()), "Step description")
+            d_col = next(
+                (c for c in df_route_cc.columns if "step description" in str(c).lower() or (
+                    "description" in str(c).lower() and "defect" not in str(c).lower()
+                )),
+                "Step description",
+            )
+            def_desc_col_cc = find_defect_desc_col(df_route_cc.columns) or ""
+            tech_col_cc = find_tech_col(df_route_cc.columns) or ""
             spc_d_col = next((c for c in df_route_cc.columns if str(c).strip().lower() == "spc data"), "")
             spc_g_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ("spc group", "spc_group")), "")
             tgt_c_cc = next((c for c in df_route_cc.columns if str(c).strip().lower() == "target"), "")
@@ -12597,9 +13325,12 @@ with all_tabs[6]:
                 t_list_cc = df_route_cc[t_col].tolist() if t_col in df_route_cc.columns else [""] * len(w_list_cc)
                 rec_p_list = df_route_cc[rec_p_col].tolist() if rec_p_col in df_route_cc.columns else [""] * len(w_list_cc)
                 cp_list_cc = df_route_cc[cp_c_cc].tolist() if cp_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
+                own_list_cc = df_route_cc[own_c_cc].tolist() if own_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
                 res_img_list = df_route_cc[res_img_col].tolist() if res_img_col in df_route_cc.columns else [""] * len(w_list_cc)
                 s_list_cc = df_route_cc[s_col].tolist() if s_col in df_route_cc.columns else [""] * len(w_list_cc)
                 d_list_cc = df_route_cc[d_col].tolist() if d_col in df_route_cc.columns else [""] * len(w_list_cc)
+                def_desc_list = df_route_cc[def_desc_col_cc].tolist() if def_desc_col_cc and def_desc_col_cc in df_route_cc.columns else [""] * len(w_list_cc)
+                tech_list_cc = df_route_cc[tech_col_cc].tolist() if tech_col_cc and tech_col_cc in df_route_cc.columns else [""] * len(w_list_cc)
                 spc_d_list = df_route_cc[spc_d_col].tolist() if spc_d_col and spc_d_col in df_route_cc.columns else [""] * len(w_list_cc)
                 spc_g_list = df_route_cc[spc_g_col].tolist() if spc_g_col and spc_g_col in df_route_cc.columns else [""] * len(w_list_cc)
                 tgt_list_cc = df_route_cc[tgt_c_cc].tolist() if tgt_c_cc and tgt_c_cc in df_route_cc.columns else [""] * len(w_list_cc)
@@ -12641,8 +13372,8 @@ with all_tabs[6]:
                         base_pts.append({"wafer_id": str(focus_w).strip(), "avg": float(focus_val_num), "time": ""})
                     return base_pts
 
-                def _resolve_case_module_and_tool(wafer_idxs, pos_in_wafer):
-                    """回傳異常歸屬之 (Module, Tool ID, Tool Name)：若為 ME 站點則自動回溯前一個非量測、非 SKIP 製程站點"""
+                def _resolve_case_module_and_tool(wafer_idxs, pos_in_wafer, is_15_flag=True):
+                    """回傳異常歸屬之 (Module, Tool ID, Tool Name, 製程Section, 製程Step, 製程步驟描述)"""
                     row_i = wafer_idxs[pos_in_wafer]
                     c_mod = mod_norm_lookup.get(str(m_list_cc[row_i]).strip().upper(), "")
                     c_tool = _match_route_tool_to_canonical(str(t_list_cc[row_i]).strip())
@@ -12674,6 +13405,8 @@ with all_tabs[6]:
                     t_tool_raw = str(t_list_cc[target_idx]).strip()
                     t_desc_raw = str(d_list_cc[target_idx]).strip()
                     t_rec_raw = str(rec_p_list[target_idx]).strip()
+                    proc_step_s = clean_step(s_list_cc[target_idx]) or str(pos_in_wafer + 1)
+                    proc_sec_s = _ppt_get_section_name(proc_step_s, is_15_flag)
                     canon_tid = _match_route_tool_to_canonical(t_tool_raw)
                     canon_mod = mod_norm_lookup.get(t_mod_raw.upper(), "")
                     resolved_tname = ""
@@ -12698,7 +13431,7 @@ with all_tabs[6]:
                     final_mod = canon_mod or "ME"
                     final_tid = canon_tid or "—"
                     final_tname = resolved_tname or t_desc_raw or final_tid
-                    return final_mod, final_tid, final_tname
+                    return final_mod, final_tid, final_tname, proc_sec_s, proc_step_s, t_desc_raw
 
                 wafer_buckets = {}
                 for idx_cc, wid_raw in enumerate(w_list_cc):
@@ -12707,6 +13440,17 @@ with all_tabs[6]:
                         wafer_buckets.setdefault(wid_s, []).append(idx_cc)
 
                 for wid_s, idxs in wafer_buckets.items():
+                    # 判斷此晶圓屬於 TSV1.5 (116 站) 或 TSV1.0 (92 站) 以精準對應製程 Section
+                    w_tech_s = next((str(tech_list_cc[i]).strip() for i in idxs if str(tech_list_cc[i]).strip()), "")
+                    w_steps_cleaned = [clean_step(s_list_cc[i]) for i in idxs]
+                    has_dot_sub = any("." in sc for sc in w_steps_cleaned)
+                    max_st_n = max(
+                        [int(re.findall(r"\d+", sc)[0]) for sc in w_steps_cleaned if re.findall(r"\d+", sc)] or [0]
+                    )
+                    is_15_raw_w = ("1.5" in w_tech_s.upper() or "2.0" in w_tech_s.upper() or max_st_n > 92 or has_dot_sub) and ("1.0" not in w_tech_s.upper())
+                    is_15_eff_w = is_15_raw_w and (not has_dot_sub)
+
+                    wafer_issue_seq = 0
                     # 掃描此晶圓各站點之 SPC OOC Case 與 Wafer Check Defect Case (忽略 SKIP 站點)
                     for pos_i, r_idx in enumerate(idxs):
                         if f_list_cc[r_idx] == "SKIP":
@@ -12721,82 +13465,117 @@ with all_tabs[6]:
                         saved_res_u = str(spc_r_list[r_idx] or "").strip().upper()
                         eff_res_u = auto_ev.upper() if auto_ev else saved_res_u
 
-                        if eff_res_u == "OOC":
-                            attr_mod, attr_tid, attr_tname = _resolve_case_module_and_tool(idxs, pos_i)
-                            st_lbl = clean_step(s_list_cc[r_idx])
-                            grp_lbl = str(spc_g_list[r_idx] or "").strip()
-                            val_lbl = str(spc_d_list[r_idx] or "").strip()
-                            desc_lbl = str(d_list_cc[r_idx] or "").strip()
-                            c_db_key = make_abnormal_case_db_key("OOC", wid_s, st_lbl)
-                            saved_abn = abnormal_case_db_map.get(c_db_key, {})
-                            c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
-                            c_fb = str(saved_abn.get("feedback", "")).strip()
+                        if eff_res_u in ("OOC", "DEFECT"):
+                            wafer_issue_seq += 1
+                            attr_mod, attr_tid, attr_tname, p_sec_s, p_step_s, p_desc_s = _resolve_case_module_and_tool(
+                                idxs, pos_i, is_15_flag=is_15_eff_w
+                            )
+                            mod_abbr = map_module_to_issue_code(attr_mod)
+                            seq_tag = f"{wafer_issue_seq:02d}"
+                            issue_id_s = f"ISS-{mod_abbr}-{seq_tag}"
+                            qc_id_s = f"QC-{mod_abbr}-{seq_tag}"
+                            act_id_s = f"ACT-{mod_abbr}-{seq_tag}"
 
-                            tgt_num = _parse_first_float(tgt_list_cc[r_idx])
-                            ucl_num = _parse_first_float(ucl_list_cc[r_idx])
-                            lcl_num = _parse_first_float(lcl_list_cc[r_idx])
-                            val_num = _parse_first_float(val_lbl)
-                            merged_pts = _build_merged_spc_series(grp_lbl, wid_s, val_num)
-                            svg_chart = build_inline_spc_ooc_svg(grp_lbl, tgt_num, ucl_num, lcl_num, merged_pts, focus_wid=wid_s)
-
-                            ooc_cases_list.append({
-                                "case_kind": "OOC",
-                                "db_key": c_db_key,
-                                "Module": attr_mod,
-                                "Tool ID": attr_tid,
-                                "Tool Name": attr_tname,
-                                "Status": c_status,
-                                "spc_group": grp_lbl,
-                                "spc_val": val_lbl,
-                                "target_str": str(tgt_list_cc[r_idx] or "").strip(),
-                                "ucl_str": str(ucl_list_cc[r_idx] or "").strip(),
-                                "lcl_str": str(lcl_list_cc[r_idx] or "").strip(),
-                                "wafer_id": wid_s,
-                                "step": st_lbl,
-                                "step_desc": desc_lbl,
-                                "_raw_feedback": c_fb,
-                                "_chart_svg": svg_chart,
-                            })
-
-                            if attr_mod in module_ooc_counts:
-                                tag_s = f"{wid_s} S{st_lbl} [{c_status}]" + (f" {grp_lbl}: {val_lbl}" if grp_lbl else "")
-                                module_ooc_details[attr_mod].append(tag_s)
-                                if c_status != "Close":
-                                    module_ooc_counts[attr_mod] += 1
-
-                        elif eff_res_u == "DEFECT":
-                            attr_mod, attr_tid, attr_tname = _resolve_case_module_and_tool(idxs, pos_i)
                             st_lbl = clean_step(s_list_cc[r_idx])
                             desc_lbl = str(d_list_cc[r_idx] or "").strip()
-                            cp_raw_s = re.sub(r"\s+", " ", str(cp_list_cc[r_idx] or "").strip())
-                            img_raw_s = str(res_img_list[r_idx] or "").strip()
-                            c_db_key = make_abnormal_case_db_key("DEF", wid_s, st_lbl)
-                            saved_abn = abnormal_case_db_map.get(c_db_key, {})
-                            c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
-                            c_dtype = str(saved_abn.get("defect_type", "")).strip() or cp_raw_s or "待分類"
-                            c_fb = str(saved_abn.get("feedback", "")).strip()
+                            det_owner_s = str(own_list_cc[r_idx] or "").strip()
+                            raw_fco_t = str(f_opt_raw[r_idx] or "").strip()
+                            if _ppt_parse_dt(raw_fco_t) is None:
+                                raw_fco_t = log_latest_time_map.get((wid_s.upper(), st_lbl), raw_fco_t)
+                            def_desc_val = str(def_desc_list[r_idx] or "").strip()
 
-                            defect_cases_list.append({
-                                "case_kind": "DEF",
-                                "db_key": c_db_key,
-                                "Module": attr_mod,
-                                "Tool ID": attr_tid,
-                                "Tool Name": attr_tname,
-                                "Status": c_status,
-                                "Defect Type": c_dtype,
-                                "wafer_id": wid_s,
-                                "step": st_lbl,
-                                "step_desc": desc_lbl,
-                                "check_point": cp_raw_s,
-                                "defect_img_url": img_raw_s,
-                                "_raw_feedback": c_fb,
-                            })
+                            if eff_res_u == "OOC":
+                                grp_lbl = str(spc_g_list[r_idx] or "").strip()
+                                val_lbl = str(spc_d_list[r_idx] or "").strip()
+                                c_db_key = make_abnormal_case_db_key("OOC", wid_s, st_lbl)
+                                saved_abn = abnormal_case_db_map.get(c_db_key, {})
+                                c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
+                                c_fb = str(saved_abn.get("feedback", "")).strip()
 
-                            if attr_mod in module_defect_counts:
-                                tag_d = f"{wid_s} S{st_lbl} [{c_status}] ({c_dtype})"
-                                module_defect_details[attr_mod].append(tag_d)
-                                if c_status != "Close":
-                                    module_defect_counts[attr_mod] += 1
+                                tgt_num = _parse_first_float(tgt_list_cc[r_idx])
+                                ucl_num = _parse_first_float(ucl_list_cc[r_idx])
+                                lcl_num = _parse_first_float(lcl_list_cc[r_idx])
+                                val_num = _parse_first_float(val_lbl)
+                                merged_pts = _build_merged_spc_series(grp_lbl, wid_s, val_num)
+                                svg_chart = build_inline_spc_ooc_svg(grp_lbl, tgt_num, ucl_num, lcl_num, merged_pts, focus_wid=wid_s)
+
+                                ooc_cases_list.append({
+                                    "case_kind": "OOC",
+                                    "db_key": c_db_key,
+                                    "issue_id": issue_id_s,
+                                    "qc_id": qc_id_s,
+                                    "act_id": act_id_s,
+                                    "Module": attr_mod,
+                                    "proc_section": p_sec_s,
+                                    "proc_step": p_step_s,
+                                    "proc_step_desc": p_desc_s,
+                                    "Tool ID": attr_tid,
+                                    "Tool Name": attr_tname,
+                                    "Status": c_status,
+                                    "spc_group": grp_lbl,
+                                    "spc_val": val_lbl,
+                                    "target_str": str(tgt_list_cc[r_idx] or "").strip(),
+                                    "ucl_str": str(ucl_list_cc[r_idx] or "").strip(),
+                                    "lcl_str": str(lcl_list_cc[r_idx] or "").strip(),
+                                    "wafer_id": wid_s,
+                                    "step": st_lbl,
+                                    "step_desc": desc_lbl,
+                                    "detect_owner": det_owner_s,
+                                    "detect_time_raw": raw_fco_t,
+                                    "defect_desc": def_desc_val,
+                                    "_raw_feedback": c_fb,
+                                    "_chart_svg": svg_chart,
+                                    "_spc_series_pts": merged_pts,
+                                    "_tgt_num": tgt_num,
+                                    "_ucl_num": ucl_num,
+                                    "_lcl_num": lcl_num,
+                                })
+
+                                if attr_mod in module_ooc_counts:
+                                    tag_s = f"[{issue_id_s}] {wid_s} S{st_lbl} ({c_status})" + (f" {grp_lbl}: {val_lbl}" if grp_lbl else "")
+                                    module_ooc_details[attr_mod].append(tag_s)
+                                    if c_status != "Close":
+                                        module_ooc_counts[attr_mod] += 1
+
+                            else:
+                                cp_raw_s = re.sub(r"\s+", " ", str(cp_list_cc[r_idx] or "").strip())
+                                img_raw_s = str(res_img_list[r_idx] or "").strip()
+                                c_db_key = make_abnormal_case_db_key("DEF", wid_s, st_lbl)
+                                saved_abn = abnormal_case_db_map.get(c_db_key, {})
+                                c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
+                                c_dtype = str(saved_abn.get("defect_type", "")).strip() or cp_raw_s or "待分類"
+                                c_fb = str(saved_abn.get("feedback", "")).strip()
+
+                                defect_cases_list.append({
+                                    "case_kind": "DEF",
+                                    "db_key": c_db_key,
+                                    "issue_id": issue_id_s,
+                                    "qc_id": qc_id_s,
+                                    "act_id": act_id_s,
+                                    "Module": attr_mod,
+                                    "proc_section": p_sec_s,
+                                    "proc_step": p_step_s,
+                                    "proc_step_desc": p_desc_s,
+                                    "Tool ID": attr_tid,
+                                    "Tool Name": attr_tname,
+                                    "Status": c_status,
+                                    "Defect Type": c_dtype,
+                                    "wafer_id": wid_s,
+                                    "step": st_lbl,
+                                    "step_desc": desc_lbl,
+                                    "check_point": cp_raw_s,
+                                    "detect_owner": det_owner_s,
+                                    "detect_time_raw": raw_fco_t,
+                                    "defect_desc": def_desc_val,
+                                    "defect_img_url": img_raw_s,
+                                    "_raw_feedback": c_fb,
+                                })
+
+                                if attr_mod in module_defect_counts:
+                                    tag_d = f"[{issue_id_s}] {wid_s} S{st_lbl} ({c_status}) {c_dtype}"
+                                    module_defect_details[attr_mod].append(tag_d)
+                                    if c_status != "Close":
+                                        module_defect_counts[attr_mod] += 1
 
                     if any(f_list_cc[i] == "SCRP" for i in idxs):
                         continue
