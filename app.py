@@ -1997,6 +1997,95 @@ def enrich_route_df_spc_results(df_in):
             df_out.at[idx, res_col] = computed
     return df_out
 
+def parse_result_image_urls(raw_val):
+    """將母表 Result 欄位解析為乾淨的圖片 URL / Data URL 清單（支援多張圖片以換行或 ' | ' 分隔）"""
+    s = str(raw_val or "").strip()
+    if not s or s.lower() in ("nan", "none"):
+        return []
+    urls = []
+    for line in re.split(r"[\r\n]+", s):
+        for seg in line.split(" | "):
+            u = seg.strip()
+            if u.lower().startswith(("http://", "https://", "data:image/")):
+                if u not in urls:
+                    urls.append(u)
+    return urls
+
+def join_result_image_urls(urls_list):
+    """將多張圖片網址合併為單一儲存格字串"""
+    clean_u = []
+    for u in (urls_list or []):
+        us = str(u or "").strip()
+        if us and us not in clean_u:
+            clean_u.append(us)
+    return "\n".join(clean_u)
+
+def normalize_df_result_col_for_preview(df_in):
+    """供 st.dataframe ImageColumn 預覽使用：若儲存格內含多張圖片網址，表格縮圖欄取第 1 張顯示（詳細檢視區完整呈現所有圖片）"""
+    if df_in is None or df_in.empty:
+        return df_in
+    res_c = next((c for c in df_in.columns if str(c).strip().lower() == "result"), None)
+    if not res_c:
+        return df_in
+    df_cp = df_in.copy()
+    def _first_preview(val):
+        u_list = parse_result_image_urls(val)
+        return u_list[0] if u_list else str(val or "").strip()
+    df_cp[res_c] = df_cp[res_c].apply(_first_preview)
+    return df_cp
+
+def render_multi_images_gallery_html(raw_val, max_w=160, max_h=115, extra_cls=""):
+    """將單張或多張圖片網址渲染為並排可點擊放大檢視的縮圖庫 HTML"""
+    urls = parse_result_image_urls(raw_val)
+    if not urls:
+        return ""
+    cls_attr = f" class='{extra_cls}'" if extra_cls else ""
+    items = []
+    total_u = len(urls)
+    for idx_u, u in enumerate(urls, 1):
+        esc_u = html_lib.escape(u)
+        badge_html = (
+            f"<span style='position:absolute; top:3px; left:4px; background:rgba(0,0,0,0.65); color:#fff; "
+            f"font-size:10.5px; font-weight:bold; padding:1px 5px; border-radius:4px; pointer-events:none;'>"
+            f"{idx_u}/{total_u}</span>"
+            if total_u > 1 else ""
+        )
+        items.append(
+            f"<div style='position:relative; display:inline-block;'>"
+            f"<a{cls_attr} href='{esc_u}' target='_blank' title='點擊於新分頁放大檢視原圖 ({idx_u}/{total_u})'>"
+            f"<img{cls_attr} src='{esc_u}' style='max-width:{max_w}px; max-height:{max_h}px; border-radius:6px; "
+            f"border:1px solid #ced4da; box-shadow:0 2px 5px rgba(0,0,0,0.08); cursor:zoom-in; display:block;' />"
+            f"</a>{badge_html}</div>"
+        )
+    return (
+        "<div style='display:flex; flex-wrap:wrap; gap:8px; justify-content:center; align-items:center;'>"
+        + "".join(items)
+        + "</div>"
+    )
+
+def upload_image_bytes_list_to_freeimage(img_payloads):
+    """批次將多張上傳圖片 ([(bytes, mime_str), ...]) 上傳至圖床，回傳圖片網址清單"""
+    uploaded_urls = []
+    for raw_b, mime_s in (img_payloads or []):
+        if not raw_b:
+            continue
+        url_got = ""
+        try:
+            payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
+            res_img = requests.post(
+                "https://freeimage.host/api/1/upload",
+                data=payload,
+                files={"source": ("result.jpg", raw_b, mime_s or "image/png")},
+                timeout=25,
+            )
+            if res_img.status_code == 200:
+                url_got = res_img.json().get("image", {}).get("url", "")
+        except Exception:
+            url_got = ""
+        if url_got:
+            uploaded_urls.append(url_got)
+    return uploaded_urls
+
 def make_route_row_styler(wip_row_idx, has_scrap, wip_is_hold, spc_res_col_name="SPC Result"):
     """同時標示當站 WIP 列底色，並將 SPC Result 欄位中的 Pass 標為綠字粗體、OOC 與 Defect 標為紅字粗體"""
     def _style_fn(row):
@@ -2241,7 +2330,12 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
             key=f"og_wc_res_{tw_id}_{safe_ts_no}",
         )
 
-    result_image = st.file_uploader("**Result Image**", type=["png", "jpg", "jpeg"], key=f"img_{tw_id}_{safe_ts_no}")
+    result_images = st.file_uploader(
+        "**Result Images (可一次選取或拖曳多張圖片上傳)**",
+        type=["png", "jpg", "jpeg"],
+        accept_multiple_files=True,
+        key=f"img_{tw_id}_{safe_ts_no}",
+    )
     
     st.markdown("---")
     st.markdown("**Wafer Action**")
@@ -2299,7 +2393,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
             "spc_5pts": spc_5pts_ongoing,
             "is_wafer_check": is_wc_ongoing,
             "wafer_check_res": wc_result_ongoing,
-            "img": result_image, 
+            "imgs": result_images, 
             "jump_step": jump_target, 
             "comment": comment,
             "tool": edit_tool,
@@ -2370,8 +2464,8 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                     spc_res_col_og = next((c for c in display_route.columns if str(c).strip().lower() in ("spc result", "spc_result")), None)
                     if spc_res_col_og and spc_res_col_og not in final_cols:
                         final_cols.append(spc_res_col_og)
-                    display_route_show = display_route[final_cols]
-                    col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片")}
+                    display_route_show = normalize_df_result_col_for_preview(display_route[final_cols])
+                    col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片（若有多張顯示首張縮圖）")}
                     for col_name in display_route_show.columns:
                         c_lower = str(col_name).lower().strip()
                         if c_lower in ["hold note", "hold_note", "action record"]:
@@ -2391,7 +2485,8 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
 
 @st.dialog("Edit History Data", width="large")
 def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
-    st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{ts_no}`")
+    safe_s_no = clean_step(ts_no)
+    st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_s_no}`")
     st.info("Note: Modifications here will overwrite the Route Template records.")
     
     st.markdown("**Process Parameters**")
@@ -2408,37 +2503,72 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         current_comment = str(target_row_dict.get("Comments", "")).strip()
     if not current_comment:
         current_comment = str(target_row_dict.get("備註", "")).strip()
-    
-    cd_spc, cd_hn = st.columns(2)
+
+    spc_res_k_h = next(
+        (k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")),
+        "SPC Result",
+    )
+    prev_res_raw = str(target_row_dict.get(spc_res_k_h, "")).strip()
+    prev_res_u = prev_res_raw.upper()
+    is_wc_hist = is_wafer_check_row(target_row_dict)
+
+    cd_spc, cd_res = st.columns([1.15, 1.45])
     with cd_spc:
         st.markdown("**SPC Data**")
         spc_data = st.text_input("Update SPC Data:", value=current_comment, label_visibility="collapsed")
-    with cd_hn:
-        st.markdown("**Action Record**")
-        hn_col_key = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ["action record", "hold note", "hold_note"]), "Hold Note")
-        edit_hold_note = st.text_input("Update Action Record:", value=str(target_row_dict.get(hn_col_key, "")).strip(), label_visibility="collapsed")
-
-    spc_group_hist = extract_row_spc_group(target_row_dict)
-    spc_5pts_hist = render_spc_5pt_expander(spc_group_hist, tw_id, clean_step(ts_no), "hist_spc", "Update SPC Data:")
-
-    is_wc_hist = is_wafer_check_row(target_row_dict)
-    wc_result_hist = None
-    if is_wc_hist:
-        spc_res_k_h = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
-        prev_wc_h = str(target_row_dict.get(spc_res_k_h, "")).strip().upper()
-        def_wc_idx_h = 1 if prev_wc_h == "DEFECT" else 0
-        st.markdown("**🔍 Wafer Check Result** *(未特別選擇將自動預設為 Pass)*")
-        wc_result_hist = st.radio(
-            "Wafer Check Result",
-            options=["Pass", "Defect"],
-            index=def_wc_idx_h,
+    with cd_res:
+        st.markdown("**🔍 Check / SPC Result (事後補登判定)**")
+        if is_wc_hist:
+            res_opts = ["Pass", "Defect"]
+            def_res_idx = 1 if prev_res_u == "DEFECT" else 0
+        else:
+            keep_lbl = f"保持原值 ({prev_res_raw})" if prev_res_raw and prev_res_u not in ("PASS", "DEFECT") else "未設定 / 自動判定"
+            res_opts = [keep_lbl, "Pass", "Defect", "清除判定"]
+            if prev_res_u == "PASS":
+                def_res_idx = 1
+            elif prev_res_u == "DEFECT":
+                def_res_idx = 2
+            else:
+                def_res_idx = 0
+        picked_res_opt = st.radio(
+            "Check / SPC Result",
+            options=res_opts,
+            index=def_res_idx,
             horizontal=True,
             label_visibility="collapsed",
-            key=f"hist_wc_res_{tw_id}_{clean_step(ts_no)}",
+            key=f"hist_wc_res_{tw_id}_{safe_s_no}",
         )
 
-    st.markdown("**Result Image**")
-    result_image = st.file_uploader("Upload new image to overwrite", type=["png", "jpg", "jpeg"], key=f"hist_img_{tw_id}_{ts_no}")
+    spc_group_hist = extract_row_spc_group(target_row_dict)
+    spc_5pts_hist = render_spc_5pt_expander(spc_group_hist, tw_id, safe_s_no, "hist_spc", "Update SPC Data:")
+
+    existing_img_urls = parse_result_image_urls(target_row_dict.get("Result", ""))
+    st.markdown("**Result Images (可一次選取或拖曳多張圖片上傳)**")
+    img_mode = "overwrite"
+    if existing_img_urls:
+        st.caption(f"目前此站點已儲存 **{len(existing_img_urls)}** 張圖片（點擊縮圖可於新分頁放大檢視）：")
+        st.markdown(render_multi_images_gallery_html(target_row_dict.get("Result", ""), max_w=135, max_h=95), unsafe_allow_html=True)
+        img_mode_choice = st.radio(
+            "圖片更新方式：",
+            options=["➕ 附加新圖片（保留現有圖片並新增）", "🔄 覆蓋現有圖片（以新上傳圖片取代）", "🗑️ 清空此站所有圖片"],
+            index=0,
+            horizontal=True,
+            key=f"hist_img_mode_{tw_id}_{safe_s_no}",
+        )
+        if img_mode_choice.startswith("➕"):
+            img_mode = "append"
+        elif img_mode_choice.startswith("🗑️"):
+            img_mode = "clear"
+        else:
+            img_mode = "overwrite"
+
+    result_images = st.file_uploader(
+        "Upload one or multiple images (按住 Ctrl 或 Shift 即可複選多張圖片上傳)",
+        type=["png", "jpg", "jpeg"],
+        accept_multiple_files=True,
+        disabled=(img_mode == "clear"),
+        key=f"hist_img_{tw_id}_{safe_s_no}",
+    )
     
     st.markdown("---")
     st.markdown("**Status Management (Rework / Undo)**")
@@ -2478,6 +2608,13 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         edit_fco = f"{sel_date.strftime('%Y-%m-%d')} {sel_time.strftime('%H:%M:%S')}"
     
     if st.button("Confirm and Submit", type="primary", use_container_width=True):
+        if picked_res_opt in ("Pass", "Defect"):
+            manual_res_choice = picked_res_opt
+        elif picked_res_opt == "清除判定":
+            manual_res_choice = "__CLEAR__"
+        else:
+            manual_res_choice = None
+
         st.session_state.history_edit_action = {
             "w_id": tw_id,
             "s_no": ts_no,
@@ -2485,10 +2622,10 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "spc_group": spc_group_hist,
             "spc_5pts": spc_5pts_hist,
             "is_wafer_check": is_wc_hist,
-            "wafer_check_res": wc_result_hist,
-            "hold_note": edit_hold_note,
-            "hn_col_name": hn_col_key,
-            "img": result_image,
+            "manual_check_res": manual_res_choice,
+            "imgs": result_images,
+            "img_mode": img_mode,
+            "existing_imgs": existing_img_urls,
             "tool": edit_tool,
             "recipe": edit_recipe,
             "cp": edit_cp,
@@ -2545,7 +2682,7 @@ def render_ongoing_table_fragment(wip_data_list):
 
 @optional_fragment
 def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, has_scrap, wip_is_hold, original_display_route, display_route, hn_col_main, df_logs):
-    col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片")}
+    col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片（若有多張顯示首張縮圖，點選列可於下方檢視全部圖片）")}
     for col_name in display_route_show.columns:
         c_lower = str(col_name).lower().strip()
         if c_lower in ["hold note", "hold_note", "action record"]:
@@ -2598,10 +2735,11 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.strip().str.upper() == search_id.strip().upper()) & (clean_log_steps == target_step_no)]
             
             mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
-            if mother_result_val.startswith("http"):
-                result_html = f'<a href="{mother_result_val}" target="_blank"><img src="{mother_result_val}" style="max-height: 80px; border-radius: 5px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); cursor: zoom-in;"></a>'
+            parsed_mother_imgs = parse_result_image_urls(mother_result_val)
+            if parsed_mother_imgs:
+                result_html = render_multi_images_gallery_html(mother_result_val, max_w=120, max_h=82)
             else:
-                result_html = mother_result_val
+                result_html = html_lib.escape(mother_result_val)
 
             mother_spc_val = str(original_display_route.iloc[selected_idx].get("SPC data", "")).strip()
             if not mother_spc_val:
@@ -2635,10 +2773,10 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                 st.markdown("".join(html_parts), unsafe_allow_html=True)
             else:
                 st.info("No Record")
-                if mother_result_val.startswith("http"):
+                if parsed_mother_imgs:
                     st.markdown("---")
-                    st.markdown("**Uploaded Result Image:**")
-                    st.markdown(f"<a href='{mother_result_val}' target='_blank'><img src='{mother_result_val}' style='max-width: 100%; max-height: 250px; border-radius: 8px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); cursor: zoom-in;'></a>", unsafe_allow_html=True)
+                    st.markdown(f"**Uploaded Result Images ({len(parsed_mother_imgs)} 張):**")
+                    st.markdown(render_multi_images_gallery_html(mother_result_val, max_w=260, max_h=200), unsafe_allow_html=True)
                 elif mother_result_val:
                     st.markdown(f"**Saved Result Record:** {mother_result_val}")
         else:
@@ -8598,19 +8736,17 @@ def render_case_center_fragment(
                     f"<div style='font-size:12px; color:#c92a2a; font-weight:600;'>🟠 {html_lib.escape(c_wid)} (Step {html_lib.escape(c_step)})</div>"
                     f"<div style='font-size:11.5px; color:#6c757d;'>{html_lib.escape(c_desc)}</div>"
                 )
-                if raw_img and raw_img.lower().startswith(("http://", "https://", "data:image/")):
-                    esc_img = html_lib.escape(raw_img)
-                    img_cell_html = (
-                        f"<div style='text-align:center;'>"
-                        f"<a class='cc-no-row-open' href='{esc_img}' target='_blank' title='點擊於新分頁放大檢視 Wafer Check 站點原圖'>"
-                        f"<img class='cc-no-row-open' src='{esc_img}' style='max-width:210px; max-height:145px; border-radius:6px; "
-                        f"border:1px solid #ced4da; box-shadow:0 2px 6px rgba(0,0,0,0.08); cursor:zoom-in; display:inline-block;' />"
-                        f"</a></div>"
+                parsed_def_imgs = parse_result_image_urls(raw_img)
+                if parsed_def_imgs:
+                    thumb_w = 195 if len(parsed_def_imgs) == 1 else 118
+                    thumb_h = 140 if len(parsed_def_imgs) == 1 else 96
+                    img_cell_html = render_multi_images_gallery_html(
+                        raw_img, max_w=thumb_w, max_h=thumb_h, extra_cls="cc-no-row-open"
                     )
                 else:
                     img_cell_html = (
                         "<div style='color:#adb5bd; font-size:12.5px; text-align:center; padding-top:38px;'>"
-                        "尚無站點圖片<br><span style='font-size:11px;'>(由 Wafer Check 站點自動帶入)</span></div>"
+                        "尚無站點圖片<br><span style='font-size:11px;'>(由異常站點 Result 圖片自動帶入)</span></div>"
                     )
 
                 t_key_def = f"cc_hid_def_{d_idx}_{ver_cur}"
@@ -10200,10 +10336,21 @@ with all_tabs[0]:
         enc_w_id = requests.utils.quote(str(pa["w_id"]))
         enc_s_no = requests.utils.quote(gas_safe_step(pa["s_no"]))
 
-        raw_img_bytes = pa["img"].getvalue() if pa.get("img") is not None else None
-        if raw_img_bytes:
-            img_mime = getattr(pa["img"], "type", "") or "image/png"
-            local_col_updates["Result"] = f"data:{img_mime};base64,{base64.b64encode(raw_img_bytes).decode('ascii')}"
+        uploaded_files_og = pa.get("imgs") or []
+        if not isinstance(uploaded_files_og, list):
+            uploaded_files_og = [uploaded_files_og]
+        img_payloads_og = []
+        opt_data_urls_og = []
+        for f_up in uploaded_files_og:
+            if f_up is not None:
+                rb = f_up.getvalue()
+                if rb:
+                    m_t = getattr(f_up, "type", "") or "image/png"
+                    img_payloads_og.append((rb, m_t))
+                    opt_data_urls_og.append(f"data:{m_t};base64,{base64.b64encode(rb).decode('ascii')}")
+        existing_og_imgs = parse_result_image_urls(pa["orig_row"].get("Result", ""))
+        if opt_data_urls_og:
+            local_col_updates["Result"] = join_result_image_urls(existing_og_imgs + opt_data_urls_og)
 
         fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"]}
         for f_name, f_val in fields.items():
@@ -10356,19 +10503,25 @@ with all_tabs[0]:
             spc_val=new_spc_val,
         )
 
-        if urls_to_send or raw_img_bytes or spc_payload_og is not None:
-            def _bg_ongoing_job(u_list=list(urls_to_send), img_b=raw_img_bytes, ew=enc_w_id, es=enc_s_no, spc_pl=spc_payload_og):
+        if urls_to_send or img_payloads_og or spc_payload_og is not None:
+            def _bg_ongoing_job(
+                u_list=list(urls_to_send),
+                img_pls=list(img_payloads_og),
+                ex_imgs=list(existing_og_imgs),
+                ew=enc_w_id,
+                es=enc_s_no,
+                spc_pl=spc_payload_og,
+            ):
                 final_urls = list(u_list)
-                if img_b is not None:
-                    try:
-                        payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
-                        res_img = requests.post("https://freeimage.host/api/1/upload", data=payload, files={"source": img_b}, timeout=25)
-                        if res_img.status_code == 200:
-                            img_url = res_img.json().get("image", {}).get("url", "")
-                            if img_url:
-                                final_urls.insert(0, f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(img_url)}")
-                    except Exception:
-                        pass
+                if img_pls:
+                    new_cloud_urls = upload_image_bytes_list_to_freeimage(img_pls)
+                    if new_cloud_urls:
+                        keep_http = [u for u in ex_imgs if u.lower().startswith(("http://", "https://"))]
+                        merged_res_str = join_result_image_urls(keep_http + new_cloud_urls)
+                        final_urls.insert(
+                            0,
+                            f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(merged_res_str)}",
+                        )
                 err_out = _run_sequential_gas_urls(final_urls) if final_urls else ""
                 if spc_pl is not None:
                     r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
@@ -10529,10 +10682,31 @@ with all_tabs[1]:
         enc_w_id = requests.utils.quote(str(pa["w_id"]))
         enc_s_no = requests.utils.quote(gas_safe_step(pa["s_no"]))
 
-        raw_img_bytes = pa["img"].getvalue() if pa.get("img") is not None else None
-        if raw_img_bytes:
-            img_mime = getattr(pa["img"], "type", "") or "image/png"
-            local_col_updates["Result"] = f"data:{img_mime};base64,{base64.b64encode(raw_img_bytes).decode('ascii')}"
+        img_mode_h = str(pa.get("img_mode") or "overwrite")
+        existing_h_imgs = list(pa.get("existing_imgs") or [])
+        uploaded_files_h = pa.get("imgs") or []
+        if not isinstance(uploaded_files_h, list):
+            uploaded_files_h = [uploaded_files_h]
+
+        img_payloads_h = []
+        opt_data_urls_h = []
+        if img_mode_h != "clear":
+            for f_up in uploaded_files_h:
+                if f_up is not None:
+                    rb = f_up.getvalue()
+                    if rb:
+                        m_t = getattr(f_up, "type", "") or "image/png"
+                        img_payloads_h.append((rb, m_t))
+                        opt_data_urls_h.append(f"data:{m_t};base64,{base64.b64encode(rb).decode('ascii')}")
+
+        if img_mode_h == "clear" and existing_h_imgs:
+            local_col_updates["Result"] = ""
+            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value=%20")
+        elif opt_data_urls_h:
+            if img_mode_h == "append":
+                local_col_updates["Result"] = join_result_image_urls(existing_h_imgs + opt_data_urls_h)
+            else:
+                local_col_updates["Result"] = join_result_image_urls(opt_data_urls_h)
 
         tw_tz_h = datetime.timezone(datetime.timedelta(hours=8))
         now_h_str = datetime.datetime.now(tw_tz_h).strftime("%Y-%m-%d %H:%M:%S")
@@ -10580,44 +10754,45 @@ with all_tabs[1]:
                     safe_val = new_spc if new_spc != "" else " "
                     urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(col_name)}&new_value={requests.utils.quote(safe_val)}")
 
-        # 歷史資料編輯時同步重新評估 SPC Result (Pass / OOC) 或更新 Wafer Check 判定 (Pass / Defect)
+        # 歷史資料事後補登：支援任意站點手動指定 Pass / Defect (或清除判定)，若具備完整 SPC 規格與數據則自動計算 Pass / OOC
         spc_res_col_h_save = next(
             (k for k in pa["orig_row"].keys() if str(k).strip().lower() in ("spc result", "spc_result")),
-            "SPC Result" if "SPC Result" in pa["orig_row"] else None,
+            "SPC Result",
         )
-        if spc_res_col_h_save:
-            tgt_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "target"), "Target")
-            ucl_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "ucl"), "UCL")
-            lcl_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "lcl"), "LCL")
-            auto_spc_res_h = evaluate_spc_result_value(
-                new_spc,
-                spc_grp_h,
-                pa["orig_row"].get(tgt_k_h, ""),
-                pa["orig_row"].get(ucl_k_h, ""),
-                pa["orig_row"].get(lcl_k_h, ""),
-            )
-            orig_spc_res_h = str(pa["orig_row"].get(spc_res_col_h_save, "")).strip()
-            desired_spc_res_h = orig_spc_res_h
-            if auto_spc_res_h:
-                desired_spc_res_h = auto_spc_res_h
-            elif spc_grp_h and not new_spc and orig_spc_res_h.upper() in ("PASS", "OOC"):
-                desired_spc_res_h = ""
-            elif pa.get("is_wafer_check"):
-                wc_pick_h = str(pa.get("wafer_check_res") or "Pass").strip()
-                desired_spc_res_h = "Defect" if wc_pick_h.upper() == "DEFECT" else "Pass"
+        tgt_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "target"), "Target")
+        ucl_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "ucl"), "UCL")
+        lcl_k_h = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "lcl"), "LCL")
+        auto_spc_res_h = evaluate_spc_result_value(
+            new_spc,
+            spc_grp_h,
+            pa["orig_row"].get(tgt_k_h, ""),
+            pa["orig_row"].get(ucl_k_h, ""),
+            pa["orig_row"].get(lcl_k_h, ""),
+        )
+        orig_spc_res_h = str(pa["orig_row"].get(spc_res_col_h_save, "")).strip()
+        manual_res_h = pa.get("manual_check_res")
+        desired_spc_res_h = orig_spc_res_h
 
-            if desired_spc_res_h != orig_spc_res_h:
-                local_col_updates[spc_res_col_h_save] = desired_spc_res_h
-                safe_res_v = desired_spc_res_h if desired_spc_res_h != "" else " "
-                urls_to_send.append(
-                    f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}"
-                    f"&column_name={requests.utils.quote(spc_res_col_h_save)}&new_value={requests.utils.quote(safe_res_v)}"
-                )
+        if manual_res_h == "Defect":
+            desired_spc_res_h = "Defect"
+        elif auto_spc_res_h:
+            desired_spc_res_h = auto_spc_res_h
+        elif manual_res_h == "Pass":
+            desired_spc_res_h = "Pass"
+        elif manual_res_h == "__CLEAR__":
+            desired_spc_res_h = ""
+        elif spc_grp_h and not new_spc and orig_spc_res_h.upper() in ("PASS", "OOC"):
+            desired_spc_res_h = ""
+
+        if desired_spc_res_h != orig_spc_res_h:
+            local_col_updates[spc_res_col_h_save] = desired_spc_res_h
+            safe_res_v = desired_spc_res_h if desired_spc_res_h != "" else " "
+            urls_to_send.append(
+                f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}"
+                f"&column_name={requests.utils.quote(spc_res_col_h_save)}&new_value={requests.utils.quote(safe_res_v)}"
+            )
 
         fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"], "Check out Time": pa.get("fco", "")}
-        if pa.get("hn_col_name") in pa["orig_row"]:
-            fields[pa["hn_col_name"]] = pa.get("hold_note", "")
-
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
@@ -10626,7 +10801,7 @@ with all_tabs[1]:
                 safe_val = new_v_str if new_v_str != "" else " "
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(f_name)}&new_value={requests.utils.quote(safe_val)}")
 
-        if urls_to_send or raw_img_bytes or spc_payload_hist is not None:
+        if urls_to_send or img_payloads_h or spc_payload_hist is not None:
             if local_col_updates:
                 _apply_optimistic_route_and_log_patch(
                     w_id=pa["w_id"],
@@ -10634,35 +10809,28 @@ with all_tabs[1]:
                     col_updates=local_col_updates,
                 )
 
-            # 若使用者修改了 Action Record，亦同步覆寫本地 wafer_status 該站點紀錄，使歷史表格立即呈現新文字
-            hn_key_edited = pa.get("hn_col_name")
-            if hn_key_edited and hn_key_edited in local_col_updates:
-                df_l_cur, _ = fetch_route_data_via_csv("wafer_status")
-                if df_l_cur is not None and not df_l_cur.empty:
-                    df_l_cp = df_l_cur.copy()
-                    lw_cols = [c for c in df_l_cp.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
-                    ls_col = next((c for c in df_l_cp.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
-                    lh_col = find_log_record_col(df_l_cp.columns)
-                    if lw_cols and ls_col in df_l_cp.columns and lh_col in df_l_cp.columns:
-                        m_log = (df_l_cp[lw_cols[0]].astype(str).str.strip().str.upper() == str(pa["w_id"]).strip().upper()) & (
-                            df_l_cp[ls_col].apply(clean_step) == clean_step(pa["s_no"])
-                        )
-                        if m_log.any():
-                            df_l_cp.loc[m_log, lh_col] = local_col_updates[hn_key_edited]
-                            set_optimistic_sheet_df("wafer_status", df_l_cp)
-
-            def _bg_hist_edit_job(u_list=list(urls_to_send), img_b=raw_img_bytes, ew=enc_w_id, es=enc_s_no, spc_pl=spc_payload_hist):
+            def _bg_hist_edit_job(
+                u_list=list(urls_to_send),
+                img_pls=list(img_payloads_h),
+                mode_img=img_mode_h,
+                ex_imgs=list(existing_h_imgs),
+                ew=enc_w_id,
+                es=enc_s_no,
+                spc_pl=spc_payload_hist,
+            ):
                 final_urls = list(u_list)
-                if img_b is not None:
-                    try:
-                        payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
-                        res_img = requests.post("https://freeimage.host/api/1/upload", data=payload, files={"source": img_b}, timeout=25)
-                        if res_img.status_code == 200:
-                            img_url = res_img.json().get("image", {}).get("url", "")
-                            if img_url:
-                                final_urls.insert(0, f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(img_url)}")
-                    except Exception:
-                        pass
+                if img_pls:
+                    new_cloud_urls = upload_image_bytes_list_to_freeimage(img_pls)
+                    if new_cloud_urls:
+                        if mode_img == "append":
+                            keep_http = [u for u in ex_imgs if u.lower().startswith(("http://", "https://"))]
+                            merged_str = join_result_image_urls(keep_http + new_cloud_urls)
+                        else:
+                            merged_str = join_result_image_urls(new_cloud_urls)
+                        final_urls.insert(
+                            0,
+                            f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(merged_str)}",
+                        )
                 err_out = _run_sequential_gas_urls(final_urls) if final_urls else ""
                 if spc_pl is not None:
                     r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
@@ -10671,7 +10839,7 @@ with all_tabs[1]:
                         err_out = f"{err_out} | {err_spc}".strip(" |")
                 return err_out
 
-            aff_sheets_h = ("route_template", "wafer_status", "SPC Viewer") if spc_payload_hist is not None else ("route_template", "wafer_status")
+            aff_sheets_h = ("route_template", "SPC Viewer") if spc_payload_hist is not None else ("route_template",)
             enqueue_background_cloud_job(
                 f"History Edit {pa['w_id']} Step {pa['s_no']}",
                 _bg_hist_edit_job,
@@ -10774,7 +10942,7 @@ with all_tabs[1]:
             if est_col_hist and est_col_hist not in final_cols:
                 final_cols.append(est_col_hist)
                         
-            display_route_show = display_route[final_cols]
+            display_route_show = normalize_df_result_col_for_preview(display_route[final_cols])
 
             render_wafer_history_fragment(
                 search_id,
