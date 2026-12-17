@@ -253,6 +253,30 @@ def map_module_to_issue_code(mod_val):
         return "PK"
     return m_u or "ME"
 
+def derive_evd_id_from_issue_id(issue_id, mod_val=""):
+    """由 Issue ID (如 ISS-ET-01) 對應產生結案報告證據編號 EVD-(模組代號)-(issue編號號碼) (如 EVD-ET-01)"""
+    s = str(issue_id or "").strip().upper()
+    m = re.match(r"^ISS-([A-Z0-9]+)-(\d+)$", s)
+    if m:
+        return f"EVD-{m.group(1)}-{m.group(2)}"
+    if s.startswith("ISS-"):
+        return "EVD-" + s[4:]
+    mod_abbr = map_module_to_issue_code(mod_val)
+    nums = re.findall(r"\d+", s)
+    seq_s = nums[-1].zfill(2) if nums else "01"
+    return f"EVD-{mod_abbr}-{seq_s}"
+
+def has_valid_closure_report(cr_meta):
+    """判斷案件是否已綁定或上傳有效結案報告"""
+    if not isinstance(cr_meta, dict):
+        return False
+    m = str(cr_meta.get("mode", "")).strip().lower()
+    if m == "url":
+        return bool(str(cr_meta.get("url", "")).strip())
+    if m == "chunks":
+        return True
+    return False
+
 CLOSURE_REPORT_CHUNK_SIZE = 36000
 
 def is_abnormal_case_db_key(raw_tid):
@@ -8813,17 +8837,18 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
     existing_cr_meta = dict(curr_saved_info.get("closure_meta") or case_item.get("closure_meta") or {})
     has_existing_cr = bool(existing_cr_meta.get("mode"))
     remove_existing_cr = False
-    if has_existing_cr:
+    evd_id_hdr = derive_evd_id_from_issue_id(iss_id_hdr, mod_name)
+    if has_valid_closure_report(existing_cr_meta):
         cr_disp_name = str(existing_cr_meta.get("name") or "已上傳結案報告").strip()
         cr_mode_now = str(existing_cr_meta.get("mode", ""))
         cr_col_info, cr_col_act = st.columns([2.6, 1.1], vertical_alignment="center")
         with cr_col_info:
             if cr_mode_now == "url" and existing_cr_meta.get("url"):
-                st.success(f"📄 目前已綁定雲端結案報告：**[{cr_disp_name}]({existing_cr_meta['url']})**")
+                st.success(f"📄 目前已綁定雲端結案報告 **`{evd_id_hdr}`**：**[{cr_disp_name}]({existing_cr_meta['url']})**")
             else:
                 sz_kb = round(int(existing_cr_meta.get("size", 0) or 0) / 1024.0, 1)
                 sz_part = f" ({sz_kb} KB)" if sz_kb > 0 else ""
-                st.warning(f"📄 目前為舊版試算表分段報告：**`{cr_disp_name}`**{sz_part} *(重新上傳或於總表點擊一鍵轉存即可清理分段列)*")
+                st.warning(f"📄 目前為舊版試算表分段報告 **`{evd_id_hdr}`**：**`{cr_disp_name}`**{sz_part} *(重新上傳或於總表點擊一鍵轉存即可清理分段列)*")
         with cr_col_act:
             remove_existing_cr = st.checkbox("🗑️ 移除現有結案報告", value=False, key=f"abn_cr_rm_{db_key}")
 
@@ -9432,8 +9457,14 @@ def generate_defect_report_pptx_bytes(case_item):
         ],
     )
 
-    # 5. Section 3: Action Item | 異常追蹤與結案 (狀態 Default 為『立案中』)
+    # 5. Section 3: Action Item | 異常追蹤與結案 (若有結案報告自動標示 EVD-(模組代號)-(issue編號號碼))
     ACTION_DEFAULT_STATUS_RGB = (155, 55, 25)
+    cr_meta_rpt = case_item.get("closure_meta") or {}
+    evd_cell_txt = (
+        derive_evd_id_from_issue_id(issue_id, case_item.get("Module", ""))
+        if has_valid_closure_report(cr_meta_rpt)
+        else ""
+    )
     _add_sec_heading(5.34, "Action Item | 異常追蹤與結案")
     _build_report_table(
         top_y=5.70,
@@ -9462,7 +9493,13 @@ def generate_defect_report_pptx_bytes(case_item):
                 "bg": CREAM_CELL_RGB,
                 "align": PP_ALIGN.CENTER,
             },
-            {"text": "", "color": DARK_TXT, "bg": CREAM_CELL_RGB},
+            {
+                "text": evd_cell_txt,
+                "bold": bool(evd_cell_txt),
+                "color": DARK_TXT,
+                "bg": CREAM_CELL_RGB,
+                "align": PP_ALIGN.CENTER,
+            },
         ],
     )
 
@@ -9637,11 +9674,12 @@ def generate_total_defect_cases_excel_bytes(defect_cases_list):
 
         cr_meta = dc.get("closure_meta") or {}
         cr_mode = str(cr_meta.get("mode", ""))
-        if cr_mode == "url" and cr_meta.get("url"):
-            cr_disp = str(cr_meta["url"]).strip()
-            cr_link = cr_disp
+        c_evd = derive_evd_id_from_issue_id(c_iss, c_mod)
+        if cr_mode == "url" and str(cr_meta.get("url", "")).strip():
+            cr_link = str(cr_meta["url"]).strip()
+            cr_disp = f"[{c_evd}] {cr_link}"
         elif cr_mode == "chunks":
-            cr_disp = f"已上傳檔案: {cr_meta.get('name', '結案報告')}"
+            cr_disp = f"[{c_evd}] 已上傳檔案: {cr_meta.get('name', '結案報告')}"
             cr_link = ""
         else:
             cr_disp = "未上傳"
@@ -10071,10 +10109,123 @@ def _add_niar_template_header(slide, main_title, subtitle_runs, gold_rgb=(196, 1
         rs.text = str(txt_seg)
         _ppt_set_run_font(rs, font_size=13.5, bold=is_b, color=col_rgb)
 
-def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
+DEFAULT_TOOL_MOD_OWNER_MAP = {
+    "SE-009-01": "博任/冠臻",
+    "SE-009-02": "博任/冠臻",
+    "SE-014": "博任/冠臻",
+    "SE-035": "博任/冠臻",
+    "SE-036": "祐名",
+    "SE-037": "東璟",
+    "SE-034": "育德",
+    "SE-040": "育德",
+    "SE-001": "彥希/盛元",
+    "SE-042": "彥希/盛元",
+    "SE-003": "淵富",
+    "SE-003-CU": "淵富",
+    "SE-047": "淵富",
+    "SE-048": "淵富",
+    "SE-039": "育德",
+    "SE-025": "淵富",
+    "SE-026-01": "來福",
+    "SE-026-02": "來福",
+    "SE-038": "來福",
+    "SE-041": "育德",
+    "FILM LAMINATOR": "來福",
+    "SE-005": "育德",
+    "SE-023": "博任/冠臻",
+    "OM": "東璟",
+    "TSV OM": "東璟",
+    "FSM": "東璟",
+    "MULTI-METER": "育德",
+}
+
+def _fmt_full_date_time_or_ampm(raw_val, fallback_filed=""):
+    """優先格式化立案時間 (YYYY/MM/DD AM/PM)，其次格式化完整日期時間 (YYYY/MM/DD HH:MM)"""
+    ft_norm = format_filed_date_ampm_str(fallback_filed)
+    if ft_norm:
+        return ft_norm
+    dt = _ppt_parse_dt(raw_val)
+    if dt is not None:
+        if dt.hour == 0 and dt.minute == 0 and dt.second == 0:
+            return dt.strftime("%Y/%m/%d")
+        return dt.strftime("%Y/%m/%d\n%H:%M")
+    ft_raw = format_filed_date_ampm_str(raw_val)
+    if ft_raw:
+        return ft_raw
+    return "—"
+
+def _build_weekly_downtime_ppt_rows(case_db_map, tool_owner_hint_map=None):
     """
-    彙整單片含異常案件 (Defect Case / SPC OOC Case) Wafer 之四大模組進度狀態、KPI 計數與工程履歷：
-    僅抓取 Defect Case 與 SPC OOC Case 紀錄，不納入一般 SKIP / Hold / Kick-off 等過站異動資料。
+    從 Case Center (case_db_map) 彙整『本週曾停機』清單 (had_downtime == True 或 tool_state == 'DACT' 或 downtime_hours > 0)，
+    供新版『工程履歷』下方 7 欄『本週曾停機』表格使用。
+    """
+    db_m = case_db_map or {}
+    owner_hints = tool_owner_hint_map or {}
+    rows_out = []
+
+    for mod_k, tid, tname in CASE_CENTER_TOOLS:
+        db_key_cur = get_case_tool_db_key(tid, tname)
+        rec = db_m.get(db_key_cur.upper(), {})
+        if not rec:
+            continue
+        had_d = bool(rec.get("had_downtime", False))
+        t_state = str(rec.get("tool_state", "DACT" if had_d else "UP")).strip().upper()
+        hrs_s = _format_hours_str(rec.get("downtime_hours", "0"))
+        try:
+            hrs_f = float(hrs_s or 0.0)
+        except Exception:
+            hrs_f = 0.0
+
+        if not (had_d or t_state == "DACT" or hrs_f > 0):
+            continue
+
+        badge_tid = get_case_tool_badge_label(tid, tname)
+        raw_ts = str(rec.get("downtime_ts", "")).strip() or str(rec.get("updated_at", "")).strip()
+        dt_obj = _ppt_parse_dt(raw_ts)
+        if dt_obj is not None:
+            dt_disp = dt_obj.strftime("%Y/%m/%d\n%H:%M")
+            sort_ts = dt_obj.timestamp()
+        else:
+            dt_disp = raw_ts or "—"
+            sort_ts = 0.0
+
+        last_line_rec = extract_case_last_line(rec.get("tool_record", ""))
+        mc_code = map_module_to_issue_code(mod_k)
+        m_zh = MAJOR_CODE_TO_ZH.get(mc_code, mod_k)
+        t_owner = (
+            owner_hints.get(db_key_cur.upper())
+            or owner_hints.get(tid.upper())
+            or DEFAULT_TOOL_MOD_OWNER_MAP.get(db_key_cur.upper())
+            or DEFAULT_TOOL_MOD_OWNER_MAP.get(tid.upper())
+            or ""
+        )
+        owner_line = f"{m_zh} Owner: {t_owner}" if t_owner else f"{m_zh} Owner"
+        if t_state == "DACT":
+            appr_line = "[停機處理中]"
+        elif t_state == "PM":
+            appr_line = "[PM 保養中]"
+        else:
+            appr_line = "[已結案核准]"
+
+        rows_out.append({
+            "sort_ts": sort_ts,
+            "col_time": dt_disp,
+            "col_tid": badge_tid,
+            "col_hrs": hrs_s,
+            "col_reason": "自行填寫",
+            "col_impact": "自行填寫",
+            "col_evidence": last_line_rec if last_line_rec else "—",
+            "owner_line": owner_line,
+            "appr_line": appr_line,
+        })
+
+    rows_out.sort(key=lambda r: (0 if r["sort_ts"] > 0 else 1, r["sort_ts"], r["col_tid"]))
+    return rows_out
+
+def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases, case_db_map=None):
+    """
+    彙整單片含異常案件 (Defect Case / SPC OOC Case) Wafer 之四大模組進度狀態、KPI 計數、
+    新版『History & Evidence』異常履歷清單與『本週曾停機』設備紀錄（不抓一般 SKIP / Hold 等過站資料）。
     """
     step_col = next((c for c in w_grp.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
     mod_col = next((c for c in w_grp.columns if "module" in str(c).lower()), "Module")
@@ -10107,7 +10258,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
     est_ship_raw = str(w_grp.iloc[-1].get(est_col, "")).strip() if (est_col and total_rows > 0) else ""
     est_ship_mmdd = _fmt_mmdd_from_any(est_ship_raw)
 
-    # 找出當站未完工位置 (僅用於判斷四大模組目前推進至哪一階段，不抓取 SKIP / Hold 備註)
     wip_idx = total_rows
     for idx_r, r in w_grp.iterrows():
         fv_u = str(r.get(fco_col, "")).strip().upper()
@@ -10118,9 +10268,9 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
     is_shipped = (wip_idx == total_rows and total_rows > 0)
     wip_fco_u = str(w_grp.iloc[wip_idx].get(fco_col, "")).strip().upper() if wip_idx < total_rows else "DONE"
 
-    # 將各製程步驟歸屬至四大製程模組 (LI / ET / TF / PK；量測站 ME 跟隨前一個非量測製程站點)
     step_records = []
     step_lookup_by_clean = {}
+    tool_owner_hint_map = {}
     last_major_code = "LI"
     for idx_r, r in w_grp.iterrows():
         st_s = clean_step(r.get(step_col, "")) or str(idx_r + 1)
@@ -10129,6 +10279,10 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
         raw_m = str(r.get(mod_col, "")).strip()
         raw_t = str(r.get(tool_col, "")).strip()
         canon_t = _match_route_tool_to_canonical(raw_t)
+        own_s = str(r.get(own_col, "")).strip()
+        if canon_t and own_s and canon_t.upper() not in tool_owner_hint_map:
+            tool_owner_hint_map[canon_t.upper()] = own_s
+
         if not is_me_measurement_step(raw_m, canon_t):
             mc = map_module_to_issue_code(raw_m)
             if mc in MAJOR_CODE_TO_ZH:
@@ -10150,7 +10304,7 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
             "desc": re.sub(r"\s+", " ", str(r.get(desc_col, "")).strip()),
             "tool": canon_t or re.sub(r"\s+", " ", raw_t),
             "cp": re.sub(r"\s+", " ", str(r.get(cp_col, "")).strip()),
-            "owner": str(r.get(own_col, "")).strip(),
+            "owner": own_s,
             "fco_raw": fco_raw,
             "fco_u": fco_u,
             "fco_dt": _ppt_parse_dt(fco_raw),
@@ -10162,7 +10316,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
     active_major_code = curr_wip_rec["major_code"] if (curr_wip_rec and not is_shipped) else ""
     curr_section_name = curr_wip_rec["section"] if curr_wip_rec else ""
 
-    # 依四大模組整理該晶圓之 Defect Case 與 SPC OOC Case
     cases_by_major = {code: [] for code, _ in MAJOR_FOUR_MODS_META}
     for c_it in wafer_cases:
         mc_c = map_module_to_issue_code(c_it.get("Module", ""))
@@ -10173,7 +10326,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
     open_cases_all = [c for c in wafer_cases if normalize_case_track_status(c.get("Status", "Open")) == "Open"]
     closed_cases_all = [c for c in wafer_cases if normalize_case_track_status(c.get("Status", "Open")) == "Close"]
 
-    # 計算四大模組列資料
     four_module_rows = []
     pass_mod_cnt = 0
     active_mod_zh = MAJOR_CODE_TO_ZH.get(active_major_code, "前站")
@@ -10191,7 +10343,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
             st_badge = "PASS"
             rep_sr = m_done[-1] if m_done else (m_steps_all[-1] if m_steps_all else None)
         elif m_code == active_major_code:
-            # 僅當該模組存在未結案 (Open) 之 Defect / SPC OOC Case 且停於當站時標示 HOLD，不因一般 Hold 備註觸發
             st_badge = "HOLD" if (bool(m_open_cases) and wip_fco_u == "HOLD") else "RUN"
             rep_sr = curr_wip_rec
         else:
@@ -10218,7 +10369,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
                     st_badge = "PASS"
                     rep_sr = None
 
-        # 若該模組有 Defect / SPC OOC Case，代表工序優先對齊該案件發生之品質關卡站點
         focus_case = m_open_cases[-1] if m_open_cases else (m_cases[-1] if (m_cases and st_badge == "PASS") else None)
         if focus_case is not None:
             case_st_key = clean_step(focus_case.get("proc_step") or focus_case.get("step") or "")
@@ -10228,7 +10378,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
         if st_badge == "PASS":
             pass_mod_cnt += 1
 
-        # 負責人：優先取代表站點的非量測製程負責人
         mod_owner = ""
         if rep_sr and not rep_sr["is_me"] and rep_sr["owner"]:
             mod_owner = rep_sr["owner"]
@@ -10242,7 +10391,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
 
         mod_owner_disp = f"{m_zh} [{mod_owner}]" if mod_owner else m_zh
 
-        # 目前工序 / 品質關卡
         if rep_sr:
             cp_short = rep_sr["cp"].splitlines()[0].strip() if rep_sr["cp"] else ""
             if cp_short and cp_short.lower() not in rep_sr["desc"].lower():
@@ -10252,7 +10400,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
         else:
             gate_disp = "無此模組工序 (N/A)"
 
-        # 基準 → 預估 & 實際放行
         done_dts = [sr["fco_dt"] for sr in m_done if sr["fco_dt"] is not None]
         sec_done_dts = [sr["fco_dt"] for sr in m_in_sec if sr["idx"] < wip_idx and sr["fco_dt"] is not None]
         use_dts = sec_done_dts if sec_done_dts else done_dts
@@ -10280,7 +10427,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
             plan_est_disp = f"待排程 → {est_ship_mmdd}" if (m_code == "PK" and est_ship_mmdd) else "待前站放行"
             actual_rel_disp = "—"
 
-        # 下一步 / 關聯 ID（僅關聯 Defect Case 與 SPC OOC Case，不抓取一般 Hold / Skip 紀錄）
         if m_open_cases:
             c0 = m_open_cases[0]
             extra_c = f" 等 {len(m_open_cases)} 件" if len(m_open_cases) > 1 else ""
@@ -10295,11 +10441,12 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
         elif m_cases:
             c_last = m_cases[-1]
             extra_cl = f" 等 {len(m_cases)} 件" if len(m_cases) > 1 else ""
+            evd_tag_cl = f" [{derive_evd_id_from_issue_id(c_last['issue_id'], c_last.get('Module', ''))}]" if has_valid_closure_report(c_last.get("closure_meta")) else ""
             if st_badge == "PASS":
-                next_action_disp = f"{c_last['issue_id']}{extra_cl} (Close) | 已結案放行交接"
+                next_action_disp = f"{c_last['issue_id']}{extra_cl} (Close){evd_tag_cl} | 已結案放行交接"
             else:
                 step_tag_now = f"S{curr_wip_rec['step']} " if curr_wip_rec else ""
-                next_action_disp = f"{c_last['issue_id']}{extra_cl} (Close) | {step_tag_now}依流程推進"
+                next_action_disp = f"{c_last['issue_id']}{extra_cl} (Close){evd_tag_cl} | {step_tag_now}依流程推進"
         elif st_badge in ("RUN", "HOLD") and curr_wip_rec:
             nxt_sr = next((sr for sr in step_records if sr["idx"] > wip_idx and sr["fco_u"] != "SKIP"), None)
             nxt_hint = f" → 下一站 S{nxt_sr['step']} {nxt_sr['desc']}" if nxt_sr else " → 準備完工出貨"
@@ -10327,7 +10474,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
             "col_next": next_action_disp,
         })
 
-    # 計算 4 大 KPI 數值（100% 依據 Defect Case 與 SPC OOC Case，不計入一般 Hold）
     open_issue_cnt = len(open_cases_all)
     open_action_cnt = len(open_cases_all)
     high_risk_cnt = 0
@@ -10340,22 +10486,23 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
             high_risk_cnt += 1
 
     # =====================================================================
-    # 建立『工程履歷 (History & Evidence)』事件清單：
-    # 僅納入該晶圓之 Defect Case 與 SPC OOC Case（不抓取 SKIP / Hold / Kick-off 等過站紀錄）
+    # 建立新版『工程履歷 (History & Evidence)』事件清單：
+    # - 關聯 ID：ISS-(模組代號)-(issue編號號碼) + ACT-(模組代號)-(issue編號號碼)
+    # - 事件 / 原值 → 新值：直接抓取案件的 Feedback 欄位內容
+    # - 證據 ID / 版本 / 原始資料連結：若有結案報告則標上 EVD-(模組代號)-(issue編號號碼) + 結案報告連結
+    # - 記錄 / 核准：模組Owner + [已結案核准] (或 Open 狀態)
     # =====================================================================
     history_events = []
-    evd_seq = 0
-
     for c_it in wafer_cases:
-        evd_seq += 1
-        evd_id = f"EVD-{evd_seq:03d}"
         c_kind = str(c_it.get("case_kind", "DEF")).upper()
         c_iss = str(c_it.get("issue_id", "")).strip()
         c_act = str(c_it.get("act_id", "")).strip()
+        c_evd = derive_evd_id_from_issue_id(c_iss, c_it.get("Module", ""))
         c_st = normalize_case_track_status(c_it.get("Status", "Open"))
         mc_c = map_module_to_issue_code(c_it.get("Module", ""))
         m_zh_c = MAJOR_CODE_TO_ZH.get(mc_c, str(c_it.get("Module", "")))
-        dt_str = _fmt_mmdd_time_or_ampm(c_it.get("detect_time_raw", ""), fallback_filed=c_it.get("filed_time", ""))
+
+        dt_str = _fmt_full_date_time_or_ampm(c_it.get("detect_time_raw", ""), fallback_filed=c_it.get("filed_time", ""))
         sort_dt = _ppt_parse_dt(c_it.get("detect_time_raw", ""))
         if sort_dt is None:
             d_f, ap_f = parse_filed_date_ampm(c_it.get("filed_time", ""))
@@ -10363,59 +10510,68 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
                 sort_dt = datetime.datetime.combine(d_f, datetime.time(9 if ap_f != "PM" else 14, 0))
 
         fb_plain = strip_case_rich_tags(c_it.get("_raw_feedback", "")).strip()
-        fb_first = next((ln.strip() for ln in fb_plain.splitlines() if ln.strip() and not ln.strip().upper().startswith("TIME:")), "")
-        if len(fb_first) > 36:
-            fb_first = fb_first[:35] + "…"
-
-        if c_kind == "OOC":
-            g_nm = str(c_it.get("spc_group", "")).strip()
-            v_nm = str(c_it.get("spc_val", "")).strip()
-            u_nm = str(c_it.get("ucl_str", "")).strip()
-            l_nm = str(c_it.get("lcl_str", "")).strip()
-            ev_line1 = f"{m_zh_c} S{c_it.get('step', '')} [{g_nm}] → OOC ({c_st})"
-            ev_line2 = f"Spec {l_nm}~{u_nm} → 實測 {v_nm}" + (f"；{fb_first}" if fb_first else "")
+        if fb_plain:
+            event_cell_txt = fb_plain
+            event_is_placeholder = False
         else:
-            dt_nm = str(c_it.get("Defect Type", "")).strip()
-            dd_nm = str(c_it.get("defect_desc", "")).strip()
-            fact_s = f"{dt_nm}: {dd_nm}".strip(": ") if (dt_nm and dt_nm != "待分類") else (dd_nm or dt_nm or "檢驗異常")
-            if len(fact_s) > 38:
-                fact_s = fact_s[:37] + "…"
-            ev_line1 = f"{m_zh_c} S{c_it.get('proc_step', c_it.get('step', ''))} ({c_it.get('proc_step_desc', '')}) → Defect ({c_st})"
-            ev_line2 = fact_s + (f"；{fb_first}" if fb_first else "")
+            if c_kind == "OOC":
+                g_nm = str(c_it.get("spc_group", "")).strip()
+                v_nm = str(c_it.get("spc_val", "")).strip()
+                u_nm = str(c_it.get("ucl_str", "")).strip()
+                l_nm = str(c_it.get("lcl_str", "")).strip()
+                fallback_ev = f"[{g_nm}] Spec {l_nm}~{u_nm} → 實測 {v_nm} (待填寫 Feedback)".strip()
+            else:
+                dt_nm = str(c_it.get("Defect Type", "")).strip()
+                dd_nm = str(c_it.get("defect_desc", "")).strip()
+                fallback_ev = f"{dt_nm}: {dd_nm}".strip(": ") if (dt_nm and dt_nm != "待分類") else dd_nm
+            event_cell_txt = fallback_ev if fallback_ev else "自行填寫"
+            event_is_placeholder = not bool(fallback_ev)
 
         cr_meta = c_it.get("closure_meta") or {}
-        imgs_c = parse_result_image_urls(c_it.get("defect_img_url", ""))
-        http_imgs_c = [u for u in imgs_c if u.lower().startswith(("http://", "https://"))]
-        if cr_meta.get("mode") == "url" and cr_meta.get("url"):
-            evd_txt = f"{evd_id} | 結案報告 ({cr_meta.get('name', '連結')})\n{cr_meta['url']}"
-        elif cr_meta.get("mode") == "chunks":
-            evd_txt = f"{evd_id} | 已歸檔結案報告\n[{cr_meta.get('name', 'Closure_Report')}]"
-        elif imgs_c:
-            link_note = http_imgs_c[0] if http_imgs_c else f"[系統圖庫共 {len(imgs_c)} 張 OM 原圖]"
-            evd_txt = f"{evd_id} | OM 檢驗影像 ({len(imgs_c)} 張)\n{link_note}"
-        elif c_kind == "OOC":
-            evd_txt = f"{evd_id} | SPC 管制圖與 5 點紀錄\n[{c_it.get('spc_group', 'SPC Viewer')}]"
+        has_cr = has_valid_closure_report(cr_meta)
+        cr_url_link = ""
+        if has_cr:
+            if str(cr_meta.get("mode", "")).lower() == "url" and str(cr_meta.get("url", "")).strip():
+                cr_url_link = str(cr_meta["url"]).strip()
+                evd_line1 = c_evd
+                evd_line2 = cr_url_link
+            else:
+                evd_line1 = c_evd
+                evd_line2 = f"已上傳結案報告 ({cr_meta.get('name', 'Closure_Report')})"
         else:
-            evd_txt = f"{evd_id} | 站點檢驗紀錄 (Step {c_it.get('step', '')})\n[{c_it.get('Tool ID', '')}]"
+            evd_line1 = ""
+            evd_line2 = ""
 
-        det_own = str(c_it.get("detect_owner", "")).strip() or lot_owner
-        nxt_own = str(c_it.get("next_stage_owner", "")).strip()
-        app_line2 = "[已結案核准]" if c_st == "Close" else (f"[Open 待處理 | 收件:{nxt_own}]" if nxt_own else "[Open 立案追蹤中]")
+        p_st_clean = clean_step(c_it.get("proc_step") or c_it.get("step") or "")
+        p_sr = step_lookup_by_clean.get(p_st_clean)
+        proc_mod_owner = (
+            (p_sr["owner"] if (p_sr and p_sr.get("owner")) else "")
+            or str(c_it.get("detect_owner", "")).strip()
+            or DEFAULT_TOOL_MOD_OWNER_MAP.get(str(c_it.get("Tool ID", "")).strip().upper(), "")
+            or lot_owner
+        )
+        owner_line_s = f"{m_zh_c} Owner: {proc_mod_owner}" if proc_mod_owner else f"{m_zh_c} Owner"
+        app_line2 = "[已結案核准]" if c_st == "Close" else "[Open 立案追蹤中]"
 
         history_events.append({
-            "priority": 0,
             "sort_ts": (sort_dt.timestamp() if sort_dt else 0.0),
             "step_num": _ppt_step_to_int(c_it.get("step", "1")),
             "col_time": dt_str,
             "col_id": f"{c_iss}\n{c_act}".strip(),
-            "col_event": f"{ev_line1}\n{ev_line2}".strip(),
-            "col_evidence": evd_txt,
-            "col_approval": f"{m_zh_c} Owner: {det_own}\n{app_line2}",
+            "col_event": event_cell_txt,
+            "event_is_placeholder": event_is_placeholder,
+            "has_cr": has_cr,
+            "evd_id": evd_line1,
+            "evd_link_text": evd_line2,
+            "evd_url": cr_url_link,
+            "owner_line": owner_line_s,
+            "appr_line": app_line2,
         })
 
     history_events.sort(key=lambda e: (0 if e["sort_ts"] > 0 else 1, e["sort_ts"], e["step_num"]))
 
-    # 上方 4 個流程方塊摘要文字
+    downtime_rows = _build_weekly_downtime_ppt_rows(case_db_map, tool_owner_hint_map=tool_owner_hint_map)
+
     iss_ids = [c["issue_id"] for c in wafer_cases]
     iss_box_sub = ("、".join(iss_ids[:2]) + (f" 等 {len(iss_ids)} 件" if len(iss_ids) > 2 else "")) if iss_ids else "—"
     act_ids = [c["act_id"] for c in wafer_cases]
@@ -10439,6 +10595,7 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
             ("Evidence / Closure", evd_box_sub),
         ],
         "history_events": history_events,
+        "downtime_rows": downtime_rows,
     }
 
 def _draw_wafer_integration_overview_slide(prs, ctx, upd_date_str, custom_owner=""):
@@ -10468,7 +10625,6 @@ def _draw_wafer_integration_overview_slide(prs, ctx, upd_date_str, custom_owner=
         navy_rgb=NAVY,
     )
 
-    # 4 張 KPI 卡片
     kpi_specs = [
         (f"{ctx['pass_mod_cnt']} / 4", "模組已放行", TEAL),
         (str(ctx["open_issue_cnt"]), "未結案 Issue", RED_ACC),
@@ -10512,7 +10668,6 @@ def _draw_wafer_integration_overview_slide(prs, ctx, upd_date_str, custom_owner=
         rl.text = lbl_str
         _ppt_set_run_font(rl, font_size=13, bold=True, color=NAVY)
 
-    # 區塊標題 + 右側狀態圖例
     sec_bar = slide.shapes.add_shape(
         MSO_SHAPE.RECTANGLE, Inches(0.48), Inches(2.65), Inches(0.055), Inches(0.28)
     )
@@ -10545,7 +10700,6 @@ def _draw_wafer_integration_overview_slide(prs, ctx, upd_date_str, custom_owner=
         r_lg.text = lg_txt
         _ppt_set_run_font(r_lg, font_size=11.5, bold=True, color=lg_rgb)
 
-    # 四大模組進度表格 (5 列 x 6 欄)
     col_ws = [1.72, 2.80, 1.12, 1.65, 1.18, 3.90]
     hdr_h = 0.48
     row_h = 0.66
@@ -10602,8 +10756,41 @@ def _draw_wafer_integration_overview_slide(prs, ctx, upd_date_str, custom_owner=
             dc.margin_left = Inches(0.10)
             dc.margin_right = Inches(0.08)
 
+def _set_two_line_styled_cell(cell, line1_txt, line1_rgb, line1_bold, line2_txt, line2_rgb, line2_bold, font_size=9.5, hyperlink_line2=""):
+    """設定雙行不同顏色/超連結之儲存格文字 (供『證據 ID / 連結』與『記錄 / 核准』使用)"""
+    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+    cell.margin_left = Inches(0.08)
+    cell.margin_right = Inches(0.06)
+    cell.margin_top = Inches(0.03)
+    cell.margin_bottom = Inches(0.03)
+    tf = cell.text_frame
+    tf.word_wrap = True
+    tf.clear()
+    p1 = tf.paragraphs[0]
+    p1.alignment = PP_ALIGN.LEFT
+    r1 = p1.add_run()
+    r1.text = str(line1_txt or "")
+    _ppt_set_run_font(r1, font_size=font_size, bold=line1_bold, color=line1_rgb)
+
+    if str(line2_txt or "").strip():
+        p2 = tf.add_paragraph()
+        p2.alignment = PP_ALIGN.LEFT
+        r2 = p2.add_run()
+        r2.text = str(line2_txt)
+        _ppt_set_run_font(r2, font_size=max(8.5, font_size - 0.5), bold=line2_bold, color=line2_rgb)
+        if hyperlink_line2:
+            try:
+                r2.hyperlink.address = hyperlink_line2
+            except Exception:
+                pass
+
 def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=""):
-    """依『工程履歷 | 證據、版本與結案追溯』範本繪製單片 Wafer 工程履歷投影片（若事件超過 5 筆自動續頁不擠壓）"""
+    """
+    依最新重新設計之『工程履歷 | 證據、版本與結案追溯』範本繪製投影片：
+    - 整合 Owner 預設固定為『明道』
+    - 上表『History & Evidence』(5 欄黑框格線)：日期/時間、關聯 ID (ISS+ACT)、事件 (Feedback)、證據 ID (若有結案報告標示 EVD-模組-編號 + 連結)、記錄/核准
+    - 下表『本週曾停機』(7 欄黑框格線)：日期/時間、Tool ID、停機時長(hr)、停機原因(自行填寫)、Impact wafer(自行填寫)、證據 ID(機台紀錄最後一行)、記錄/核准
+    """
     NAVY = (21, 58, 85)
     TEAL = (0, 125, 131)
     GOLD = (196, 154, 55)
@@ -10611,14 +10798,18 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
     BOX_BD = (214, 222, 229)
     SLATE_SUB = (82, 100, 117)
     DARK = (33, 37, 41)
+    GRAY_HINT = (150, 150, 150)
+    LINK_BLUE = (13, 110, 253)
 
-    owner_show = custom_owner.strip() if str(custom_owner or "").strip() else ctx["lot_owner"]
-    events = ctx["history_events"]
-    page_size = 5
-    chunks = [events[i : i + page_size] for i in range(0, len(events), page_size)] or [[]]
-    tot_pages = len(chunks)
+    owner_show = custom_owner.strip() if str(custom_owner or "").strip() else "明道"
+    events = ctx.get("history_events") or []
+    dt_rows_all = ctx.get("downtime_rows") or []
 
-    for pg_idx, ev_chunk in enumerate(chunks, start=1):
+    ev_page_size = 3 if len(dt_rows_all) <= 2 else 2
+    ev_chunks = [events[i : i + ev_page_size] for i in range(0, len(events), ev_page_size)] or [[]]
+    tot_pages = len(ev_chunks)
+
+    for pg_idx, ev_chunk in enumerate(ev_chunks, start=1):
         slide = prs.slides.add_slide(prs.slide_layouts[6])
         title_s = "工程履歷 | 證據、版本與結案追溯" + (f" ({pg_idx}/{tot_pages})" if tot_pages > 1 else "")
         _add_niar_template_header(
@@ -10632,17 +10823,16 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                 ("     |     更新日 : ", False, (0, 0, 0)),
                 (upd_date_str, False, DARK),
                 ("     |     整合 Owner : ", False, (0, 0, 0)),
-                (owner_show, False, DARK),
+                (owner_show, True, DARK),
             ],
             gold_rgb=GOLD,
             navy_rgb=NAVY,
         )
 
-        # 4 個水平串接流程方塊 + 青綠箭頭
         bw = 2.85
-        bh = 0.76
+        bh = 0.72
         bgap = 0.323
-        by = 1.62
+        by = 1.56
         for idx_b, (b_title, b_sub) in enumerate(ctx["flow_boxes"]):
             bx = 0.48 + idx_b * (bw + bgap)
             b_sh = slide.shapes.add_shape(
@@ -10660,22 +10850,22 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
             tf_b.margin_top = tf_b.margin_bottom = Inches(0.04)
             p1 = tf_b.paragraphs[0]
             p1.alignment = PP_ALIGN.CENTER
-            p1.space_after = Pt(3)
+            p1.space_after = Pt(2)
             r1 = p1.add_run()
             r1.text = b_title
-            _ppt_set_run_font(r1, font_size=12.5, bold=True, color=NAVY)
+            _ppt_set_run_font(r1, font_size=12.2, bold=True, color=NAVY)
 
             p2 = tf_b.add_paragraph()
             p2.alignment = PP_ALIGN.CENTER
             r2 = p2.add_run()
             r2.text = b_sub
-            _ppt_set_run_font(r2, font_size=10.2, bold=False, color=SLATE_SUB)
+            _ppt_set_run_font(r2, font_size=10.0, bold=False, color=SLATE_SUB)
 
             if idx_b < 3:
                 arr_sh = slide.shapes.add_shape(
                     MSO_SHAPE.RIGHT_ARROW,
                     Inches(bx + bw + 0.066),
-                    Inches(by + 0.29),
+                    Inches(by + 0.27),
                     Inches(0.19),
                     Inches(0.18),
                 )
@@ -10683,66 +10873,186 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                 arr_sh.fill.fore_color.rgb = RGBColor(*TEAL)
                 arr_sh.line.fill.background()
 
-        # History & Evidence 區塊標題
-        sec_bar = slide.shapes.add_shape(
-            MSO_SHAPE.RECTANGLE, Inches(0.48), Inches(2.65), Inches(0.055), Inches(0.28)
+        # Section 1: History & Evidence (5 欄黑框表格)
+        sec1_y = 2.44
+        sec1_bar = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(0.48), Inches(sec1_y), Inches(0.055), Inches(0.26)
         )
-        sec_bar.fill.solid()
-        sec_bar.fill.fore_color.rgb = RGBColor(*TEAL)
-        sec_bar.line.fill.background()
+        sec1_bar.fill.solid()
+        sec1_bar.fill.fore_color.rgb = RGBColor(*TEAL)
+        sec1_bar.line.fill.background()
 
-        tb_sec = slide.shapes.add_textbox(Inches(0.61), Inches(2.61), Inches(5.20), Inches(0.35))
-        tb_sec.text_frame.margin_left = tb_sec.text_frame.margin_top = 0
-        r_sec = tb_sec.text_frame.paragraphs[0].add_run()
-        r_sec.text = "History & Evidence"
-        _ppt_set_run_font(r_sec, font_size=15.5, bold=True, color=NAVY)
+        tb_sec1 = slide.shapes.add_textbox(Inches(0.60), Inches(sec1_y - 0.04), Inches(5.20), Inches(0.32))
+        tb_sec1.text_frame.margin_left = tb_sec1.text_frame.margin_top = 0
+        r_sec1 = tb_sec1.text_frame.paragraphs[0].add_run()
+        r_sec1.text = "History & Evidence"
+        _ppt_set_run_font(r_sec1, font_size=15.0, bold=True, color=NAVY)
 
-        # 5 欄履歷與證據表格
-        col_ws = [1.48, 1.52, 3.52, 3.75, 2.10]
-        n_data = max(1, len(ev_chunk))
-        hdr_h = 0.46
-        row_h = min(0.76, max(0.58, 3.92 / float(n_data)))
+        col_ws_1 = [1.49, 1.51, 3.52, 3.75, 2.10]
+        n_ev = max(1, len(ev_chunk))
+        hdr_h_1 = 0.38
+        if n_ev == 1:
+            row_h_1 = 0.86
+        elif n_ev == 2:
+            row_h_1 = 0.68
+        else:
+            row_h_1 = 0.56
+        tbl1_y = 2.78
 
-        t_sh = slide.shapes.add_table(
-            1 + n_data, 5, Inches(0.48), Inches(3.04), Inches(sum(col_ws)), Inches(hdr_h + n_data * row_h)
+        t_sh1 = slide.shapes.add_table(
+            1 + n_ev, 5, Inches(0.48), Inches(tbl1_y), Inches(sum(col_ws_1)), Inches(hdr_h_1 + n_ev * row_h_1)
         )
-        tbl = t_sh.table
-        t_pr = tbl._tbl.tblPr
-        st_el = t_pr.find(qn("a:tableStyleId"))
-        if st_el is not None:
-            t_pr.remove(st_el)
+        tbl1 = t_sh1.table
+        t_pr1 = tbl1._tbl.tblPr
+        st_el1 = t_pr1.find(qn("a:tableStyleId"))
+        if st_el1 is not None:
+            t_pr1.remove(st_el1)
 
-        for ci, cw in enumerate(col_ws):
-            tbl.columns[ci].width = Inches(cw)
-        tbl.rows[0].height = Inches(hdr_h)
+        for ci, cw in enumerate(col_ws_1):
+            tbl1.columns[ci].width = Inches(cw)
+        tbl1.rows[0].height = Inches(hdr_h_1)
 
-        hdr_txts = ["日期 / 時間", "關聯 ID", "事件 / 原值 → 新值", "證據 ID / 版本 / 原始資料連結", "記錄 / 核准"]
-        for ci, h_txt in enumerate(hdr_txts):
-            hc = tbl.cell(0, ci)
+        hdr_txts_1 = ["日期 / 時間", "關聯 ID", "事件 / 原值 → 新值", "證據 ID / 版本 / 原始資料連結", "記錄 / 核准"]
+        for ci, h_txt in enumerate(hdr_txts_1):
+            hc = tbl1.cell(0, ci)
             hc.fill.solid()
             hc.fill.fore_color.rgb = RGBColor(*NAVY)
-            _ppt_set_custom_borders(hc, top_c="FFFFFF", bottom_c="FFFFFF", left_c="FFFFFF", right_c="FFFFFF", width_emu="12700")
-            _ppt_set_cell_text(hc, h_txt, font_size=10.8, bold=True, color=(255, 255, 255), align=PP_ALIGN.LEFT)
-            hc.margin_left = Inches(0.10)
+            _ppt_set_cell_border(hc, border_color="000000", border_width="9525")
+            _ppt_set_cell_text(hc, h_txt, font_size=10.5, bold=True, color=(255, 255, 255), align=PP_ALIGN.CENTER)
 
         for r_idx, ev in enumerate(ev_chunk, start=1):
-            tbl.rows[r_idx].height = Inches(row_h)
-            base_bg = (255, 255, 255) if (r_idx % 2 == 1) else (241, 245, 247)
-            cells_ev = [
-                (ev["col_time"], True, NAVY, 10.0),
-                (ev["col_id"], False, DARK, 9.8),
-                (ev["col_event"], False, DARK, 9.8),
-                (ev["col_evidence"], False, DARK, 9.3),
-                (ev["col_approval"], False, DARK, 9.8),
+            tbl1.rows[r_idx].height = Inches(row_h_1)
+            for ci in range(5):
+                dc_b = tbl1.cell(r_idx, ci)
+                dc_b.fill.solid()
+                dc_b.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                _ppt_set_cell_border(dc_b, border_color="000000", border_width="9525")
+
+            _ppt_set_cell_text(tbl1.cell(r_idx, 0), ev["col_time"], font_size=9.5, bold=False, color=DARK, align=PP_ALIGN.CENTER)
+            _ppt_set_cell_text(tbl1.cell(r_idx, 1), ev["col_id"], font_size=9.5, bold=False, color=DARK, align=PP_ALIGN.LEFT)
+            ev_col_rgb = GRAY_HINT if ev.get("event_is_placeholder") else DARK
+            _ppt_set_cell_text(tbl1.cell(r_idx, 2), ev["col_event"], font_size=9.3, bold=False, color=ev_col_rgb, align=PP_ALIGN.LEFT)
+            if ev.get("has_cr"):
+                _set_two_line_styled_cell(
+                    tbl1.cell(r_idx, 3),
+                    line1_txt=ev["evd_id"],
+                    line1_rgb=NAVY,
+                    line1_bold=True,
+                    line2_txt=ev["evd_link_text"],
+                    line2_rgb=(LINK_BLUE if ev.get("evd_url") else DARK),
+                    line2_bold=False,
+                    font_size=9.3,
+                    hyperlink_line2=ev.get("evd_url", ""),
+                )
+            else:
+                _ppt_set_cell_text(tbl1.cell(r_idx, 3), "尚無結案報告", font_size=9.2, bold=False, color=GRAY_HINT, align=PP_ALIGN.LEFT)
+            _set_two_line_styled_cell(
+                tbl1.cell(r_idx, 4),
+                line1_txt=ev["owner_line"],
+                line1_rgb=SLATE_SUB,
+                line1_bold=False,
+                line2_txt=ev["appr_line"],
+                line2_rgb=DARK,
+                line2_bold=False,
+                font_size=9.3,
+            )
+
+        # Section 2: 本週曾停機 (7 欄黑框表格)
+        tbl1_bottom = tbl1_y + hdr_h_1 + n_ev * row_h_1
+        sec2_y = tbl1_bottom + 0.24
+        sec2_bar = slide.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(0.48), Inches(sec2_y), Inches(0.055), Inches(0.26)
+        )
+        sec2_bar.fill.solid()
+        sec2_bar.fill.fore_color.rgb = RGBColor(*TEAL)
+        sec2_bar.line.fill.background()
+
+        tb_sec2 = slide.shapes.add_textbox(Inches(0.60), Inches(sec2_y - 0.04), Inches(5.20), Inches(0.32))
+        tb_sec2.text_frame.margin_left = tb_sec2.text_frame.margin_top = 0
+        r_sec2 = tb_sec2.text_frame.paragraphs[0].add_run()
+        r_sec2.text = "本週曾停機"
+        _ppt_set_run_font(r_sec2, font_size=15.0, bold=True, color=NAVY)
+
+        tbl2_y = sec2_y + 0.34
+        col_ws_2 = [1.28, 1.30, 1.04, 2.39, 1.13, 3.15, 2.08]
+        dt_show = dt_rows_all[:4]
+        n_dt = max(1, len(dt_show))
+        hdr_h_2 = 0.38
+        avail_h_2 = max(0.55, 7.28 - tbl2_y - hdr_h_2)
+        row_h_2 = min(0.76, max(0.38, avail_h_2 / float(n_dt)))
+
+        t_sh2 = slide.shapes.add_table(
+            1 + n_dt, 7, Inches(0.48), Inches(tbl2_y), Inches(sum(col_ws_2)), Inches(hdr_h_2 + n_dt * row_h_2)
+        )
+        tbl2 = t_sh2.table
+        t_pr2 = tbl2._tbl.tblPr
+        st_el2 = t_pr2.find(qn("a:tableStyleId"))
+        if st_el2 is not None:
+            t_pr2.remove(st_el2)
+
+        for ci, cw in enumerate(col_ws_2):
+            tbl2.columns[ci].width = Inches(cw)
+        tbl2.rows[0].height = Inches(hdr_h_2)
+
+        hdr_txts_2 = [
+            "日期 / 時間",
+            "Tool ID",
+            "停機時長(hr)",
+            "停機原因",
+            "Impact wafer",
+            "證據 ID / 版本 / 原始資料連結",
+            "記錄 / 核准",
+        ]
+        for ci, h_txt in enumerate(hdr_txts_2):
+            hc2 = tbl2.cell(0, ci)
+            hc2.fill.solid()
+            hc2.fill.fore_color.rgb = RGBColor(*NAVY)
+            _ppt_set_cell_border(hc2, border_color="000000", border_width="9525")
+            _ppt_set_cell_text(hc2, h_txt, font_size=10.3, bold=True, color=(255, 255, 255), align=PP_ALIGN.CENTER)
+
+        if not dt_show:
+            tbl2.rows[1].height = Inches(row_h_2)
+            for ci in range(7):
+                ec2 = tbl2.cell(1, ci)
+                ec2.fill.solid()
+                ec2.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                _ppt_set_cell_border(ec2, border_color="000000", border_width="9525")
+            empty_dt_vals = [
+                ("—", GRAY_HINT, PP_ALIGN.CENTER),
+                ("本週無停機", GRAY_HINT, PP_ALIGN.CENTER),
+                ("0", GRAY_HINT, PP_ALIGN.CENTER),
+                ("自行填寫", GRAY_HINT, PP_ALIGN.LEFT),
+                ("自行填寫", GRAY_HINT, PP_ALIGN.LEFT),
+                ("—", GRAY_HINT, PP_ALIGN.LEFT),
+                ("—", GRAY_HINT, PP_ALIGN.LEFT),
             ]
-            for ci, (txt_v, is_b, fg_c, f_sz) in enumerate(cells_ev):
-                dc = tbl.cell(r_idx, ci)
-                dc.fill.solid()
-                dc.fill.fore_color.rgb = RGBColor(*base_bg)
-                _ppt_set_custom_borders(dc, top_c="FFFFFF", bottom_c="FFFFFF", left_c="FFFFFF", right_c="FFFFFF", width_emu="15875")
-                _ppt_set_cell_text(dc, txt_v, font_size=f_sz, bold=is_b, color=fg_c, align=PP_ALIGN.LEFT)
-                dc.margin_left = Inches(0.10)
-                dc.margin_right = Inches(0.08)
+            for ci, (tv, tc, taln) in enumerate(empty_dt_vals):
+                _ppt_set_cell_text(tbl2.cell(1, ci), tv, font_size=9.3, bold=False, color=tc, align=taln)
+        else:
+            for r_idx, dr in enumerate(dt_show, start=1):
+                tbl2.rows[r_idx].height = Inches(row_h_2)
+                for ci in range(7):
+                    dc2 = tbl2.cell(r_idx, ci)
+                    dc2.fill.solid()
+                    dc2.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                    _ppt_set_cell_border(dc2, border_color="000000", border_width="9525")
+
+                _ppt_set_cell_text(tbl2.cell(r_idx, 0), dr["col_time"], font_size=9.2, bold=False, color=DARK, align=PP_ALIGN.CENTER)
+                _ppt_set_cell_text(tbl2.cell(r_idx, 1), dr["col_tid"], font_size=9.5, bold=True, color=DARK, align=PP_ALIGN.CENTER)
+                _ppt_set_cell_text(tbl2.cell(r_idx, 2), dr["col_hrs"], font_size=9.5, bold=False, color=DARK, align=PP_ALIGN.CENTER)
+                _ppt_set_cell_text(tbl2.cell(r_idx, 3), dr["col_reason"], font_size=9.3, bold=False, color=GRAY_HINT, align=PP_ALIGN.LEFT)
+                _ppt_set_cell_text(tbl2.cell(r_idx, 4), dr["col_impact"], font_size=9.3, bold=False, color=GRAY_HINT, align=PP_ALIGN.LEFT)
+                _ppt_set_cell_text(tbl2.cell(r_idx, 5), dr["col_evidence"], font_size=9.2, bold=False, color=DARK, align=PP_ALIGN.LEFT)
+                _set_two_line_styled_cell(
+                    tbl2.cell(r_idx, 6),
+                    line1_txt=dr["owner_line"],
+                    line1_rgb=SLATE_SUB,
+                    line1_bold=False,
+                    line2_txt=dr["appr_line"],
+                    line2_rgb=DARK,
+                    line2_bold=False,
+                    font_size=9.2,
+                )
 
 def generate_wafer_integration_or_history_pptx_bytes(
     df_route,
@@ -10758,7 +11068,7 @@ def generate_wafer_integration_or_history_pptx_bytes(
     """
     僅針對具有 Defect Case 或 SPC OOC Case 之所選 Wafer ID 清單，逐片獨立分頁 (By Wafer) 產出可編輯 PowerPoint (.pptx)：
     - template_mode == 'overview' : 製程整合進度總覽 | 四大模組
-    - template_mode == 'history'  : 工程履歷 | 證據、版本與結案追溯（僅列 Defect / SPC OOC Case，不抓 SKIP / Hold 等紀錄）
+    - template_mode == 'history'  : 工程履歷 | 證據、版本與結案追溯（新版雙表格：History & Evidence + 本週曾停機）
     - template_mode == 'both'     : 每片 Wafer 依序產出『製程整合進度總覽』+『工程履歷』
     """
     prs = Presentation()
@@ -10802,6 +11112,7 @@ def generate_wafer_integration_or_history_pptx_bytes(
             canon_wid,
             w_grp,
             w_cases,
+            case_db_map=case_db_map,
         )
         if template_mode in ("overview", "both"):
             _draw_wafer_integration_overview_slide(prs, ctx, upd_date_str, custom_owner=custom_owner)
@@ -10938,9 +11249,9 @@ def show_wafer_integration_history_ppt_dialog(ooc_cases_list, defect_cases_list,
         picked_upd_date = st.date_input("📅 簡報更新日", value=today_d, key="cc_wafer_ppt_upd_dt")
     with c_opt2:
         custom_owner_in = st.text_input(
-            "👤 整合 Owner（留空則自動帶入該 Wafer 負責人）",
-            value="",
-            placeholder="例如：薛漢鼎 / 李明道（留空自動抓取）",
+            "👤 整合 Owner（工程履歷預設固定為 明道）",
+            value="明道",
+            placeholder="明道",
             key="cc_wafer_ppt_owner_in",
         )
 
@@ -11780,10 +12091,17 @@ def render_case_center_fragment(
                 cr_mode_o = str(cr_meta_o.get("mode", ""))
                 cr_name_o = str(cr_meta_o.get("name") or "結案報告").strip()
                 short_cr_o = (cr_name_o[:12] + "..") if len(cr_name_o) > 14 else cr_name_o
-                if cr_mode_o == "url" and cr_meta_o.get("url"):
+                evd_id_o = derive_evd_id_from_issue_id(c_iss, c_mod)
+                evd_badge_o = (
+                    f"<div style='font-weight:800; color:#0b7285; background:#e3fafc; border:1px solid #99e9f2; "
+                    f"border-radius:4px; padding:1px 6px; font-size:11px; display:inline-block; margin-bottom:4px;'>"
+                    f"{html_lib.escape(evd_id_o)}</div><br>"
+                )
+                if cr_mode_o == "url" and str(cr_meta_o.get("url", "")).strip():
                     cr_cell_html = (
+                        f"{evd_badge_o}"
                         f"<a class='cc-no-row-open cc-crpt-dl-btn' href='{html_lib.escape(str(cr_meta_o['url']))}' "
-                        f"target='_blank' title='點擊於新分頁開啟結案報告：{html_lib.escape(cr_name_o)}'>🔗 開啟報告</a>"
+                        f"target='_blank' title='點擊於新分頁開啟結案報告 ({html_lib.escape(evd_id_o)})：{html_lib.escape(cr_name_o)}'>🔗 開啟報告</a>"
                         f"<div style='font-size:10.5px; color:#495057; margin-top:3px; word-break:break-all;'>{html_lib.escape(short_cr_o)}</div>"
                     )
                     cr_td_cls = " class='cc-no-row-open'"
@@ -11791,9 +12109,10 @@ def render_case_center_fragment(
                     crpt_key_ooc = f"cc_hid_crptooc_{o_idx}_{ver_cur}"
                     crpt_lbl_ooc = f"CCCRPTOOC-{o_idx}"
                     cr_cell_html = (
+                        f"{evd_badge_o}"
                         f"<button type='button' class='cc-no-row-open cc-crpt-dl-btn' "
                         f"data-cc-target-key='{crpt_key_ooc}' data-cc-target-lbl='{crpt_lbl_ooc}' "
-                        f"title='點擊下載已上傳結案報告：{html_lib.escape(cr_name_o)}'>📄 下載報告</button>"
+                        f"title='點擊下載已上傳結案報告 ({html_lib.escape(evd_id_o)})：{html_lib.escape(cr_name_o)}'>📄 下載報告</button>"
                         f"<div style='font-size:10.5px; color:#495057; margin-top:3px; word-break:break-all;' title='點擊列可替換結案報告'>{html_lib.escape(short_cr_o)}</div>"
                     )
                     cr_td_cls = ""
@@ -12006,10 +12325,17 @@ def render_case_center_fragment(
                 cr_mode_d = str(cr_meta_d.get("mode", ""))
                 cr_name_d = str(cr_meta_d.get("name") or "結案報告").strip()
                 short_cr_d = (cr_name_d[:12] + "..") if len(cr_name_d) > 14 else cr_name_d
-                if cr_mode_d == "url" and cr_meta_d.get("url"):
+                evd_id_d = derive_evd_id_from_issue_id(c_iss, c_mod)
+                evd_badge_d = (
+                    f"<div style='font-weight:800; color:#0b7285; background:#e3fafc; border:1px solid #99e9f2; "
+                    f"border-radius:4px; padding:1px 6px; font-size:11px; display:inline-block; margin-bottom:4px;'>"
+                    f"{html_lib.escape(evd_id_d)}</div><br>"
+                )
+                if cr_mode_d == "url" and str(cr_meta_d.get("url", "")).strip():
                     cr_cell_html = (
+                        f"{evd_badge_d}"
                         f"<a class='cc-no-row-open cc-crpt-dl-btn' href='{html_lib.escape(str(cr_meta_d['url']))}' "
-                        f"target='_blank' title='點擊於新分頁開啟結案報告：{html_lib.escape(cr_name_d)}'>🔗 開啟報告</a>"
+                        f"target='_blank' title='點擊於新分頁開啟結案報告 ({html_lib.escape(evd_id_d)})：{html_lib.escape(cr_name_d)}'>🔗 開啟報告</a>"
                         f"<div style='font-size:10.5px; color:#495057; margin-top:3px; word-break:break-all;'>{html_lib.escape(short_cr_d)}</div>"
                     )
                     cr_td_cls = " class='cc-no-row-open'"
@@ -12017,9 +12343,10 @@ def render_case_center_fragment(
                     crpt_key_def = f"cc_hid_crptdef_{d_idx}_{ver_cur}"
                     crpt_lbl_def = f"CCCRPTDEF-{d_idx}"
                     cr_cell_html = (
+                        f"{evd_badge_d}"
                         f"<button type='button' class='cc-no-row-open cc-crpt-dl-btn' "
                         f"data-cc-target-key='{crpt_key_def}' data-cc-target-lbl='{crpt_lbl_def}' "
-                        f"title='點擊下載已上傳結案報告：{html_lib.escape(cr_name_d)}'>📄 下載報告</button>"
+                        f"title='點擊下載已上傳結案報告 ({html_lib.escape(evd_id_d)})：{html_lib.escape(cr_name_d)}'>📄 下載報告</button>"
                         f"<div style='font-size:10.5px; color:#495057; margin-top:3px; word-break:break-all;' title='點擊列可替換結案報告'>{html_lib.escape(short_cr_d)}</div>"
                     )
                     cr_td_cls = ""
@@ -16442,6 +16769,7 @@ with all_tabs[6]:
                                 issue_id_s = f"ISS-{mod_abbr}-{seq_tag}"
                                 qc_id_s = f"QC-{mod_abbr}-{seq_tag}"
                                 act_id_s = f"ACT-{mod_abbr}-{seq_tag}"
+                                evd_id_s = f"EVD-{mod_abbr}-{seq_tag}"
 
                                 grp_lbl = str(spc_g_list[r_idx] or "").strip()
                                 val_lbl = str(spc_d_list[r_idx] or "").strip()
@@ -16472,6 +16800,7 @@ with all_tabs[6]:
                                     "issue_id": issue_id_s,
                                     "qc_id": qc_id_s,
                                     "act_id": act_id_s,
+                                    "evd_id": (evd_id_s if has_valid_closure_report(c_cr_meta) else ""),
                                     "Module": attr_mod,
                                     "proc_section": p_sec_s,
                                     "proc_step": p_step_s,
@@ -16521,6 +16850,7 @@ with all_tabs[6]:
                                     issue_id_s = f"ISS-{mod_abbr}-{seq_tag}"
                                     qc_id_s = f"QC-{mod_abbr}-{seq_tag}"
                                     act_id_s = f"ACT-{mod_abbr}-{seq_tag}"
+                                    evd_id_s = f"EVD-{mod_abbr}-{seq_tag}"
 
                                     sub_slot_idx = int(d_entry.get("idx", sub_pos) or sub_pos)
                                     c_db_key = make_abnormal_case_db_key("DEF", wid_s, st_lbl, sub_idx=sub_slot_idx)
@@ -16549,6 +16879,7 @@ with all_tabs[6]:
                                         "issue_id": issue_id_s,
                                         "qc_id": qc_id_s,
                                         "act_id": act_id_s,
+                                        "evd_id": (evd_id_s if has_valid_closure_report(c_cr_meta) else ""),
                                         "Module": attr_mod,
                                         "proc_section": p_sec_s,
                                         "proc_step": p_step_s,
