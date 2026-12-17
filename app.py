@@ -305,10 +305,18 @@ def guess_closure_report_mime(filename):
         return "application/zip"
     return "application/octet-stream"
 
-def make_abnormal_case_db_key(case_kind, wafer_id, step_no):
-    """產生 SPC OOC Case / Defect Case 在雲端 case_center 表中的唯一儲存鍵值"""
-    prefix = "CASE_OOC" if str(case_kind).strip().upper() == "OOC" else "CASE_DEF"
-    return f"{prefix}::{str(wafer_id).strip().upper()}::{clean_step(step_no)}"
+def make_abnormal_case_db_key(case_kind, wafer_id, step_no, sub_idx=1):
+    """產生 SPC OOC Case / Defect Case 在雲端 case_center 表中的唯一儲存鍵值（同站多筆 Defect 第 2 筆起自動附加 ::D2, ::D3）"""
+    kind_u = str(case_kind).strip().upper()
+    prefix = "CASE_OOC" if kind_u == "OOC" else "CASE_DEF"
+    base_key = f"{prefix}::{str(wafer_id).strip().upper()}::{clean_step(step_no)}"
+    try:
+        s_i = int(sub_idx or 1)
+    except Exception:
+        s_i = 1
+    if kind_u != "OOC" and s_i >= 2:
+        return f"{base_key}::D{s_i}"
+    return base_key
 
 def normalize_case_track_status(raw_status):
     s_u = str(raw_status or "").strip().upper()
@@ -2119,28 +2127,194 @@ def enrich_route_df_spc_results(df_in):
             df_out.at[idx, res_col] = computed
     return df_out
 
-def parse_result_image_urls(raw_val):
-    """將母表 Result 欄位解析為乾淨的圖片 URL / Data URL 清單（支援多張圖片以換行或 ' | ' 分隔）"""
+def parse_tagged_result_images(raw_val):
+    """
+    解析母表 Result 欄位圖片（支援單站多筆 Defect 專屬標籤格式 `[D1] https://...`、`[D2] https://...` 及舊版無標籤網址）。
+    回傳 (tagged_map, untagged_list, ordered_pairs)：
+      - tagged_map: {1: [url1, ...], 2: [url3, ...]}
+      - untagged_list: [urlA, ...]
+      - ordered_pairs: [(tag_int_or_None, clean_url), ...]
+    """
     s = str(raw_val or "").strip()
     if not s or s.lower() in ("nan", "none"):
-        return []
-    urls = []
+        return {}, [], []
+    tagged_map = {}
+    untagged_list = []
+    ordered_pairs = []
     for line in re.split(r"[\r\n]+", s):
         for seg in line.split(" | "):
-            u = seg.strip()
+            tok = seg.strip()
+            if not tok:
+                continue
+            tag_idx = None
+            m_tag = re.match(r"^\[\s*D(\d+)\s*\]\s*(.+)$", tok, flags=re.IGNORECASE)
+            if m_tag:
+                try:
+                    tag_idx = int(m_tag.group(1))
+                except Exception:
+                    tag_idx = None
+                u = m_tag.group(2).strip()
+            else:
+                u = tok
             if u.lower().startswith(("http://", "https://", "data:image/")):
-                if u not in urls:
-                    urls.append(u)
+                if tag_idx is not None and tag_idx >= 1:
+                    lst = tagged_map.setdefault(tag_idx, [])
+                    if u not in lst:
+                        lst.append(u)
+                        ordered_pairs.append((tag_idx, u))
+                else:
+                    if u not in untagged_list:
+                        untagged_list.append(u)
+                        ordered_pairs.append((None, u))
+    return tagged_map, untagged_list, ordered_pairs
+
+def parse_result_image_urls(raw_val):
+    """將母表 Result 欄位解析為乾淨的純圖片 URL / Data URL 清單（自動剝除 `[D1]` 等項目歸屬前綴）"""
+    _, _, ordered_pairs = parse_tagged_result_images(raw_val)
+    urls = []
+    for _, u in ordered_pairs:
+        if u not in urls:
+            urls.append(u)
     return urls
 
 def join_result_image_urls(urls_list):
     """將多張圖片網址合併為單一儲存格字串"""
     clean_u = []
     for u in (urls_list or []):
-        us = str(u or "").strip()
+        us = re.sub(r"^\[\s*D\d+\s*\]\s*", "", str(u or "").strip(), flags=re.IGNORECASE).strip()
         if us and us not in clean_u:
             clean_u.append(us)
     return "\n".join(clean_u)
+
+def pack_tagged_result_images(per_defect_urls_list):
+    """
+    將同站各筆 Defect 的圖片清單 `[[d1_u1, d1_u2], [d2_u1, ...]]` 封裝為母表 Result 欄位字串。
+    僅有 1 筆 Defect 時維持無前綴純網址；有 2 筆(含)以上時自動標註 `[D1] url`、`[D2] url` 以嚴格區分照片歸屬。
+    """
+    groups = list(per_defect_urls_list or [])
+    if len(groups) <= 1:
+        return join_result_image_urls(groups[0] if groups else [])
+    lines_out = []
+    for idx_1, g_urls in enumerate(groups, 1):
+        seen_g = []
+        for u in (g_urls or []):
+            us = re.sub(r"^\[\s*D\d+\s*\]\s*", "", str(u or "").strip(), flags=re.IGNORECASE).strip()
+            if us and us not in seen_g:
+                seen_g.append(us)
+                lines_out.append(f"[D{idx_1}] {us}")
+    return "\n".join(lines_out)
+
+def pack_station_defect_descriptions(defect_items):
+    """
+    將同站 1~N 筆 Defect `[{"defect_type": ..., "defect_desc": ...}, ...]` 封裝為母表 `Defect Description` 儲存格文字。
+    - 單筆且未指定 Defect Type：直接儲存純文字描述（與舊版 100% 相容）。
+    - 多筆或有指定 Defect Type：每筆一行 `[1] [Chipping] 切割道裂痕`、`[2] [表面汙染] Chip表面汙染物多`，在 Wafer History 清晰易讀且可精準拆單。
+    """
+    items = list(defect_items or [])
+    if not items:
+        return ""
+    if len(items) == 1:
+        dt0 = re.sub(r"[\[\]\r\n]+", " ", str(items[0].get("defect_type", "")).strip()).strip()
+        dd0 = re.sub(r"[\r\n]+", " ", str(items[0].get("defect_desc", "")).strip()).strip()
+        if not dt0:
+            return dd0
+        return f"[1] [{dt0}] {dd0}".strip()
+
+    lines = []
+    for i_1, it in enumerate(items, 1):
+        dt_s = re.sub(r"[\[\]\r\n]+", " ", str(it.get("defect_type", "")).strip()).strip()
+        dd_s = re.sub(r"[\r\n]+", " ", str(it.get("defect_desc", "")).strip()).strip()
+        if dt_s and dd_s:
+            lines.append(f"[{i_1}] [{dt_s}] {dd_s}")
+        elif dt_s:
+            lines.append(f"[{i_1}] [{dt_s}]")
+        elif dd_s:
+            lines.append(f"[{i_1}] {dd_s}")
+        else:
+            lines.append(f"[{i_1}]")
+    return "\n".join(lines)
+
+def parse_station_defect_entries(raw_def_desc, raw_result_val):
+    """
+    從母表單一站點之 `Defect Description` 與 `Result` 解析出 1~N 筆獨立 Defect 項目：
+    回傳 `[{"idx": 1, "defect_type": "...", "defect_desc": "...", "imgs": [...]}, ...]`
+    """
+    desc_text = str(raw_def_desc or "").strip()
+    if desc_text.lower() in ("nan", "none"):
+        desc_text = ""
+    tagged_map, untagged_list, _ = parse_tagged_result_images(raw_result_val)
+
+    raw_lines = desc_text.splitlines() if desc_text else []
+    header_pat = re.compile(r"^\s*\[(\d+)\](?:\s*\[([^\]]*)\])?\s*(.*)$")
+    has_numbered_lines = any(header_pat.match(ln) for ln in raw_lines)
+
+    entries_by_idx = {}
+    if has_numbered_lines:
+        cur_idx = None
+        for ln in raw_lines:
+            m = header_pat.match(ln)
+            if m:
+                cur_idx = max(1, int(m.group(1)))
+                dt_part = str(m.group(2) or "").strip()
+                dd_part = str(m.group(3) or "").strip()
+                entries_by_idx[cur_idx] = {
+                    "idx": cur_idx,
+                    "defect_type": dt_part,
+                    "defect_desc": dd_part,
+                }
+            elif cur_idx is not None and ln.strip():
+                prev_dd = entries_by_idx[cur_idx]["defect_desc"]
+                entries_by_idx[cur_idx]["defect_desc"] = f"{prev_dd} {ln.strip()}".strip()
+
+        for img_k in tagged_map.keys():
+            if img_k not in entries_by_idx:
+                entries_by_idx[img_k] = {"idx": img_k, "defect_type": "", "defect_desc": ""}
+
+        sorted_keys = sorted(entries_by_idx.keys())
+        out_entries = []
+        for pos_k, k_num in enumerate(sorted_keys):
+            ent = entries_by_idx[k_num]
+            imgs_k = list(tagged_map.get(k_num, []))
+            if pos_k == 0 and untagged_list:
+                for u_un in untagged_list:
+                    if u_un not in imgs_k:
+                        imgs_k.append(u_un)
+            out_entries.append({
+                "idx": k_num,
+                "defect_type": ent["defect_type"],
+                "defect_desc": ent["defect_desc"],
+                "imgs": imgs_k,
+            })
+        return out_entries if out_entries else [{"idx": 1, "defect_type": "", "defect_desc": "", "imgs": []}]
+
+    # 無 [1] / [2] 編號列時：若圖片本身帶有 [D2] 以上標籤，亦自動依圖片標籤拆出對應項目
+    max_img_tag = max(tagged_map.keys()) if tagged_map else 1
+    if max_img_tag >= 2:
+        out_entries = []
+        for k_num in range(1, max_img_tag + 1):
+            imgs_k = list(tagged_map.get(k_num, []))
+            if k_num == 1 and untagged_list:
+                for u_un in untagged_list:
+                    if u_un not in imgs_k:
+                        imgs_k.append(u_un)
+            out_entries.append({
+                "idx": k_num,
+                "defect_type": "",
+                "defect_desc": (desc_text if k_num == 1 else ""),
+                "imgs": imgs_k,
+            })
+        return out_entries
+
+    all_single_imgs = list(tagged_map.get(1, []))
+    for u_un in untagged_list:
+        if u_un not in all_single_imgs:
+            all_single_imgs.append(u_un)
+    return [{
+        "idx": 1,
+        "defect_type": "",
+        "defect_desc": desc_text,
+        "imgs": all_single_imgs,
+    }]
 
 def normalize_df_result_col_for_preview(df_in):
     """供 st.dataframe ImageColumn 預覽使用：若儲存格內含多張圖片網址，表格縮圖欄取第 1 張顯示（詳細檢視區完整呈現所有圖片）"""
@@ -2157,24 +2331,43 @@ def normalize_df_result_col_for_preview(df_in):
     return df_cp
 
 def render_multi_images_gallery_html(raw_val, max_w=160, max_h=115, extra_cls=""):
-    """將單張或多張圖片網址渲染為並排可點擊放大檢視的縮圖庫 HTML"""
-    urls = parse_result_image_urls(raw_val)
-    if not urls:
+    """將單張或多張圖片網址渲染為並排可點擊放大檢視的縮圖庫 HTML（同站多筆 Defect 時自動標示 D1 / D2 歸屬徽章）"""
+    tagged_map, _, ordered_pairs = parse_tagged_result_images(raw_val)
+    if not ordered_pairs:
         return ""
     cls_attr = f" class='{extra_cls}'" if extra_cls else ""
+    show_d_tag = (len(tagged_map) >= 2) or any((k is not None and k >= 2) for k in tagged_map.keys())
+    per_tag_counters = {}
     items = []
-    total_u = len(urls)
-    for idx_u, u in enumerate(urls, 1):
+    total_u = len(ordered_pairs)
+    tag_palette = ["#123552", "#c92a2a", "#0b7285", "#5f3dc4", "#e67700", "#2b8a3e"]
+
+    for idx_u, (tag_k, u) in enumerate(ordered_pairs, 1):
         esc_u = html_lib.escape(u)
-        badge_html = (
-            f"<span style='position:absolute; top:3px; left:4px; background:rgba(0,0,0,0.65); color:#fff; "
-            f"font-size:10.5px; font-weight:bold; padding:1px 5px; border-radius:4px; pointer-events:none;'>"
-            f"{idx_u}/{total_u}</span>"
-            if total_u > 1 else ""
-        )
+        if show_d_tag and tag_k is not None:
+            per_tag_counters[tag_k] = per_tag_counters.get(tag_k, 0) + 1
+            tot_in_tag = len(tagged_map.get(tag_k, []))
+            sub_seq = per_tag_counters[tag_k]
+            lbl_b = f"D{tag_k} ({sub_seq}/{tot_in_tag})" if tot_in_tag > 1 else f"D{tag_k}"
+            bg_b = tag_palette[(tag_k - 1) % len(tag_palette)]
+            badge_html = (
+                f"<span style='position:absolute; top:3px; left:4px; background:{bg_b}; color:#fff; "
+                f"font-size:10.5px; font-weight:bold; padding:1px 6px; border-radius:4px; pointer-events:none; "
+                f"box-shadow:0 1px 3px rgba(0,0,0,0.25);'>{lbl_b}</span>"
+            )
+            title_tip = f"點擊於新分頁放大檢視 Defect #{tag_k} 原圖 ({sub_seq}/{tot_in_tag})"
+        else:
+            badge_html = (
+                f"<span style='position:absolute; top:3px; left:4px; background:rgba(0,0,0,0.65); color:#fff; "
+                f"font-size:10.5px; font-weight:bold; padding:1px 5px; border-radius:4px; pointer-events:none;'>"
+                f"{idx_u}/{total_u}</span>"
+                if total_u > 1 else ""
+            )
+            title_tip = f"點擊於新分頁放大檢視原圖 ({idx_u}/{total_u})"
+
         items.append(
             f"<div style='position:relative; display:inline-block;'>"
-            f"<a{cls_attr} href='{esc_u}' target='_blank' title='點擊於新分頁放大檢視原圖 ({idx_u}/{total_u})'>"
+            f"<a{cls_attr} href='{esc_u}' target='_blank' title='{title_tip}'>"
             f"<img{cls_attr} src='{esc_u}' style='max-width:{max_w}px; max-height:{max_h}px; border-radius:6px; "
             f"border:1px solid #ced4da; box-shadow:0 2px 5px rgba(0,0,0,0.08); cursor:zoom-in; display:block;' />"
             f"</a>{badge_html}</div>"
@@ -2392,6 +2585,211 @@ def render_spc_5pt_expander(spc_group_val, tw_id, ts_no, key_prefix, target_data
         )
     return pt_inputs
 
+def _reset_defect_dialog_state(prefix_str, tw_id, ts_no):
+    """開啟彈出視窗前重設同站多筆 Defect 暫存狀態，確保永遠載入試算表最新內容"""
+    safe_s = clean_step(ts_no)
+    base_p = f"{prefix_str}_mdef_{tw_id}_{safe_s}"
+    st.session_state.pop(f"{base_p}_cnt", None)
+    for idx_cl in range(1, 12):
+        for sub_k in ("dt", "dd", "mode", "files"):
+            st.session_state.pop(f"{base_p}_{sub_k}_{idx_cl}", None)
+
+def _inc_multi_defect_cnt(cnt_key):
+    st.session_state[cnt_key] = min(10, int(st.session_state.get(cnt_key, 1) or 1) + 1)
+
+def _dec_multi_defect_cnt(cnt_key, base_prefix):
+    cur_c = int(st.session_state.get(cnt_key, 1) or 1)
+    if cur_c > 1:
+        for sub_k in ("dt", "dd", "mode", "files"):
+            st.session_state.pop(f"{base_prefix}_{sub_k}_{cur_c}", None)
+        st.session_state[cnt_key] = cur_c - 1
+
+def render_multi_defect_editor_ui(prefix_str, tw_id, safe_s_no, raw_def_desc, raw_result_val, allow_img_mode_choice=True):
+    """
+    同站多筆 Defect 動態清單編輯器：
+    - 支援一鍵『➕ 新增同站 Defect 項目』與『➖ 移除最後一項』（僅局部刷新彈出視窗，不關閉對話框）
+    - 每一筆 Defect 可獨立填寫 Defect Type、異常事實描述，並各自獨立上傳多張專屬照片！
+    """
+    existing_entries = parse_station_defect_entries(raw_def_desc, raw_result_val)
+    base_p = f"{prefix_str}_mdef_{tw_id}_{safe_s_no}"
+    cnt_key = f"{base_p}_cnt"
+    if cnt_key not in st.session_state:
+        st.session_state[cnt_key] = max(1, len(existing_entries))
+
+    cur_cnt = max(1, int(st.session_state.get(cnt_key, 1) or 1))
+
+    hdr_c1, hdr_c2, hdr_c3 = st.columns([2.6, 1.15, 0.95], vertical_alignment="center")
+    with hdr_c1:
+        st.markdown(
+            f"**🧩 同站異常明細清單（目前共 `{cur_cnt}` 項 Defect — Case Center 將自動拆為 `{cur_cnt}` 筆獨立 Issue ID）**"
+        )
+    with hdr_c2:
+        st.button(
+            "➕ 新增同站 Defect",
+            key=f"{base_p}_add_btn",
+            use_container_width=True,
+            on_click=_inc_multi_defect_cnt,
+            args=(cnt_key,),
+        )
+    with hdr_c3:
+        st.button(
+            "➖ 移除末項",
+            key=f"{base_p}_rem_btn",
+            disabled=(cur_cnt <= 1),
+            use_container_width=True,
+            on_click=_dec_multi_defect_cnt,
+            args=(cnt_key, base_p),
+        )
+
+    collected_items = []
+    for idx_1 in range(1, cur_cnt + 1):
+        ex_item = existing_entries[idx_1 - 1] if (idx_1 - 1) < len(existing_entries) else {
+            "idx": idx_1,
+            "defect_type": "",
+            "defect_desc": "",
+            "imgs": [],
+        }
+        ex_imgs_i = list(ex_item.get("imgs") or [])
+        try:
+            card_ctx = st.container(border=True)
+        except TypeError:
+            card_ctx = st.container()
+
+        with card_ctx:
+            f_c1, f_c2 = st.columns([1.05, 1.95])
+            with f_c1:
+                dt_val = st.text_input(
+                    f"🏷️ Defect #{idx_1} 類型 (Defect Type)",
+                    value=str(ex_item.get("defect_type", "")),
+                    placeholder="如：Chipping / 表面汙染 / Scratch...",
+                    key=f"{base_p}_dt_{idx_1}",
+                )
+            with f_c2:
+                dd_val = st.text_input(
+                    f"📝 Defect #{idx_1} 異常事實描述 (Defect Description)",
+                    value=str(ex_item.get("defect_desc", "")),
+                    placeholder="填寫此項缺陷事實描述（自動帶入該筆 Case 與單頁 PPT）...",
+                    key=f"{base_p}_dd_{idx_1}",
+                )
+
+            mode_i = "append" if ex_imgs_i else "overwrite"
+            if ex_imgs_i:
+                st.caption(f"📷 Defect #{idx_1} 目前已綁定 **{len(ex_imgs_i)}** 張專屬照片：")
+                st.markdown(
+                    render_multi_images_gallery_html(join_result_image_urls(ex_imgs_i), max_w=115, max_h=82),
+                    unsafe_allow_html=True,
+                )
+                if allow_img_mode_choice:
+                    m_choice = st.radio(
+                        f"Defect #{idx_1} 照片更新方式",
+                        options=["➕ 附加新照片（保留此項現有照片）", "🔄 覆蓋此項照片（以新上傳取代）", "🗑️ 清空此項所有照片"],
+                        index=0,
+                        horizontal=True,
+                        label_visibility="collapsed",
+                        key=f"{base_p}_mode_{idx_1}",
+                    )
+                    if m_choice.startswith("🔄"):
+                        mode_i = "overwrite"
+                    elif m_choice.startswith("🗑️"):
+                        mode_i = "clear"
+                    else:
+                        mode_i = "append"
+
+            up_files_i = st.file_uploader(
+                f"📷 上傳 Defect #{idx_1} 專屬照片（可按住 Ctrl / Shift 一次複選或拖曳多張圖片）",
+                type=["png", "jpg", "jpeg"],
+                accept_multiple_files=True,
+                disabled=(mode_i == "clear"),
+                key=f"{base_p}_files_{idx_1}",
+            )
+
+            collected_items.append({
+                "idx": idx_1,
+                "defect_type": dt_val.strip(),
+                "defect_desc": dd_val.strip(),
+                "existing_imgs": ex_imgs_i,
+                "img_mode": mode_i,
+                "uploaded_files": up_files_i or [],
+            })
+
+    return collected_items
+
+def prepare_multi_defect_submission(multi_defect_items):
+    """
+    將 `render_multi_defect_editor_ui` 收集之多筆 Defect 轉換為：
+    (packed_def_desc_str, optimistic_tagged_result_str, serializable_bg_plan, has_any_new_uploads)
+    """
+    desc_records = []
+    per_def_opt_urls = []
+    bg_plan = []
+    any_uploads = False
+
+    for item in (multi_defect_items or []):
+        desc_records.append({
+            "defect_type": item.get("defect_type", ""),
+            "defect_desc": item.get("defect_desc", ""),
+        })
+        ex_imgs = list(item.get("existing_imgs") or [])
+        mode_s = str(item.get("img_mode") or "append")
+        up_list = item.get("uploaded_files") or []
+        if not isinstance(up_list, list):
+            up_list = [up_list]
+
+        payloads_i = []
+        opt_durls_i = []
+        if mode_s != "clear":
+            for f_obj in up_list:
+                if f_obj is not None:
+                    rb = f_obj.getvalue()
+                    if rb:
+                        mt = getattr(f_obj, "type", "") or "image/png"
+                        payloads_i.append((rb, mt))
+                        opt_durls_i.append(f"data:{mt};base64,{base64.b64encode(rb).decode('ascii')}")
+
+        if payloads_i:
+            any_uploads = True
+
+        if mode_s == "clear":
+            opt_final_i = []
+        elif opt_durls_i:
+            opt_final_i = (ex_imgs + opt_durls_i) if mode_s == "append" else opt_durls_i
+        else:
+            opt_final_i = ex_imgs
+
+        per_def_opt_urls.append(opt_final_i)
+        bg_plan.append({
+            "existing_imgs": ex_imgs,
+            "img_mode": mode_s,
+            "payloads": payloads_i,
+        })
+
+    packed_desc = pack_station_defect_descriptions(desc_records)
+    packed_opt_res = pack_tagged_result_images(per_def_opt_urls)
+    return packed_desc, packed_opt_res, bg_plan, any_uploads
+
+def resolve_multi_defect_cloud_result_str(bg_plan):
+    """於背景執行緒逐項將新上傳圖片傳至圖床，並組裝出帶 `[D1]` / `[D2]` 標籤之最終雲端 Result 字串"""
+    per_def_cloud_urls = []
+    for slot in (bg_plan or []):
+        mode_s = str(slot.get("img_mode") or "append")
+        keep_http = [
+            re.sub(r"^\[\s*D\d+\s*\]\s*", "", str(u).strip(), flags=re.IGNORECASE).strip()
+            for u in (slot.get("existing_imgs") or [])
+            if re.sub(r"^\[\s*D\d+\s*\]\s*", "", str(u).strip(), flags=re.IGNORECASE).strip().lower().startswith(("http://", "https://"))
+        ]
+        pls = list(slot.get("payloads") or [])
+        if mode_s == "clear":
+            per_def_cloud_urls.append([])
+        elif pls:
+            up_urls = upload_image_bytes_list_to_freeimage(pls)
+            if mode_s == "append":
+                per_def_cloud_urls.append(keep_http + up_urls)
+            else:
+                per_def_cloud_urls.append(up_urls if up_urls else keep_http)
+        else:
+            per_def_cloud_urls.append(keep_http)
+    return pack_tagged_result_images(per_def_cloud_urls)
+
 @make_auto_dismiss_dialog(" ", width="large")
 def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     safe_ts_no = clean_step(ts_no)
@@ -2440,6 +2838,9 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     is_wc_ongoing = is_wafer_check_row(target_row_dict)
     wc_result_ongoing = None
     wc_def_desc_ongoing = ""
+    og_multi_defect_items = None
+    result_images = []
+
     if is_wc_ongoing:
         spc_res_k_og = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
         prev_wc_og = str(target_row_dict.get(spc_res_k_og, "")).strip().upper()
@@ -2447,33 +2848,47 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
         def_desc_k_og = find_defect_desc_col(target_row_dict.keys()) or "Defect Description"
         prev_def_desc_og = str(target_row_dict.get(def_desc_k_og, "")).strip()
 
-        wc_c1, wc_c2 = st.columns([1.0, 1.8])
-        with wc_c1:
-            st.markdown("**🔍 Wafer Check Result** *(預設 Pass)*")
-            wc_result_ongoing = st.radio(
-                "Wafer Check Result",
-                options=["Pass", "Defect"],
-                index=def_wc_idx_og,
-                horizontal=True,
-                label_visibility="collapsed",
-                key=f"og_wc_res_{tw_id}_{safe_ts_no}",
+        st.markdown("**🔍 Wafer Check Result** *(未特別選擇將自動預設為 Pass；若選 Defect 可新增同站多筆異常並分別上傳對應照片)*")
+        wc_result_ongoing = st.radio(
+            "Wafer Check Result",
+            options=["Pass", "Defect"],
+            index=def_wc_idx_og,
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"og_wc_res_{tw_id}_{safe_ts_no}",
+        )
+
+        if wc_result_ongoing == "Defect":
+            og_multi_defect_items = render_multi_defect_editor_ui(
+                "og",
+                tw_id,
+                safe_ts_no,
+                prev_def_desc_og,
+                target_row_dict.get("Result", ""),
+                allow_img_mode_choice=True,
             )
-        with wc_c2:
-            st.markdown("**📝 Defect Description**")
+        else:
+            st.markdown("**📝 檢驗備註 / Defect Description** *(選填)*")
             wc_def_desc_ongoing = st.text_input(
                 "Defect Description",
                 value=prev_def_desc_og,
-                placeholder="若有異常可填寫缺陷描述（自動寫入試算表並帶入 Defect Report）...",
+                placeholder="Pass 站點若有補充說明可填寫於此...",
                 label_visibility="collapsed",
                 key=f"og_def_desc_{tw_id}_{safe_ts_no}",
             )
-
-    result_images = st.file_uploader(
-        "**Result Images (可一次選取或拖曳多張圖片上傳)**",
-        type=["png", "jpg", "jpeg"],
-        accept_multiple_files=True,
-        key=f"img_{tw_id}_{safe_ts_no}",
-    )
+            result_images = st.file_uploader(
+                "**Result Images (可一次選取或拖曳多張圖片上傳)**",
+                type=["png", "jpg", "jpeg"],
+                accept_multiple_files=True,
+                key=f"img_{tw_id}_{safe_ts_no}",
+            )
+    else:
+        result_images = st.file_uploader(
+            "**Result Images (可一次選取或拖曳多張圖片上傳)**",
+            type=["png", "jpg", "jpeg"],
+            accept_multiple_files=True,
+            key=f"img_{tw_id}_{safe_ts_no}",
+        )
     
     st.markdown("---")
     st.markdown("**Wafer Action**")
@@ -2532,6 +2947,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
             "is_wafer_check": is_wc_ongoing,
             "wafer_check_res": wc_result_ongoing,
             "defect_desc": wc_def_desc_ongoing,
+            "multi_defects": og_multi_defect_items,
             "imgs": result_images, 
             "jump_step": jump_target, 
             "comment": comment,
@@ -2678,47 +3094,61 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             key=f"hist_wc_res_{tw_id}_{safe_s_no}",
         )
 
-    def_desc_k_h = find_defect_desc_col(target_row_dict.keys()) or "Defect Description"
-    prev_def_desc_h = str(target_row_dict.get(def_desc_k_h, "")).strip()
-    st.markdown("**📝 Defect Description**")
-    edit_defect_desc = st.text_input(
-        "Update Defect Description:",
-        value=prev_def_desc_h,
-        placeholder="可填寫或事後補登異常缺陷描述（將同步寫入試算表並自動帶入 Defect Report）...",
-        label_visibility="collapsed",
-        key=f"hist_def_desc_{tw_id}_{safe_s_no}",
-    )
-
     spc_group_hist = extract_row_spc_group(target_row_dict)
     spc_5pts_hist = render_spc_5pt_expander(spc_group_hist, tw_id, safe_s_no, "hist_spc", "Update SPC Data:")
 
+    def_desc_k_h = find_defect_desc_col(target_row_dict.keys()) or "Defect Description"
+    prev_def_desc_h = str(target_row_dict.get(def_desc_k_h, "")).strip()
     existing_img_urls = parse_result_image_urls(target_row_dict.get("Result", ""))
-    st.markdown("**Result Images (可一次選取或拖曳多張圖片上傳)**")
-    img_mode = "overwrite"
-    if existing_img_urls:
-        st.caption(f"目前此站點已儲存 **{len(existing_img_urls)}** 張圖片（點擊縮圖可於新分頁放大檢視）：")
-        st.markdown(render_multi_images_gallery_html(target_row_dict.get("Result", ""), max_w=135, max_h=95), unsafe_allow_html=True)
-        img_mode_choice = st.radio(
-            "圖片更新方式：",
-            options=["➕ 附加新圖片（保留現有圖片並新增）", "🔄 覆蓋現有圖片（以新上傳圖片取代）", "🗑️ 清空此站所有圖片"],
-            index=0,
-            horizontal=True,
-            key=f"hist_img_mode_{tw_id}_{safe_s_no}",
-        )
-        if img_mode_choice.startswith("➕"):
-            img_mode = "append"
-        elif img_mode_choice.startswith("🗑️"):
-            img_mode = "clear"
-        else:
-            img_mode = "overwrite"
 
-    result_images = st.file_uploader(
-        "Upload one or multiple images (按住 Ctrl 或 Shift 即可複選多張圖片上傳)",
-        type=["png", "jpg", "jpeg"],
-        accept_multiple_files=True,
-        disabled=(img_mode == "clear"),
-        key=f"hist_img_{tw_id}_{safe_s_no}",
-    )
+    hist_multi_defect_items = None
+    edit_defect_desc = prev_def_desc_h
+    img_mode = "overwrite"
+    result_images = []
+
+    if picked_res_opt == "Defect":
+        hist_multi_defect_items = render_multi_defect_editor_ui(
+            "hist",
+            tw_id,
+            safe_s_no,
+            prev_def_desc_h,
+            target_row_dict.get("Result", ""),
+            allow_img_mode_choice=True,
+        )
+    else:
+        st.markdown("**📝 Defect Description / 檢驗備註**")
+        edit_defect_desc = st.text_input(
+            "Update Defect Description:",
+            value=prev_def_desc_h,
+            placeholder="可填寫檢驗備註；若需登錄同站多筆 Defect 並分別綁定照片，請先將上方判定選為 Defect...",
+            label_visibility="collapsed",
+            key=f"hist_def_desc_{tw_id}_{safe_s_no}",
+        )
+        st.markdown("**Result Images (可一次選取或拖曳多張圖片上傳)**")
+        if existing_img_urls:
+            st.caption(f"目前此站點已儲存 **{len(existing_img_urls)}** 張圖片（點擊縮圖可於新分頁放大檢視）：")
+            st.markdown(render_multi_images_gallery_html(target_row_dict.get("Result", ""), max_w=135, max_h=95), unsafe_allow_html=True)
+            img_mode_choice = st.radio(
+                "圖片更新方式：",
+                options=["➕ 附加新圖片（保留現有圖片並新增）", "🔄 覆蓋現有圖片（以新上傳圖片取代）", "🗑️ 清空此站所有圖片"],
+                index=0,
+                horizontal=True,
+                key=f"hist_img_mode_{tw_id}_{safe_s_no}",
+            )
+            if img_mode_choice.startswith("➕"):
+                img_mode = "append"
+            elif img_mode_choice.startswith("🗑️"):
+                img_mode = "clear"
+            else:
+                img_mode = "overwrite"
+
+        result_images = st.file_uploader(
+            "Upload one or multiple images (按住 Ctrl 或 Shift 即可複選多張圖片上傳)",
+            type=["png", "jpg", "jpeg"],
+            accept_multiple_files=True,
+            disabled=(img_mode == "clear"),
+            key=f"hist_img_{tw_id}_{safe_s_no}",
+        )
     
     st.markdown("---")
     st.markdown("**Status Management (Rework / Undo)**")
@@ -2774,6 +3204,7 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "is_wafer_check": is_wc_hist,
             "manual_check_res": manual_res_choice,
             "defect_desc": edit_defect_desc,
+            "multi_defects": hist_multi_defect_items,
             "imgs": result_images,
             "img_mode": img_mode,
             "existing_imgs": existing_img_urls,
@@ -2822,6 +3253,8 @@ def render_ongoing_table_fragment(wip_data_list):
         picked_wid = str(selected_item['ID (Wafer)']).strip()
 
         st.session_state._pending_sync_history_wid = picked_wid
+        if not st.session_state.ongoing_dialog_open:
+            _reset_defect_dialog_state("og", selected_item['ID (Wafer)'], selected_item['_raw_step'])
         st.session_state.ongoing_dialog_open = True
 
         show_ongoing_action_dialog(
@@ -2874,6 +3307,7 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
             hc1, hc2 = st.columns([4, 1], vertical_alignment="center")
             hc1.markdown(f"<div style='font-size: 20px; font-weight: bold;'>Step {target_step_no} Action History</div>", unsafe_allow_html=True)
             if hc2.button("Edit Data", use_container_width=True, type="secondary", key=f"hist_edit_btn_{search_id}_{target_step_no}"):
+                _reset_defect_dialog_state("hist", search_id, target_step_no)
                 show_history_edit_dialog(search_id, target_step_no, target_row_data)
             
             step_logs = pd.DataFrame()
@@ -7795,9 +8229,12 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
         )
     else:
         cp_s = str(case_item.get("check_point", "")).strip()
+        sub_i = int(case_item.get("sub_defect_idx", 1) or 1)
+        sub_tot = int(case_item.get("sub_defect_total", 1) or 1)
+        sub_part = f" ｜ **同站異常項次：** `第 {sub_i}/{sub_tot} 項`" if sub_tot > 1 else ""
         cp_part = f" ｜ **Check Point：** `{cp_s}`" if cp_s else ""
         dd_part = f"\n\n📝 **Defect Description：** {def_dsc_s}" if def_dsc_s else ""
-        st.warning(f"📍 {proc_meta_line}**檢驗站點：** `{wid_s}` — Step `{step_s}` ({desc_s}){cp_part}{dd_part}")
+        st.warning(f"📍 {proc_meta_line}**檢驗站點：** `{wid_s}` — Step `{step_s}` ({desc_s}){sub_part}{cp_part}{dd_part}")
 
     st.markdown("---")
     status_opts = ["Open", "Ongoing", "Close"]
@@ -8515,21 +8952,27 @@ def generate_defect_report_pptx_bytes(case_item):
     else:
         img_urls = parse_result_image_urls(case_item.get("defect_img_url", ""))
         loaded_imgs = []
-        for iu in img_urls[:3]:
+        for iu in img_urls[:6]:
             prep = _prepare_normalized_ppt_image(iu)
             if prep is not None:
                 loaded_imgs.append(prep)
         if loaded_imgs:
-            pad_emu = int(Inches(0.10))
-            gap_emu = int(Inches(0.12))
+            n_im = len(loaded_imgs)
+            grid_rows = 1 if n_im <= 3 else 2
+            grid_cols = n_im if grid_rows == 1 else ((n_im + 1) // 2)
+
+            pad_emu = int(Inches(0.08 if grid_rows == 2 else 0.10))
+            gap_x_emu = int(Inches(0.10 if grid_rows == 2 else 0.12))
+            gap_y_emu = int(Inches(0.07))
             box_l_emu = int(Inches(box_l))
             box_t_emu = int(Inches(box_t))
             box_w_emu = int(Inches(box_w))
             box_h_emu = int(Inches(box_h))
-            n_im = len(loaded_imgs)
-            avail_w_emu = box_w_emu - 2 * pad_emu - gap_emu * (n_im - 1)
-            slot_w_emu = avail_w_emu / float(n_im)
-            avail_h_emu = float(box_h_emu - 2 * pad_emu)
+
+            avail_w_emu = float(box_w_emu - 2 * pad_emu - gap_x_emu * (grid_cols - 1))
+            slot_w_emu = avail_w_emu / float(grid_cols)
+            avail_h_emu = float(box_h_emu - 2 * pad_emu - gap_y_emu * (grid_rows - 1))
+            slot_h_emu = avail_h_emu / float(grid_rows)
 
             # 先以 100% 原始尺寸嵌入原圖 (不指定 width/height)，再以單一等比例係數於 PPT 內縮放定位並鎖定長寬比
             pic_shapes = []
@@ -8537,11 +8980,9 @@ def generate_defect_report_pptx_bytes(case_item):
                 pic_sh = slide.shapes.add_picture(BytesIO(b_im), 0, 0)
                 orig_w_emu = float(pic_sh.width or Inches(2.0))
                 orig_h_emu = float(pic_sh.height or Inches(1.5))
-                scale_f = min(slot_w_emu / orig_w_emu, avail_h_emu / orig_h_emu)
-                scaled_w = max(1, int(round(orig_w_emu * scale_f)))
-                scaled_h = max(1, int(round(orig_h_emu * scale_f)))
-                pic_sh.width = scaled_w
-                pic_sh.height = scaled_h
+                scale_f = min(slot_w_emu / orig_w_emu, slot_h_emu / orig_h_emu)
+                pic_sh.width = max(1, int(round(orig_w_emu * scale_f)))
+                pic_sh.height = max(1, int(round(orig_h_emu * scale_f)))
                 cNvPicPr = pic_sh._element.xpath(".//p:cNvPicPr")
                 if cNvPicPr:
                     picLocks = cNvPicPr[0].find(qn("a:picLocks"))
@@ -8551,12 +8992,19 @@ def generate_defect_report_pptx_bytes(case_item):
                     picLocks.set("noChangeAspect", "1")
                 pic_shapes.append(pic_sh)
 
-            tot_group_w_emu = sum(p.width for p in pic_shapes) + gap_emu * (n_im - 1)
-            cur_x_emu = int(round(box_l_emu + (box_w_emu - tot_group_w_emu) / 2.0))
-            for pic_sh in pic_shapes:
-                pic_sh.left = cur_x_emu
-                pic_sh.top = int(round(box_t_emu + (box_h_emu - pic_sh.height) / 2.0))
-                cur_x_emu += pic_sh.width + gap_emu
+            rows_of_pics = [pic_shapes[i : i + grid_cols] for i in range(0, len(pic_shapes), grid_cols)]
+            row_max_hs = [max(p.height for p in r_list) for r_list in rows_of_pics]
+            tot_h_emu = sum(row_max_hs) + gap_y_emu * (len(rows_of_pics) - 1)
+            cur_y_emu = int(round(box_t_emu + (box_h_emu - tot_h_emu) / 2.0))
+
+            for r_list, rh_emu in zip(rows_of_pics, row_max_hs):
+                tot_w_emu = sum(p.width for p in r_list) + gap_x_emu * (len(r_list) - 1)
+                cur_x_emu = int(round(box_l_emu + (box_w_emu - tot_w_emu) / 2.0))
+                for pic_sh in r_list:
+                    pic_sh.left = cur_x_emu
+                    pic_sh.top = int(round(cur_y_emu + (rh_emu - pic_sh.height) / 2.0))
+                    cur_x_emu += pic_sh.width + gap_x_emu
+                cur_y_emu += rh_emu + gap_y_emu
             embedded_media_ok = True
 
     if not embedded_media_ok:
@@ -8638,8 +9086,11 @@ def generate_defect_report_pptx_bytes(case_item):
     proc_step_line = f"Step {proc_step}: {proc_desc}" if (proc_step and proc_desc) else (proc_desc or f"Step {proc_step}")
     proc_cell_txt = f"{proc_sec}\n{proc_step_line}".strip() if proc_sec else proc_step_line
 
+    dtype_fallback_s = str(case_item.get("Defect Type", "")).strip()
     if defect_desc:
         abn_fact_txt, abn_fact_col = defect_desc, DARK_TXT
+    elif case_kind == "DEF" and dtype_fallback_s and dtype_fallback_s != "待分類":
+        abn_fact_txt, abn_fact_col = dtype_fallback_s, DARK_TXT
     elif case_kind == "OOC":
         g_s = str(case_item.get("spc_group", "")).strip()
         v_s = str(case_item.get("spc_val", "")).strip()
@@ -9640,10 +10091,22 @@ def render_case_center_fragment(
                 wid_cell_html = (
                     f"<div style='font-size:13px; font-weight:700; color:#212529;'>{html_lib.escape(c_wid)}</div>"
                 )
-                det_sub_html = (
-                    f"<div style='font-size:11px; color:#868e96; margin-top:3px;'>檢驗: S{html_lib.escape(c_step)} {html_lib.escape(c_desc)}</div>"
-                    if str(c_pstep) != str(c_step) else ""
+                sub_i_d = int(dc.get("sub_defect_idx", 1) or 1)
+                sub_tot_d = int(dc.get("sub_defect_total", 1) or 1)
+                sub_badge_html = (
+                    f" <span style='background:#edf2ff; color:#364fc7; border:1px solid #bac8ff; border-radius:4px; "
+                    f"padding:0px 5px; font-size:10.5px; font-weight:700;'>同站 {sub_i_d}/{sub_tot_d}</span>"
+                    if sub_tot_d > 1 else ""
                 )
+                if str(c_pstep) != str(c_step):
+                    det_sub_html = (
+                        f"<div style='font-size:11px; color:#868e96; margin-top:3px;'>"
+                        f"檢驗: S{html_lib.escape(c_step)} {html_lib.escape(c_desc)}{sub_badge_html}</div>"
+                    )
+                elif sub_tot_d > 1:
+                    det_sub_html = f"<div style='margin-top:3px;'>{sub_badge_html}</div>"
+                else:
+                    det_sub_html = ""
                 pstep_cell_html = (
                     f"<div style='font-weight:700; color:#212529; font-size:13px;'>Step {html_lib.escape(c_pstep)}</div>"
                     f"<div style='font-size:12px; color:#495057;'>{html_lib.escape(c_pdesc)}</div>"
@@ -11416,26 +11879,43 @@ with all_tabs[0]:
         enc_w_id = requests.utils.quote(str(pa["w_id"]))
         enc_s_no = requests.utils.quote(gas_safe_step(pa["s_no"]))
 
-        uploaded_files_og = pa.get("imgs") or []
-        if not isinstance(uploaded_files_og, list):
-            uploaded_files_og = [uploaded_files_og]
+        multi_defs_og = pa.get("multi_defects")
+        mdef_bg_plan_og = None
         img_payloads_og = []
-        opt_data_urls_og = []
-        for f_up in uploaded_files_og:
-            if f_up is not None:
-                rb = f_up.getvalue()
-                if rb:
-                    m_t = getattr(f_up, "type", "") or "image/png"
-                    img_payloads_og.append((rb, m_t))
-                    opt_data_urls_og.append(f"data:{m_t};base64,{base64.b64encode(rb).decode('ascii')}")
         existing_og_imgs = parse_result_image_urls(pa["orig_row"].get("Result", ""))
-        if opt_data_urls_og:
-            local_col_updates["Result"] = join_result_image_urls(existing_og_imgs + opt_data_urls_og)
+        orig_res_cell_og = str(pa["orig_row"].get("Result", "")).strip()
+
+        if multi_defs_og and str(pa.get("wafer_check_res") or "").strip().upper() == "DEFECT":
+            packed_dd_og, opt_res_og, mdef_bg_plan_og, mdef_has_uploads_og = prepare_multi_defect_submission(multi_defs_og)
+            eff_def_desc_og = packed_dd_og
+            if opt_res_og != orig_res_cell_og:
+                local_col_updates["Result"] = opt_res_og
+                if not mdef_has_uploads_og:
+                    safe_res_og = opt_res_og if opt_res_og != "" else " "
+                    urls_to_send.append(
+                        f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value={requests.utils.quote(safe_res_og)}"
+                    )
+                    mdef_bg_plan_og = None
+        else:
+            eff_def_desc_og = pa.get("defect_desc", "")
+            uploaded_files_og = pa.get("imgs") or []
+            if not isinstance(uploaded_files_og, list):
+                uploaded_files_og = [uploaded_files_og]
+            opt_data_urls_og = []
+            for f_up in uploaded_files_og:
+                if f_up is not None:
+                    rb = f_up.getvalue()
+                    if rb:
+                        m_t = getattr(f_up, "type", "") or "image/png"
+                        img_payloads_og.append((rb, m_t))
+                        opt_data_urls_og.append(f"data:{m_t};base64,{base64.b64encode(rb).decode('ascii')}")
+            if opt_data_urls_og:
+                local_col_updates["Result"] = join_result_image_urls(existing_og_imgs + opt_data_urls_og)
 
         fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"]}
         if pa.get("is_wafer_check"):
             dd_col_og = find_defect_desc_col(pa["orig_row"].keys()) or "Defect Description"
-            fields[dd_col_og] = pa.get("defect_desc", "")
+            fields[dd_col_og] = eff_def_desc_og
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
@@ -11586,17 +12066,25 @@ with all_tabs[0]:
             spc_val=new_spc_val,
         )
 
-        if urls_to_send or img_payloads_og or spc_payload_og is not None:
+        if urls_to_send or img_payloads_og or mdef_bg_plan_og is not None or spc_payload_og is not None:
             def _bg_ongoing_job(
                 u_list=list(urls_to_send),
                 img_pls=list(img_payloads_og),
+                mdef_plan=mdef_bg_plan_og,
                 ex_imgs=list(existing_og_imgs),
                 ew=enc_w_id,
                 es=enc_s_no,
                 spc_pl=spc_payload_og,
             ):
                 final_urls = list(u_list)
-                if img_pls:
+                if mdef_plan is not None:
+                    merged_tagged = resolve_multi_defect_cloud_result_str(mdef_plan)
+                    safe_m_res = merged_tagged if merged_tagged != "" else " "
+                    final_urls.insert(
+                        0,
+                        f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(safe_m_res)}",
+                    )
+                elif img_pls:
                     new_cloud_urls = upload_image_bytes_list_to_freeimage(img_pls)
                     if new_cloud_urls:
                         keep_http = [u for u in ex_imgs if u.lower().startswith(("http://", "https://"))]
@@ -11765,31 +12253,47 @@ with all_tabs[1]:
         enc_w_id = requests.utils.quote(str(pa["w_id"]))
         enc_s_no = requests.utils.quote(gas_safe_step(pa["s_no"]))
 
+        multi_defs_h = pa.get("multi_defects")
+        mdef_bg_plan_h = None
         img_mode_h = str(pa.get("img_mode") or "overwrite")
         existing_h_imgs = list(pa.get("existing_imgs") or [])
-        uploaded_files_h = pa.get("imgs") or []
-        if not isinstance(uploaded_files_h, list):
-            uploaded_files_h = [uploaded_files_h]
-
         img_payloads_h = []
-        opt_data_urls_h = []
-        if img_mode_h != "clear":
-            for f_up in uploaded_files_h:
-                if f_up is not None:
-                    rb = f_up.getvalue()
-                    if rb:
-                        m_t = getattr(f_up, "type", "") or "image/png"
-                        img_payloads_h.append((rb, m_t))
-                        opt_data_urls_h.append(f"data:{m_t};base64,{base64.b64encode(rb).decode('ascii')}")
+        orig_res_cell_h = str(pa["orig_row"].get("Result", "")).strip()
 
-        if img_mode_h == "clear" and existing_h_imgs:
-            local_col_updates["Result"] = ""
-            urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value=%20")
-        elif opt_data_urls_h:
-            if img_mode_h == "append":
-                local_col_updates["Result"] = join_result_image_urls(existing_h_imgs + opt_data_urls_h)
-            else:
-                local_col_updates["Result"] = join_result_image_urls(opt_data_urls_h)
+        if multi_defs_h and pa.get("manual_check_res") == "Defect":
+            packed_dd_h, opt_res_h, mdef_bg_plan_h, mdef_has_uploads_h = prepare_multi_defect_submission(multi_defs_h)
+            eff_def_desc_h = packed_dd_h
+            if opt_res_h != orig_res_cell_h:
+                local_col_updates["Result"] = opt_res_h
+                if not mdef_has_uploads_h:
+                    safe_res_h = opt_res_h if opt_res_h != "" else " "
+                    urls_to_send.append(
+                        f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value={requests.utils.quote(safe_res_h)}"
+                    )
+                    mdef_bg_plan_h = None
+        else:
+            eff_def_desc_h = pa.get("defect_desc", "")
+            uploaded_files_h = pa.get("imgs") or []
+            if not isinstance(uploaded_files_h, list):
+                uploaded_files_h = [uploaded_files_h]
+            opt_data_urls_h = []
+            if img_mode_h != "clear":
+                for f_up in uploaded_files_h:
+                    if f_up is not None:
+                        rb = f_up.getvalue()
+                        if rb:
+                            m_t = getattr(f_up, "type", "") or "image/png"
+                            img_payloads_h.append((rb, m_t))
+                            opt_data_urls_h.append(f"data:{m_t};base64,{base64.b64encode(rb).decode('ascii')}")
+
+            if img_mode_h == "clear" and existing_h_imgs:
+                local_col_updates["Result"] = ""
+                urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=Result&new_value=%20")
+            elif opt_data_urls_h:
+                if img_mode_h == "append":
+                    local_col_updates["Result"] = join_result_image_urls(existing_h_imgs + opt_data_urls_h)
+                else:
+                    local_col_updates["Result"] = join_result_image_urls(opt_data_urls_h)
 
         tw_tz_h = datetime.timezone(datetime.timedelta(hours=8))
         now_h_str = datetime.datetime.now(tw_tz_h).strftime("%Y-%m-%d %H:%M:%S")
@@ -11881,7 +12385,7 @@ with all_tabs[1]:
             "Recipe": pa["recipe"],
             "Check point": pa["cp"],
             "Check out Time": pa.get("fco", ""),
-            dd_col_h: pa.get("defect_desc", ""),
+            dd_col_h: eff_def_desc_h,
         }
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
@@ -11891,7 +12395,7 @@ with all_tabs[1]:
                 safe_val = new_v_str if new_v_str != "" else " "
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(f_name)}&new_value={requests.utils.quote(safe_val)}")
 
-        if urls_to_send or img_payloads_h or spc_payload_hist is not None:
+        if urls_to_send or img_payloads_h or mdef_bg_plan_h is not None or spc_payload_hist is not None:
             if local_col_updates:
                 _apply_optimistic_route_and_log_patch(
                     w_id=pa["w_id"],
@@ -11902,6 +12406,7 @@ with all_tabs[1]:
             def _bg_hist_edit_job(
                 u_list=list(urls_to_send),
                 img_pls=list(img_payloads_h),
+                mdef_plan=mdef_bg_plan_h,
                 mode_img=img_mode_h,
                 ex_imgs=list(existing_h_imgs),
                 ew=enc_w_id,
@@ -11909,7 +12414,14 @@ with all_tabs[1]:
                 spc_pl=spc_payload_hist,
             ):
                 final_urls = list(u_list)
-                if img_pls:
+                if mdef_plan is not None:
+                    merged_tagged_h = resolve_multi_defect_cloud_result_str(mdef_plan)
+                    safe_m_res_h = merged_tagged_h if merged_tagged_h != "" else " "
+                    final_urls.insert(
+                        0,
+                        f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(safe_m_res_h)}",
+                    )
+                elif img_pls:
                     new_cloud_urls = upload_image_bytes_list_to_freeimage(img_pls)
                     if new_cloud_urls:
                         if mode_img == "append":
@@ -13934,16 +14446,10 @@ with all_tabs[6]:
                         eff_res_u = auto_ev.upper() if auto_ev else saved_res_u
 
                         if eff_res_u in ("OOC", "DEFECT"):
-                            wafer_issue_seq += 1
                             attr_mod, attr_tid, attr_tname, p_sec_s, p_step_s, p_desc_s = _resolve_case_module_and_tool(
                                 idxs, pos_i, is_15_flag=is_15_eff_w
                             )
                             mod_abbr = map_module_to_issue_code(attr_mod)
-                            seq_tag = f"{wafer_issue_seq:02d}"
-                            issue_id_s = f"ISS-{mod_abbr}-{seq_tag}"
-                            qc_id_s = f"QC-{mod_abbr}-{seq_tag}"
-                            act_id_s = f"ACT-{mod_abbr}-{seq_tag}"
-
                             st_lbl = clean_step(s_list_cc[r_idx])
                             desc_lbl = str(d_list_cc[r_idx] or "").strip()
                             det_owner_s = str(own_list_cc[r_idx] or "").strip()
@@ -13962,6 +14468,12 @@ with all_tabs[6]:
                             def_desc_val = str(def_desc_list[r_idx] or "").strip()
 
                             if eff_res_u == "OOC":
+                                wafer_issue_seq += 1
+                                seq_tag = f"{wafer_issue_seq:02d}"
+                                issue_id_s = f"ISS-{mod_abbr}-{seq_tag}"
+                                qc_id_s = f"QC-{mod_abbr}-{seq_tag}"
+                                act_id_s = f"ACT-{mod_abbr}-{seq_tag}"
+
                                 grp_lbl = str(spc_g_list[r_idx] or "").strip()
                                 val_lbl = str(spc_d_list[r_idx] or "").strip()
                                 c_db_key = make_abnormal_case_db_key("OOC", wid_s, st_lbl)
@@ -14021,46 +14533,62 @@ with all_tabs[6]:
                             else:
                                 cp_raw_s = re.sub(r"\s+", " ", str(cp_list_cc[r_idx] or "").strip())
                                 img_raw_s = str(res_img_list[r_idx] or "").strip()
-                                c_db_key = make_abnormal_case_db_key("DEF", wid_s, st_lbl)
-                                saved_abn = abnormal_case_db_map.get(c_db_key, {})
-                                c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
-                                c_dtype = str(saved_abn.get("defect_type", "")).strip() or cp_raw_s or "待分類"
-                                c_fb = str(saved_abn.get("feedback", "")).strip()
-                                c_cr_meta = dict(saved_abn.get("closure_meta") or {})
+                                station_def_entries = parse_station_defect_entries(def_desc_val, img_raw_s)
+                                total_sub_defs = len(station_def_entries)
 
-                                defect_cases_list.append({
-                                    "case_kind": "DEF",
-                                    "db_key": c_db_key,
-                                    "issue_id": issue_id_s,
-                                    "qc_id": qc_id_s,
-                                    "act_id": act_id_s,
-                                    "Module": attr_mod,
-                                    "proc_section": p_sec_s,
-                                    "proc_step": p_step_s,
-                                    "proc_step_desc": p_desc_s,
-                                    "Tool ID": attr_tid,
-                                    "Tool Name": attr_tname,
-                                    "Status": c_status,
-                                    "Defect Type": c_dtype,
-                                    "wafer_id": wid_s,
-                                    "step": st_lbl,
-                                    "step_desc": desc_lbl,
-                                    "check_point": cp_raw_s,
-                                    "detect_owner": det_owner_s,
-                                    "detect_time_raw": raw_fco_t,
-                                    "reentry_time_raw": reentry_fco_t,
-                                    "next_stage_owner": nxt_stage_owner_s,
-                                    "defect_desc": def_desc_val,
-                                    "defect_img_url": img_raw_s,
-                                    "closure_meta": c_cr_meta,
-                                    "_raw_feedback": c_fb,
-                                })
+                                for sub_pos, d_entry in enumerate(station_def_entries, 1):
+                                    wafer_issue_seq += 1
+                                    seq_tag = f"{wafer_issue_seq:02d}"
+                                    issue_id_s = f"ISS-{mod_abbr}-{seq_tag}"
+                                    qc_id_s = f"QC-{mod_abbr}-{seq_tag}"
+                                    act_id_s = f"ACT-{mod_abbr}-{seq_tag}"
 
-                                if attr_mod in module_defect_counts:
-                                    tag_d = f"[{issue_id_s}] {wid_s} S{st_lbl} ({c_status}) {c_dtype}"
-                                    module_defect_details[attr_mod].append(tag_d)
-                                    if c_status != "Close":
-                                        module_defect_counts[attr_mod] += 1
+                                    sub_slot_idx = int(d_entry.get("idx", sub_pos) or sub_pos)
+                                    c_db_key = make_abnormal_case_db_key("DEF", wid_s, st_lbl, sub_idx=sub_slot_idx)
+                                    saved_abn = abnormal_case_db_map.get(c_db_key, {})
+                                    c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
+                                    entry_dt_s = str(d_entry.get("defect_type", "")).strip()
+                                    c_dtype = str(saved_abn.get("defect_type", "")).strip() or entry_dt_s or cp_raw_s or "待分類"
+                                    c_fb = str(saved_abn.get("feedback", "")).strip()
+                                    c_cr_meta = dict(saved_abn.get("closure_meta") or {})
+                                    entry_dd_s = str(d_entry.get("defect_desc", "")).strip()
+                                    entry_img_str = join_result_image_urls(d_entry.get("imgs") or [])
+
+                                    defect_cases_list.append({
+                                        "case_kind": "DEF",
+                                        "db_key": c_db_key,
+                                        "sub_defect_idx": sub_pos,
+                                        "sub_defect_total": total_sub_defs,
+                                        "issue_id": issue_id_s,
+                                        "qc_id": qc_id_s,
+                                        "act_id": act_id_s,
+                                        "Module": attr_mod,
+                                        "proc_section": p_sec_s,
+                                        "proc_step": p_step_s,
+                                        "proc_step_desc": p_desc_s,
+                                        "Tool ID": attr_tid,
+                                        "Tool Name": attr_tname,
+                                        "Status": c_status,
+                                        "Defect Type": c_dtype,
+                                        "wafer_id": wid_s,
+                                        "step": st_lbl,
+                                        "step_desc": desc_lbl,
+                                        "check_point": cp_raw_s,
+                                        "detect_owner": det_owner_s,
+                                        "detect_time_raw": raw_fco_t,
+                                        "reentry_time_raw": reentry_fco_t,
+                                        "next_stage_owner": nxt_stage_owner_s,
+                                        "defect_desc": entry_dd_s,
+                                        "defect_img_url": entry_img_str,
+                                        "closure_meta": c_cr_meta,
+                                        "_raw_feedback": c_fb,
+                                    })
+
+                                    if attr_mod in module_defect_counts:
+                                        tag_d = f"[{issue_id_s}] {wid_s} S{st_lbl} ({c_status}) {c_dtype}"
+                                        module_defect_details[attr_mod].append(tag_d)
+                                        if c_status != "Close":
+                                            module_defect_counts[attr_mod] += 1
 
                     if any(f_list_cc[i] == "SCRP" for i in idxs):
                         continue
