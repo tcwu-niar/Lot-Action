@@ -7,6 +7,7 @@ import time
 import re
 import base64
 import json
+import zlib
 import threading
 import concurrent.futures
 import html as html_lib
@@ -240,10 +241,69 @@ def map_module_to_issue_code(mod_val):
         return "PK"
     return m_u or "ME"
 
+CLOSURE_REPORT_CHUNK_SIZE = 36000
+
 def is_abnormal_case_db_key(raw_tid):
-    """判斷 case_center 儲存鍵值是否為 SPC OOC Case 或 Defect Case 追蹤紀錄"""
+    """判斷 case_center 儲存鍵值是否為 SPC OOC Case / Defect Case 或其結案報告分段儲存列"""
     s = str(raw_tid or "").strip().upper()
     return s.startswith("CASE_OOC::") or s.startswith("CASE_DEF::")
+
+def is_closure_report_chunk_db_key(raw_tid):
+    """判斷是否為結案報告壓縮分段儲存鍵值 (例如 CASE_DEF::LOT9-06H1::74::CRPT::0)"""
+    s = str(raw_tid or "").strip().upper()
+    return is_abnormal_case_db_key(s) and "::CRPT::" in s
+
+def parse_closure_report_chunk_key(raw_tid):
+    """回傳 (parent_db_key, chunk_idx)；若非分段鍵值則回傳 (None, None)"""
+    s = str(raw_tid or "").strip().upper()
+    if not is_closure_report_chunk_db_key(s):
+        return None, None
+    base_k, idx_s = s.rsplit("::CRPT::", 1)
+    try:
+        return base_k, int(idx_s)
+    except Exception:
+        return None, None
+
+def encode_file_bytes_to_crpt_chunks(file_bytes):
+    """將上傳之結案報告二進位檔以 zlib 壓縮並轉為安全長度 Base64 分段清單，突破單一儲存格 5 萬字元限制"""
+    if not file_bytes:
+        return []
+    comp = zlib.compress(file_bytes, level=6)
+    b64_all = base64.b64encode(comp).decode("ascii")
+    return [
+        b64_all[i : i + CLOSURE_REPORT_CHUNK_SIZE]
+        for i in range(0, len(b64_all), CLOSURE_REPORT_CHUNK_SIZE)
+    ]
+
+def decode_crpt_chunks_to_file_bytes(chunks_list):
+    """將雲端分段 Base64 字串組回並解壓縮還原原始結案報告二進位檔"""
+    if not chunks_list:
+        return b""
+    b64_joined = "".join(str(x or "").strip() for x in chunks_list)
+    if not b64_joined:
+        return b""
+    raw_comp = base64.b64decode(b64_joined)
+    return zlib.decompress(raw_comp)
+
+def guess_closure_report_mime(filename):
+    fn = str(filename or "").strip().lower()
+    if fn.endswith(".pptx"):
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    if fn.endswith(".ppt"):
+        return "application/vnd.ms-powerpoint"
+    if fn.endswith(".pdf"):
+        return "application/pdf"
+    if fn.endswith(".docx"):
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if fn.endswith(".xlsx"):
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    if fn.endswith(".png"):
+        return "image/png"
+    if fn.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if fn.endswith(".zip"):
+        return "application/zip"
+    return "application/octet-stream"
 
 def make_abnormal_case_db_key(case_kind, wafer_id, step_no):
     """產生 SPC OOC Case / Defect Case 在雲端 case_center 表中的唯一儲存鍵值"""
@@ -258,8 +318,8 @@ def normalize_case_track_status(raw_status):
         return "Close"
     return "Open"
 
-def pack_abnormal_case_record(case_status, feedback_text, defect_type=""):
-    """將 Case Status (Open/Ongoing/Close)、Defect Type 與 Feedback 圖文一併封裝入紀錄欄位，免改 GAS 即可永久保存"""
+def pack_abnormal_case_record(case_status, feedback_text, defect_type="", closure_meta=None):
+    """將 Case Status、Defect Type、結案報告 Metadata 與 Feedback 圖文封裝入紀錄欄位，免改 GAS 即可永久保存"""
     st_clean = normalize_case_track_status(case_status)
     dt_clean = re.sub(r"[\[\]\r\n]", " ", str(defect_type or "").strip()).strip()
     fb_clean = str(feedback_text or "")
@@ -272,19 +332,30 @@ def pack_abnormal_case_record(case_status, feedback_text, defect_type=""):
         if m2:
             fb_clean = fb_clean[m2.end():]
             continue
+        m3 = re.match(r"^\s*\[CRMETA:[^\]]*\]\s*", fb_clean, flags=re.IGNORECASE)
+        if m3:
+            fb_clean = fb_clean[m3.end():]
+            continue
         break
     fb_clean = fb_clean.strip()
-    hdr = f"[CSTATE:{st_clean}]" + (f"[DTYPE:{dt_clean}]" if dt_clean else "")
+    cr_tag = ""
+    if isinstance(closure_meta, dict) and closure_meta.get("mode"):
+        meta_b64 = base64.b64encode(
+            json.dumps(closure_meta, ensure_ascii=False).encode("utf-8")
+        ).decode("ascii")
+        cr_tag = f"[CRMETA:{meta_b64}]"
+    hdr = f"[CSTATE:{st_clean}]" + (f"[DTYPE:{dt_clean}]" if dt_clean else "") + cr_tag
     return f"{hdr}\n{fb_clean}" if fb_clean else hdr
 
-def unpack_abnormal_case_record(raw_record, explicit_status="", explicit_others=""):
-    """從雲端紀錄解析 Case Status (Open/Ongoing/Close)、Defect Type 與乾淨的 Feedback 文字/貼圖"""
+def unpack_abnormal_case_record_full(raw_record, explicit_status="", explicit_others=""):
+    """從雲端紀錄解析 (Case Status, Defect Type, Feedback 文字, 結案報告 Metadata dict)"""
     rec = str(raw_record or "")
     c_status = ""
     exp_u = str(explicit_status or "").strip().upper()
     if exp_u in ("OPEN", "ONGOING", "CLOSE", "CLOSED"):
         c_status = normalize_case_track_status(exp_u)
     d_type = str(explicit_others or "").strip()
+    cr_meta = {}
 
     while True:
         m_st = re.match(r"^\s*\[CSTATE:([^\]]*)\]\s*", rec, flags=re.IGNORECASE)
@@ -299,11 +370,27 @@ def unpack_abnormal_case_record(raw_record, explicit_status="", explicit_others=
                 d_type = m_dt.group(1).strip()
             rec = rec[m_dt.end():]
             continue
+        m_cr = re.match(r"^\s*\[CRMETA:([^\]]*)\]\s*", rec, flags=re.IGNORECASE)
+        if m_cr:
+            b64_s = m_cr.group(1).strip()
+            try:
+                parsed_m = json.loads(base64.b64decode(b64_s).decode("utf-8"))
+                if isinstance(parsed_m, dict):
+                    cr_meta = parsed_m
+            except Exception:
+                pass
+            rec = rec[m_cr.end():]
+            continue
         break
 
     if not c_status:
         c_status = "Open"
-    return c_status, d_type, rec.strip()
+    return c_status, d_type, rec.strip(), cr_meta
+
+def unpack_abnormal_case_record(raw_record, explicit_status="", explicit_others=""):
+    """向下相容介面：回傳 (Case Status, Defect Type, Feedback 文字)"""
+    c_st, d_tp, fb_s, _ = unpack_abnormal_case_record_full(raw_record, explicit_status, explicit_others)
+    return c_st, d_tp, fb_s
 
 def get_case_tool_db_key(tid, tname=""):
     """為共用機台編號之雙腔體設備 (如 SE-003 Sputter-Ti/Al 與 Sputter-Cu) 產生獨立雲端儲存鍵值，免改 GAS 即可分開紀錄"""
@@ -622,7 +709,7 @@ components.html(
             }
             pWin.__ccRowClickHandler = function(e) {
                 if (!e || !e.target || !e.target.closest) return;
-                const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl]');
+                const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl]');
                 if (rptBtn) {
                     e.preventDefault();
                     e.stopPropagation();
@@ -2114,7 +2201,8 @@ def upload_image_bytes_list_to_freeimage(img_payloads):
                 timeout=25,
             )
             if res_img.status_code == 200:
-                url_got = res_img.json().get("image", {}).get("url", "")
+                img_j = res_img.json().get("image", {})
+                url_got = (img_j.get("image", {}) if isinstance(img_j.get("image"), dict) else {}).get("url") or img_j.get("url", "")
         except Exception:
             url_got = ""
         if url_got:
@@ -8061,7 +8149,54 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
         height=245,
     )
 
-    if st.button("💾 儲存 Case 狀態與 Feedback 至雲端 (Save to Cloud)", type="primary", use_container_width=True):
+    st.markdown("---")
+    st.markdown("**📎 結案報告 (Closure Report — 可直接上傳檔案或貼上雲端報告連結)**")
+    existing_cr_meta = dict(curr_saved_info.get("closure_meta") or case_item.get("closure_meta") or {})
+    has_existing_cr = bool(existing_cr_meta.get("mode"))
+    remove_existing_cr = False
+    if has_existing_cr:
+        cr_disp_name = str(existing_cr_meta.get("name") or "已上傳結案報告").strip()
+        cr_mode_now = str(existing_cr_meta.get("mode", ""))
+        cr_col_info, cr_col_act = st.columns([2.6, 1.1], vertical_alignment="center")
+        with cr_col_info:
+            if cr_mode_now == "url" and existing_cr_meta.get("url"):
+                st.success(f"📄 目前已綁定結案報告：**[{cr_disp_name}]({existing_cr_meta['url']})**")
+            else:
+                sz_kb = round(int(existing_cr_meta.get("size", 0) or 0) / 1024.0, 1)
+                sz_part = f" ({sz_kb} KB)" if sz_kb > 0 else ""
+                st.success(f"📄 目前已上傳結案報告：**`{cr_disp_name}`**{sz_part}")
+        with cr_col_act:
+            remove_existing_cr = st.checkbox("🗑️ 移除現有結案報告", value=False, key=f"abn_cr_rm_{db_key}")
+
+    cr_up_c1, cr_up_c2 = st.columns([1.45, 1.35])
+    with cr_up_c1:
+        uploaded_cr_file = st.file_uploader(
+            "上傳結案報告檔案 (支援 PPTX / PDF / DOCX / XLSX / 圖片 / ZIP)",
+            type=["pptx", "ppt", "pdf", "docx", "xlsx", "png", "jpg", "jpeg", "zip"],
+            accept_multiple_files=False,
+            key=f"abn_cr_file_{db_key}",
+        )
+    with cr_up_c2:
+        default_cr_url = str(existing_cr_meta.get("url", "")) if existing_cr_meta.get("mode") == "url" else ""
+        input_cr_url = st.text_input(
+            "或貼上雲端結案報告連結 (Google Drive / SharePoint / OneDrive URL)",
+            value=default_cr_url,
+            placeholder="https://...",
+            key=f"abn_cr_url_{db_key}",
+        )
+
+    if st.button("💾 儲存 Case 狀態、Feedback 與結案報告至雲端 (Save to Cloud)", type="primary", use_container_width=True):
+        cr_file_payload = None
+        if uploaded_cr_file is not None:
+            raw_cr_b = uploaded_cr_file.getvalue()
+            if raw_cr_b:
+                cr_fname = str(getattr(uploaded_cr_file, "name", "") or "Closure_Report.pptx").strip()
+                cr_mime = str(getattr(uploaded_cr_file, "type", "") or "").strip() or guess_closure_report_mime(cr_fname)
+                cr_file_payload = {
+                    "name": cr_fname,
+                    "mime": cr_mime,
+                    "bytes": raw_cr_b,
+                }
         st.session_state.case_notepad_open = False
         st.session_state.abnormal_case_save_action = {
             "case_kind": case_kind,
@@ -8074,14 +8209,32 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
             "status": picked_status,
             "defect_type": picked_dtype.strip() if case_kind == "DEF" else "",
             "feedback": fb_input.strip(),
+            "existing_cr_meta": existing_cr_meta,
+            "remove_cr": bool(remove_existing_cr),
+            "cr_file_payload": cr_file_payload,
+            "cr_url_input": input_cr_url.strip(),
         }
-        for k_cl in (fb_key, f"abn_st_sel_{db_key}", f"abn_dtype_in_{db_key}"):
+        for k_cl in (
+            fb_key,
+            f"abn_st_sel_{db_key}",
+            f"abn_dtype_in_{db_key}",
+            f"abn_cr_rm_{db_key}",
+            f"abn_cr_file_{db_key}",
+            f"abn_cr_url_{db_key}",
+        ):
             st.session_state.pop(k_cl, None)
         st.rerun()
 
 def _open_abnormal_case_dialog_clean(case_item, abnormal_case_db_map):
     db_key = str(case_item["db_key"])
-    for k_pop in (f"abn_fb_txt_{db_key}", f"abn_st_sel_{db_key}", f"abn_dtype_in_{db_key}"):
+    for k_pop in (
+        f"abn_fb_txt_{db_key}",
+        f"abn_st_sel_{db_key}",
+        f"abn_dtype_in_{db_key}",
+        f"abn_cr_rm_{db_key}",
+        f"abn_cr_file_{db_key}",
+        f"abn_cr_url_{db_key}",
+    ):
         st.session_state.pop(k_pop, None)
     st.session_state.case_notepad_open = True
     show_abnormal_case_feedback_dialog(
@@ -8101,7 +8254,7 @@ def _download_cached_img_bytes_for_ppt(img_url):
     return b""
 
 def _prepare_normalized_ppt_image(raw_url_or_data):
-    """將 http(s) 或 data:image 圖片轉為 (png_or_jpeg_bytes, width_px, height_px)，確保 python-pptx 100% 相容且維持長寬比"""
+    """以 100% 原始解析度保留原圖 bytes 輸出至 PPT（僅在有 EXIF 旋轉標籤時無損轉正，絕不壓縮降解析度）"""
     u = str(raw_url_or_data or "").strip()
     if not u:
         return None
@@ -8117,13 +8270,23 @@ def _prepare_normalized_ppt_image(raw_url_or_data):
     if not raw_bytes:
         return None
     try:
-        from PIL import Image as PILImage
+        from PIL import Image as PILImage, ImageOps
         with PILImage.open(BytesIO(raw_bytes)) as im:
+            exif_orient = im.getexif().get(274, 1) if hasattr(im, "getexif") else 1
+            fmt = (im.format or "").upper()
+            if exif_orient and exif_orient != 1:
+                im_fixed = ImageOps.exif_transpose(im)
+                w_px, h_px = im_fixed.size
+                buf = BytesIO()
+                if fmt in ("JPEG", "JPG") and im_fixed.mode == "RGB":
+                    im_fixed.save(buf, format="JPEG", quality=96, subsampling=0)
+                else:
+                    im_fixed.save(buf, format="PNG")
+                return (buf.getvalue(), w_px, h_px)
             w_px, h_px = im.size
             if w_px <= 0 or h_px <= 0:
                 return None
-            fmt = (im.format or "").upper()
-            if fmt in ("PNG", "JPEG", "JPG") and im.mode in ("RGB", "RGBA", "L"):
+            if fmt in ("PNG", "JPEG", "JPG", "GIF", "BMP", "TIFF") and im.mode in ("RGB", "RGBA", "L", "P"):
                 return (raw_bytes, w_px, h_px)
             conv = im.convert("RGBA" if "A" in im.mode else "RGB")
             buf = BytesIO()
@@ -8357,31 +8520,43 @@ def generate_defect_report_pptx_bytes(case_item):
             if prep is not None:
                 loaded_imgs.append(prep)
         if loaded_imgs:
-            pad_in = 0.10
-            gap_in = 0.10
+            pad_emu = int(Inches(0.10))
+            gap_emu = int(Inches(0.12))
+            box_l_emu = int(Inches(box_l))
+            box_t_emu = int(Inches(box_t))
+            box_w_emu = int(Inches(box_w))
+            box_h_emu = int(Inches(box_h))
             n_im = len(loaded_imgs)
-            avail_w = box_w - 2 * pad_in - gap_in * (n_im - 1)
-            slot_w = avail_w / float(n_im)
-            avail_h = box_h - 2 * pad_in
+            avail_w_emu = box_w_emu - 2 * pad_emu - gap_emu * (n_im - 1)
+            slot_w_emu = avail_w_emu / float(n_im)
+            avail_h_emu = float(box_h_emu - 2 * pad_emu)
 
-            rendered_dims = []
-            for b_im, w_px, h_px in loaded_imgs:
-                aspect = float(w_px) / float(h_px)
-                draw_w = slot_w
-                draw_h = draw_w / aspect
-                if draw_h > avail_h:
-                    draw_h = avail_h
-                    draw_w = draw_h * aspect
-                rendered_dims.append((b_im, draw_w, draw_h))
+            # 先以 100% 原始尺寸嵌入原圖 (不指定 width/height)，再以單一等比例係數於 PPT 內縮放定位並鎖定長寬比
+            pic_shapes = []
+            for b_im, _, _ in loaded_imgs:
+                pic_sh = slide.shapes.add_picture(BytesIO(b_im), 0, 0)
+                orig_w_emu = float(pic_sh.width or Inches(2.0))
+                orig_h_emu = float(pic_sh.height or Inches(1.5))
+                scale_f = min(slot_w_emu / orig_w_emu, avail_h_emu / orig_h_emu)
+                scaled_w = max(1, int(round(orig_w_emu * scale_f)))
+                scaled_h = max(1, int(round(orig_h_emu * scale_f)))
+                pic_sh.width = scaled_w
+                pic_sh.height = scaled_h
+                cNvPicPr = pic_sh._element.xpath(".//p:cNvPicPr")
+                if cNvPicPr:
+                    picLocks = cNvPicPr[0].find(qn("a:picLocks"))
+                    if picLocks is None:
+                        picLocks = OxmlElement("a:picLocks")
+                        cNvPicPr[0].insert(0, picLocks)
+                    picLocks.set("noChangeAspect", "1")
+                pic_shapes.append(pic_sh)
 
-            tot_group_w = sum(d[1] for d in rendered_dims) + gap_in * (n_im - 1)
-            cur_x = box_l + (box_w - tot_group_w) / 2.0
-            for b_im, dw, dh in rendered_dims:
-                cur_y = box_t + (box_h - dh) / 2.0
-                slide.shapes.add_picture(
-                    BytesIO(b_im), Inches(cur_x), Inches(cur_y), width=Inches(dw), height=Inches(dh)
-                )
-                cur_x += dw + gap_in
+            tot_group_w_emu = sum(p.width for p in pic_shapes) + gap_emu * (n_im - 1)
+            cur_x_emu = int(round(box_l_emu + (box_w_emu - tot_group_w_emu) / 2.0))
+            for pic_sh in pic_shapes:
+                pic_sh.left = cur_x_emu
+                pic_sh.top = int(round(box_t_emu + (box_h_emu - pic_sh.height) / 2.0))
+                cur_x_emu += pic_sh.width + gap_emu
             embedded_media_ok = True
 
     if not embedded_media_ok:
@@ -8441,7 +8616,14 @@ def generate_defect_report_pptx_bytes(case_item):
             dc = tbl.cell(1, ci)
             dc.fill.solid()
             dc.fill.fore_color.rgb = RGBColor(*c_sp.get("bg", (255, 255, 255)))
-            _ppt_set_custom_borders(dc, top_c="FFFFFF", bottom_c="E9ECEF", left_c=None, right_c=None, width_emu="9525")
+            _ppt_set_custom_borders(
+                dc,
+                top_c="123552",
+                bottom_c="212529",
+                left_c="212529",
+                right_c="212529",
+                width_emu="9525",
+            )
             _ppt_set_cell_text(
                 dc,
                 c_sp.get("text", ""),
@@ -8468,6 +8650,15 @@ def generate_defect_report_pptx_bytes(case_item):
     else:
         abn_fact_txt, abn_fact_col = "自行填寫", GRAY_HINT
 
+    # 證據紀錄自動判定：OOC -> SPC Chart；有照片 -> OM照片；否則 -> 自行填寫
+    has_def_photos = bool(parse_result_image_urls(case_item.get("defect_img_url", "")))
+    if case_kind == "OOC":
+        evd_rec_txt, evd_rec_col = "SPC Chart", DARK_TXT
+    elif has_def_photos:
+        evd_rec_txt, evd_rec_col = "OM照片", DARK_TXT
+    else:
+        evd_rec_txt, evd_rec_col = "自行填寫", GRAY_HINT
+
     _build_report_table(
         top_y=1.98,
         hdr_h=0.40,
@@ -8479,7 +8670,7 @@ def generate_defect_report_pptx_bytes(case_item):
             {"text": time_ampm_str, "color": (DARK_TXT if has_valid_time else GRAY_HINT)},
             {"text": proc_cell_txt, "color": DARK_TXT, "size": 9.0},
             {"text": abn_fact_txt, "color": abn_fact_col, "size": 9.0},
-            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": evd_rec_txt, "color": evd_rec_col},
             {"text": "自行填寫", "color": GRAY_HINT},
             {"text": "自行填寫", "color": GRAY_HINT},
             {"text": "自行填寫", "color": GRAY_HINT},
@@ -8487,6 +8678,15 @@ def generate_defect_report_pptx_bytes(case_item):
     )
 
     # 4. Section 2: 異常QC檢驗紀錄
+    # 重新進站時間：抓取當站 Check Out Time；重新進站收件人：抓取下一站進站 Stage Owner
+    reentry_time_str, has_reentry_time = _format_issue_time_ampm(case_item.get("reentry_time_raw", ""))
+    reentry_disp_txt = reentry_time_str if has_reentry_time else "自行填寫"
+    reentry_disp_col = DARK_TXT if has_reentry_time else GRAY_HINT
+
+    next_owner_s = str(case_item.get("next_stage_owner", "")).strip()
+    next_owner_txt = next_owner_s if next_owner_s else "自行填寫"
+    next_owner_col = DARK_TXT if next_owner_s else GRAY_HINT
+
     _add_sec_heading(3.34, "異常QC檢驗紀錄")
     _build_report_table(
         top_y=3.70,
@@ -8514,12 +8714,23 @@ def generate_defect_report_pptx_bytes(case_item):
                 "align": PP_ALIGN.CENTER,
             },
             {"text": "自行填寫", "color": GRAY_HINT},
-            {"text": "自行填寫", "color": GRAY_HINT, "bg": CREAM_CELL_RGB, "align": PP_ALIGN.CENTER},
-            {"text": "自行填寫", "color": GRAY_HINT, "align": PP_ALIGN.CENTER},
+            {
+                "text": reentry_disp_txt,
+                "color": reentry_disp_col,
+                "bg": CREAM_CELL_RGB,
+                "align": PP_ALIGN.CENTER,
+                "size": 9.0,
+            },
+            {
+                "text": next_owner_txt,
+                "color": next_owner_col,
+                "align": PP_ALIGN.CENTER,
+            },
         ],
     )
 
-    # 5. Section 3: Action Item | 異常追蹤與結案
+    # 5. Section 3: Action Item | 異常追蹤與結案 (狀態 Default 為『立案中』)
+    ACTION_DEFAULT_STATUS_RGB = (155, 55, 25)
     _add_sec_heading(5.34, "Action Item | 異常追蹤與結案")
     _build_report_table(
         top_y=5.70,
@@ -8541,7 +8752,13 @@ def generate_defect_report_pptx_bytes(case_item):
             {"text": "自行填寫", "color": GRAY_HINT},
             {"text": "自行填寫", "color": GRAY_HINT, "align": PP_ALIGN.CENTER},
             {"text": "", "color": DARK_TXT},
-            {"text": "自行填寫", "color": GRAY_HINT, "bg": CREAM_CELL_RGB, "align": PP_ALIGN.CENTER},
+            {
+                "text": "立案中",
+                "bold": True,
+                "color": ACTION_DEFAULT_STATUS_RGB,
+                "bg": CREAM_CELL_RGB,
+                "align": PP_ALIGN.CENTER,
+            },
             {"text": "", "color": DARK_TXT, "bg": CREAM_CELL_RGB},
         ],
     )
@@ -8617,6 +8834,7 @@ def render_case_center_fragment(
     clicked_from_pill = None
     clicked_abnormal_case = None
     clicked_report_case = None
+    clicked_closure_report_case = None
     try:
         hidden_ctx = st.container(key="cc_hidden_triggers_box")
     except TypeError:
@@ -8653,6 +8871,8 @@ def render_case_center_fragment(
                     clicked_abnormal_case = o_case
                 if st.button(f"CCRPTOOC-{o_idx}", key=f"cc_hid_rptooc_{o_idx}_{ver_cur}"):
                     clicked_report_case = o_case
+                if st.button(f"CCCRPTOOC-{o_idx}", key=f"cc_hid_crptooc_{o_idx}_{ver_cur}"):
+                    clicked_closure_report_case = o_case
         elif view_mode == "Defect Case":
             vis_def_btns = [c for c in defect_cases_list if (not active_mod_for_btns or c["Module"] == active_mod_for_btns)]
             for d_idx, d_case in enumerate(vis_def_btns):
@@ -8660,6 +8880,8 @@ def render_case_center_fragment(
                     clicked_abnormal_case = d_case
                 if st.button(f"CCRPTDEF-{d_idx}", key=f"cc_hid_rptdef_{d_idx}_{ver_cur}"):
                     clicked_report_case = d_case
+                if st.button(f"CCCRPTDEF-{d_idx}", key=f"cc_hid_crptdef_{d_idx}_{ver_cur}"):
+                    clicked_closure_report_case = d_case
 
     st.markdown(
         "<div style='font-size: 16px; font-weight: bold; margin-bottom: 6px;'>"
@@ -8680,7 +8902,9 @@ def render_case_center_fragment(
         div[class*="st-key-cc_hid_ooc_"],
         div[class*="st-key-cc_hid_def_"],
         div[class*="st-key-cc_hid_rptooc_"],
-        div[class*="st-key-cc_hid_rptdef_"] {
+        div[class*="st-key-cc_hid_rptdef_"],
+        div[class*="st-key-cc_hid_crptooc_"],
+        div[class*="st-key-cc_hid_crptdef_"] {
             position: fixed !important;
             left: -9999px !important;
             top: 0px !important;
@@ -8987,7 +9211,45 @@ def render_case_center_fragment(
         border-right: none;
     }
     table.cc-case-wide-table {
-        min-width: 1320px;
+        min-width: 1460px;
+    }
+    .cc-crpt-dl-btn {
+        cursor: pointer;
+        padding: 6px 10px;
+        border-radius: 6px;
+        border: 1px solid #198754;
+        background-color: #e6f4ea;
+        color: #146c43;
+        font-family: 'Microsoft JhengHei', sans-serif;
+        font-size: 12px;
+        font-weight: 700;
+        white-space: nowrap;
+        display: inline-block;
+        text-decoration: none;
+        transition: all 0.14s ease;
+    }
+    .cc-crpt-dl-btn:hover {
+        background-color: #198754;
+        color: #ffffff;
+    }
+    .cc-crpt-up-hint {
+        cursor: pointer;
+        padding: 5px 10px;
+        border-radius: 6px;
+        border: 1px dashed #adb5bd;
+        background-color: #f8f9fa;
+        color: #6c757d;
+        font-family: 'Microsoft JhengHei', sans-serif;
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        display: inline-block;
+        transition: all 0.14s ease;
+    }
+    .cc-crpt-up-hint:hover {
+        border-color: #0d6efd;
+        color: #0d6efd;
+        background-color: #e7f5ff;
     }
     .cc-td-box {
         min-height: 120px;
@@ -9165,7 +9427,7 @@ def render_case_center_fragment(
             f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
             f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
             f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-            f"（點擊 Feedback 或任一案件列可編輯圖文與 Status；點擊右側按鈕可直接下載單頁可編輯 PowerPoint Defect Report）</span></div>",
+            f"（點擊案件列或『📤 上傳報告』可編輯圖文、Status 與上傳結案報告；點擊『📥 輸出 PPT』可直接下載單頁可編輯 Defect Report）</span></div>",
             unsafe_allow_html=True,
         )
         vis_ooc = [c for c in ooc_cases_list if (not active_mod or c["Module"] == active_mod)]
@@ -9182,17 +9444,19 @@ def render_case_center_fragment(
                 <table class="cc-detail-table cc-case-wide-table">
                     <thead>
                         <tr>
-                            <th style="width: 8%; text-align: center;">Issue ID</th>
-                            <th style="width: 5%; text-align: center;">Module</th>
-                            <th style="width: 10%;">製程Section</th>
-                            <th style="width: 11%;">製程步驟</th>
-                            <th style="width: 7%; text-align: center;">Tool ID</th>
-                            <th style="width: 8%;">Tool Name</th>
-                            <th style="width: 6%; text-align: center;">Status</th>
-                            <th style="width: 11%;">SPC Group</th>
-                            <th style="width: 14%;">Feedback</th>
-                            <th style="width: 13%;">SPC Chart</th>
-                            <th style="width: 7%; text-align: center;">Defect Report</th>
+                            <th style="width: 6.5%; text-align: center;">Issue ID</th>
+                            <th style="width: 6.5%; text-align: center;">Wafer ID</th>
+                            <th style="width: 4.5%; text-align: center;">Module</th>
+                            <th style="width: 8.5%;">製程Section</th>
+                            <th style="width: 9.5%;">製程步驟</th>
+                            <th style="width: 6%; text-align: center;">Tool ID</th>
+                            <th style="width: 7%;">Tool Name</th>
+                            <th style="width: 5.5%; text-align: center;">Status</th>
+                            <th style="width: 10%;">SPC Group</th>
+                            <th style="width: 12%;">Feedback</th>
+                            <th style="width: 11%;">SPC Chart</th>
+                            <th style="width: 6.5%; text-align: center;">Defect Report</th>
+                            <th style="width: 6.5%; text-align: center;">結案報告</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -9216,6 +9480,7 @@ def render_case_center_fragment(
                 c_ucl = oc.get("ucl_str", "")
                 c_lcl = oc.get("lcl_str", "")
                 raw_fb = str(oc.get("_raw_feedback", "")).strip()
+                cr_meta_o = oc.get("closure_meta") or {}
 
                 st_css = case_status_cell_styles.get(c_st, case_status_cell_styles["Open"])
                 fb_html = (
@@ -9225,9 +9490,11 @@ def render_case_center_fragment(
                 )
                 iss_cell_html = (
                     f"<div style='font-weight:900; color:#123552; background:#e7f5ff; border:1px solid #a5d8ff; "
-                    f"border-radius:5px; padding:2px 7px; display:inline-block; font-size:12.5px; margin-bottom:4px;'>"
+                    f"border-radius:5px; padding:3px 8px; display:inline-block; font-size:12.5px;'>"
                     f"{html_lib.escape(c_iss)}</div>"
-                    f"<div style='font-size:12px; font-weight:700; color:#495057;'>{html_lib.escape(c_wid)}</div>"
+                )
+                wid_cell_html = (
+                    f"<div style='font-size:13px; font-weight:700; color:#212529;'>{html_lib.escape(c_wid)}</div>"
                 )
                 det_sub_html = (
                     f"<div style='font-size:11px; color:#868e96; margin-top:3px;'>量測: S{html_lib.escape(c_step)} {html_lib.escape(c_desc)}</div>"
@@ -9255,10 +9522,35 @@ def render_case_center_fragment(
                     f"📥 輸出 PPT</button>"
                 )
 
+                cr_mode_o = str(cr_meta_o.get("mode", ""))
+                cr_name_o = str(cr_meta_o.get("name") or "結案報告").strip()
+                short_cr_o = (cr_name_o[:12] + "..") if len(cr_name_o) > 14 else cr_name_o
+                if cr_mode_o == "url" and cr_meta_o.get("url"):
+                    cr_cell_html = (
+                        f"<a class='cc-no-row-open cc-crpt-dl-btn' href='{html_lib.escape(str(cr_meta_o['url']))}' "
+                        f"target='_blank' title='點擊於新分頁開啟結案報告：{html_lib.escape(cr_name_o)}'>🔗 開啟報告</a>"
+                        f"<div style='font-size:10.5px; color:#495057; margin-top:3px; word-break:break-all;'>{html_lib.escape(short_cr_o)}</div>"
+                    )
+                    cr_td_cls = " class='cc-no-row-open'"
+                elif cr_mode_o == "chunks":
+                    crpt_key_ooc = f"cc_hid_crptooc_{o_idx}_{ver_cur}"
+                    crpt_lbl_ooc = f"CCCRPTOOC-{o_idx}"
+                    cr_cell_html = (
+                        f"<button type='button' class='cc-no-row-open cc-crpt-dl-btn' "
+                        f"data-cc-target-key='{crpt_key_ooc}' data-cc-target-lbl='{crpt_lbl_ooc}' "
+                        f"title='點擊下載已上傳結案報告：{html_lib.escape(cr_name_o)}'>📄 下載報告</button>"
+                        f"<div style='font-size:10.5px; color:#495057; margin-top:3px; word-break:break-all;' title='點擊列可替換結案報告'>{html_lib.escape(short_cr_o)}</div>"
+                    )
+                    cr_td_cls = ""
+                else:
+                    cr_cell_html = "<span class='cc-crpt-up-hint' title='點擊開啟編輯視窗上傳結案報告檔案或貼上連結'>📤 上傳報告</span>"
+                    cr_td_cls = ""
+
                 ooc_parts.append(
                     f"<tr class='cc-clickable-tr' data-cc-target-key='{t_key_ooc}' data-cc-btn='{t_lbl_ooc}' "
-                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) Feedback 與 Status'>"
+                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) Feedback、Status 與結案報告'>"
                     f"<td style='text-align:center; vertical-align:middle;'>{iss_cell_html}</td>"
+                    f"<td style='text-align:center; vertical-align:middle;'>{wid_cell_html}</td>"
                     f"<td style='text-align:center; vertical-align:middle;'>{html_lib.escape(c_mod)}</td>"
                     f"<td style='vertical-align:middle; font-weight:600; color:#123552;'>{html_lib.escape(c_psec)}</td>"
                     f"<td style='vertical-align:middle;'>{pstep_cell_html}</td>"
@@ -9269,6 +9561,7 @@ def render_case_center_fragment(
                     f"<td><div class='cc-td-box'>{fb_html}</div></td>"
                     f"<td style='vertical-align:middle; padding:8px;'>{chart_svg_html}</td>"
                     f"<td class='cc-no-row-open' style='text-align:center; vertical-align:middle;'>{rpt_btn_html}</td>"
+                    f"<td{cr_td_cls} style='text-align:center; vertical-align:middle;'>{cr_cell_html}</td>"
                     f"</tr>"
                 )
             ooc_parts.append("</tbody></table></div>")
@@ -9280,7 +9573,7 @@ def render_case_center_fragment(
             f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
             f"🔍 {mod_scope_lbl} — Defect Case 追蹤明細 "
             f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-            f"（點擊 Feedback 或任一案件列可編輯圖文、Status 與 Defect Type；點擊右側按鈕可直接下載單頁可編輯 PowerPoint Defect Report）</span></div>",
+            f"（點擊案件列或『📤 上傳報告』可編輯圖文、Status、Defect Type 與上傳結案報告；點擊『📥 輸出 PPT』可直接下載單頁可編輯 Defect Report）</span></div>",
             unsafe_allow_html=True,
         )
         vis_def = [c for c in defect_cases_list if (not active_mod or c["Module"] == active_mod)]
@@ -9297,17 +9590,19 @@ def render_case_center_fragment(
                 <table class="cc-detail-table cc-case-wide-table">
                     <thead>
                         <tr>
-                            <th style="width: 8%; text-align: center;">Issue ID</th>
-                            <th style="width: 5%; text-align: center;">Module</th>
-                            <th style="width: 10%;">製程Section</th>
-                            <th style="width: 11%;">製程步驟</th>
-                            <th style="width: 7%; text-align: center;">Tool ID</th>
-                            <th style="width: 8%;">Tool Name</th>
-                            <th style="width: 6%; text-align: center;">Status</th>
-                            <th style="width: 11%;">Defect Type</th>
-                            <th style="width: 14%;">Feedback</th>
-                            <th style="width: 13%; text-align: center;">Defect圖片</th>
-                            <th style="width: 7%; text-align: center;">Defect Report</th>
+                            <th style="width: 6.5%; text-align: center;">Issue ID</th>
+                            <th style="width: 6.5%; text-align: center;">Wafer ID</th>
+                            <th style="width: 4.5%; text-align: center;">Module</th>
+                            <th style="width: 8.5%;">製程Section</th>
+                            <th style="width: 9.5%;">製程步驟</th>
+                            <th style="width: 6%; text-align: center;">Tool ID</th>
+                            <th style="width: 7%;">Tool Name</th>
+                            <th style="width: 5.5%; text-align: center;">Status</th>
+                            <th style="width: 10%;">Defect Type</th>
+                            <th style="width: 12%;">Feedback</th>
+                            <th style="width: 11%; text-align: center;">Defect圖片</th>
+                            <th style="width: 6.5%; text-align: center;">Defect Report</th>
+                            <th style="width: 6.5%; text-align: center;">結案報告</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -9329,6 +9624,7 @@ def render_case_center_fragment(
                 c_def_desc = str(dc.get("defect_desc", "")).strip()
                 raw_fb = str(dc.get("_raw_feedback", "")).strip()
                 raw_img = str(dc.get("defect_img_url", "")).strip()
+                cr_meta_d = dc.get("closure_meta") or {}
 
                 st_css = case_status_cell_styles.get(c_st, case_status_cell_styles["Open"])
                 fb_html = (
@@ -9338,9 +9634,11 @@ def render_case_center_fragment(
                 )
                 iss_cell_html = (
                     f"<div style='font-weight:900; color:#123552; background:#e7f5ff; border:1px solid #a5d8ff; "
-                    f"border-radius:5px; padding:2px 7px; display:inline-block; font-size:12.5px; margin-bottom:4px;'>"
+                    f"border-radius:5px; padding:3px 8px; display:inline-block; font-size:12.5px;'>"
                     f"{html_lib.escape(c_iss)}</div>"
-                    f"<div style='font-size:12px; font-weight:700; color:#495057;'>{html_lib.escape(c_wid)}</div>"
+                )
+                wid_cell_html = (
+                    f"<div style='font-size:13px; font-weight:700; color:#212529;'>{html_lib.escape(c_wid)}</div>"
                 )
                 det_sub_html = (
                     f"<div style='font-size:11px; color:#868e96; margin-top:3px;'>檢驗: S{html_lib.escape(c_step)} {html_lib.escape(c_desc)}</div>"
@@ -9386,10 +9684,35 @@ def render_case_center_fragment(
                     f"📥 輸出 PPT</button>"
                 )
 
+                cr_mode_d = str(cr_meta_d.get("mode", ""))
+                cr_name_d = str(cr_meta_d.get("name") or "結案報告").strip()
+                short_cr_d = (cr_name_d[:12] + "..") if len(cr_name_d) > 14 else cr_name_d
+                if cr_mode_d == "url" and cr_meta_d.get("url"):
+                    cr_cell_html = (
+                        f"<a class='cc-no-row-open cc-crpt-dl-btn' href='{html_lib.escape(str(cr_meta_d['url']))}' "
+                        f"target='_blank' title='點擊於新分頁開啟結案報告：{html_lib.escape(cr_name_d)}'>🔗 開啟報告</a>"
+                        f"<div style='font-size:10.5px; color:#495057; margin-top:3px; word-break:break-all;'>{html_lib.escape(short_cr_d)}</div>"
+                    )
+                    cr_td_cls = " class='cc-no-row-open'"
+                elif cr_mode_d == "chunks":
+                    crpt_key_def = f"cc_hid_crptdef_{d_idx}_{ver_cur}"
+                    crpt_lbl_def = f"CCCRPTDEF-{d_idx}"
+                    cr_cell_html = (
+                        f"<button type='button' class='cc-no-row-open cc-crpt-dl-btn' "
+                        f"data-cc-target-key='{crpt_key_def}' data-cc-target-lbl='{crpt_lbl_def}' "
+                        f"title='點擊下載已上傳結案報告：{html_lib.escape(cr_name_d)}'>📄 下載報告</button>"
+                        f"<div style='font-size:10.5px; color:#495057; margin-top:3px; word-break:break-all;' title='點擊列可替換結案報告'>{html_lib.escape(short_cr_d)}</div>"
+                    )
+                    cr_td_cls = ""
+                else:
+                    cr_cell_html = "<span class='cc-crpt-up-hint' title='點擊開啟編輯視窗上傳結案報告檔案或貼上連結'>📤 上傳報告</span>"
+                    cr_td_cls = ""
+
                 def_parts.append(
                     f"<tr class='cc-clickable-tr' data-cc-target-key='{t_key_def}' data-cc-btn='{t_lbl_def}' "
-                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) Feedback、Status 與 Defect Type'>"
+                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) Feedback、Status、Defect Type 與結案報告'>"
                     f"<td style='text-align:center; vertical-align:middle;'>{iss_cell_html}</td>"
+                    f"<td style='text-align:center; vertical-align:middle;'>{wid_cell_html}</td>"
                     f"<td style='text-align:center; vertical-align:middle;'>{html_lib.escape(c_mod)}</td>"
                     f"<td style='vertical-align:middle; font-weight:600; color:#123552;'>{html_lib.escape(c_psec)}</td>"
                     f"<td style='vertical-align:middle;'>{pstep_cell_html}</td>"
@@ -9400,6 +9723,7 @@ def render_case_center_fragment(
                     f"<td><div class='cc-td-box'>{fb_html}</div></td>"
                     f"<td style='vertical-align:middle; text-align:center;'>{img_cell_html}</td>"
                     f"<td class='cc-no-row-open' style='text-align:center; vertical-align:middle;'>{rpt_btn_html}</td>"
+                    f"<td{cr_td_cls} style='text-align:center; vertical-align:middle;'>{cr_cell_html}</td>"
                     f"</tr>"
                 )
             def_parts.append("</tbody></table></div>")
@@ -9440,7 +9764,7 @@ def render_case_center_fragment(
                 }
                 pWin.__ccRowClickHandler = function(e) {
                     if (!e || !e.target || !e.target.closest) return;
-                    const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl]');
+                    const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl]');
                     if (rptBtn) {
                         e.preventDefault();
                         e.stopPropagation();
@@ -9489,7 +9813,65 @@ def render_case_center_fragment(
         height=1,
     )
 
-    if clicked_report_case is not None:
+    if clicked_closure_report_case is not None:
+        db_k_cr = str(clicked_closure_report_case.get("db_key", "")).upper()
+        saved_cr_entry = abnormal_case_db_map.get(db_k_cr, {})
+        cr_meta_dl = saved_cr_entry.get("closure_meta") or clicked_closure_report_case.get("closure_meta") or {}
+        chunks_dl = saved_cr_entry.get("closure_chunks") or []
+        expected_cnt = int(cr_meta_dl.get("count", 0) or 0)
+        if not chunks_dl or (expected_cnt > 0 and len(chunks_dl) < expected_cnt):
+            st.warning("⚠️ 結案報告檔案仍在同步中或分段資料不完整，請稍候點擊 Refresh Data 再試。")
+        else:
+            try:
+                raw_cr_bytes = decode_crpt_chunks_to_file_bytes(chunks_dl[:expected_cnt] if expected_cnt > 0 else chunks_dl)
+                b64_cr = base64.b64encode(raw_cr_bytes).decode("ascii")
+                dl_cr_name = str(cr_meta_dl.get("name") or "Closure_Report.pptx").strip()
+                dl_cr_mime = str(cr_meta_dl.get("mime") or guess_closure_report_mime(dl_cr_name)).strip()
+                dl_cr_nonce = int(time.time() * 1000)
+                components.html(
+                    f"""
+                    <script>
+                    (function() {{
+                        // nonce: {dl_cr_nonce}
+                        try {{
+                            const b64 = {json.dumps(b64_cr)};
+                            const fileName = {json.dumps(dl_cr_name)};
+                            const mimeType = {json.dumps(dl_cr_mime)};
+                            const binStr = atob(b64);
+                            const len = binStr.length;
+                            const bytes = new Uint8Array(len);
+                            for (let i = 0; i < len; i++) {{
+                                bytes[i] = binStr.charCodeAt(i);
+                            }}
+                            const blob = new Blob([bytes], {{ type: mimeType }});
+                            const targetDoc = (window.parent && window.parent.document) ? window.parent.document : document;
+                            const targetWin = (window.parent && window.parent.URL) ? window.parent : window;
+                            const url = targetWin.URL.createObjectURL(blob);
+                            const a = targetDoc.createElement('a');
+                            a.style.display = 'none';
+                            a.href = url;
+                            a.download = fileName;
+                            targetDoc.body.appendChild(a);
+                            a.click();
+                            setTimeout(() => {{
+                                try {{ targetDoc.body.removeChild(a); }} catch (e) {{}}
+                                try {{ targetWin.URL.revokeObjectURL(url); }} catch (e) {{}}
+                            }}, 1500);
+                        }} catch (err) {{
+                            console.error('Closure Report download error:', err);
+                        }}
+                    }})();
+                    </script>
+                    """,
+                    height=1,
+                )
+                try:
+                    st.toast(f"📄 已直接下載結案報告：{dl_cr_name}", icon="✅")
+                except Exception:
+                    pass
+            except Exception as exc_cr:
+                st.error(f"⚠️ 結案報告解碼失敗：{exc_cr}")
+    elif clicked_report_case is not None:
         if not HAS_PPTX_GEN:
             st.error("⚠️ 雲端環境尚未安裝 `python-pptx` 套件，請在 `requirements.txt` 加入 `python-pptx` 後重新部署。")
         else:
@@ -12874,6 +13256,7 @@ with all_tabs[6]:
         st_col_cc = next((c for c in df_c_in.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
         oth_col_cc = next((c for c in df_c_in.columns if "other" in str(c).lower() or "其他" in str(c)), "")
 
+        crpt_chunks_collector = {}
         for idx_row, crow in df_c_in.iterrows():
             raw_tid_val = str(crow.get(tid_col_cc, "")).strip()
             if not raw_tid_val:
@@ -12885,14 +13268,22 @@ with all_tabs[6]:
             exp_st = str(crow.get(st_col_cc, "")).strip() if st_col_cc else ""
             exp_oth = str(crow.get(oth_col_cc, "")).strip() if oth_col_cc else ""
 
+            if is_closure_report_chunk_db_key(raw_tid_val):
+                parent_k, ch_idx = parse_closure_report_chunk_key(raw_tid_val)
+                if parent_k is not None and ch_idx is not None:
+                    crpt_chunks_collector.setdefault(parent_k, {})[ch_idx] = str(raw_rec_cell or "").strip()
+                continue
+
             if is_abnormal_case_db_key(raw_tid_val):
-                c_st_p, d_type_p, fb_clean_p = unpack_abnormal_case_record(
+                c_st_p, d_type_p, fb_clean_p, cr_meta_p = unpack_abnormal_case_record_full(
                     raw_rec_cell, explicit_status=exp_st, explicit_others=exp_oth
                 )
                 abn_m[raw_tid_val.upper()] = {
                     "status": c_st_p,
                     "defect_type": d_type_p,
                     "feedback": fb_clean_p,
+                    "closure_meta": cr_meta_p,
+                    "closure_chunks": [],
                     "updated_at": upd_str_val,
                 }
                 continue
@@ -12943,6 +13334,14 @@ with all_tabs[6]:
                 "others_record": clean_others_rec,
                 "updated_at": upd_str_val,
             }
+
+        for pk_u, idx_dict in crpt_chunks_collector.items():
+            if pk_u in abn_m:
+                cnt_need = int((abn_m[pk_u].get("closure_meta") or {}).get("count", 0) or 0)
+                if cnt_need > 0:
+                    abn_m[pk_u]["closure_chunks"] = [idx_dict.get(i_c, "") for i_c in range(cnt_need)]
+                else:
+                    abn_m[pk_u]["closure_chunks"] = [idx_dict[k_i] for k_i in sorted(idx_dict.keys())]
 
         return db_m, abn_m, expired_reset_jobs
 
@@ -13168,7 +13567,41 @@ with all_tabs[6]:
         abn_status = normalize_case_track_status(abn.get("status", "Open"))
         abn_dtype = str(abn.get("defect_type", "")).strip()
         abn_fb_local = str(abn.get("feedback", "")).strip()
-        packed_abn_local = pack_abnormal_case_record(abn_status, abn_fb_local, defect_type=abn_dtype)
+
+        # 解析結案報告變更：新上傳檔案 > 新貼上外部連結 > 移除現有報告 > 維持現有報告
+        prev_cr_meta = dict(abn.get("existing_cr_meta") or {})
+        cr_file_pl = abn.get("cr_file_payload")
+        cr_url_in = str(abn.get("cr_url_input", "")).strip()
+        remove_cr_flag = bool(abn.get("remove_cr", False))
+
+        new_cr_chunks = None
+        if cr_file_pl and cr_file_pl.get("bytes"):
+            new_cr_chunks = encode_file_bytes_to_crpt_chunks(cr_file_pl["bytes"])
+            final_cr_meta = {
+                "mode": "chunks",
+                "name": cr_file_pl["name"],
+                "mime": cr_file_pl["mime"],
+                "size": len(cr_file_pl["bytes"]),
+                "count": len(new_cr_chunks),
+            }
+        elif cr_url_in and not remove_cr_flag:
+            url_disp_nm = prev_cr_meta.get("name") if (prev_cr_meta.get("mode") == "url" and prev_cr_meta.get("url") == cr_url_in) else ""
+            if not url_disp_nm:
+                tail_u = cr_url_in.rstrip("/").split("/")[-1].split("?")[0]
+                url_disp_nm = tail_u if (tail_u and len(tail_u) <= 36) else "雲端結案報告"
+            final_cr_meta = {
+                "mode": "url",
+                "name": url_disp_nm,
+                "url": cr_url_in,
+            }
+        elif remove_cr_flag or (prev_cr_meta.get("mode") == "url" and not cr_url_in):
+            final_cr_meta = {}
+        else:
+            final_cr_meta = prev_cr_meta
+
+        packed_abn_local = pack_abnormal_case_record(
+            abn_status, abn_fb_local, defect_type=abn_dtype, closure_meta=final_cr_meta
+        )
 
         std_cc_cols_ab = ["Module", "Tool ID", "Tool Name", "Had Downtime", "Downtime Hours", "Tool Record", "Updated At"]
         if df_case_db is None or df_case_db.empty:
@@ -13189,45 +13622,74 @@ with all_tabs[6]:
         st_ab_c = next((c for c in df_ab_opt.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
         oth_ab_c = next((c for c in df_ab_opt.columns if "other" in str(c).lower() or "其他" in str(c)), "")
 
-        hit_ab_idxs = [
-            idx_r for idx_r, r in df_ab_opt.iterrows()
-            if str(r.get(tid_ab_c, "")).strip().upper() == abn_db_key
-        ]
-        if hit_ab_idxs:
-            for hi in hit_ab_idxs:
-                df_ab_opt.at[hi, mod_ab_c] = abn["module"]
-                df_ab_opt.at[hi, tid_ab_c] = abn_db_key
-                df_ab_opt.at[hi, tname_ab_c] = abn["tool_name"]
-                df_ab_opt.at[hi, down_ab_c] = "FALSE"
-                df_ab_opt.at[hi, hrs_ab_c] = "0"
-                df_ab_opt.at[hi, rec_ab_c] = packed_abn_local
-                df_ab_opt.at[hi, upd_ab_c] = now_ab_str
-                if st_ab_c:
-                    df_ab_opt.at[hi, st_ab_c] = abn_status
-                if oth_ab_c:
-                    df_ab_opt.at[hi, oth_ab_c] = abn_dtype
-        else:
-            nr_ab = {c: "" for c in df_ab_opt.columns}
-            nr_ab[mod_ab_c] = abn["module"]
-            nr_ab[tid_ab_c] = abn_db_key
-            nr_ab[tname_ab_c] = abn["tool_name"]
-            nr_ab[down_ab_c] = "FALSE"
-            nr_ab[hrs_ab_c] = "0"
-            nr_ab[rec_ab_c] = packed_abn_local
-            nr_ab[upd_ab_c] = now_ab_str
+        def _upsert_abn_row_local(df_t, key_u, rec_val, st_val="", dt_val=""):
+            hits = [i_r for i_r, r in df_t.iterrows() if str(r.get(tid_ab_c, "")).strip().upper() == key_u]
+            if hits:
+                for hi in hits:
+                    df_t.at[hi, mod_ab_c] = abn["module"]
+                    df_t.at[hi, tid_ab_c] = key_u
+                    df_t.at[hi, tname_ab_c] = abn["tool_name"]
+                    df_t.at[hi, down_ab_c] = "FALSE"
+                    df_t.at[hi, hrs_ab_c] = "0"
+                    df_t.at[hi, rec_ab_c] = rec_val
+                    df_t.at[hi, upd_ab_c] = now_ab_str
+                    if st_ab_c:
+                        df_t.at[hi, st_ab_c] = st_val
+                    if oth_ab_c:
+                        df_t.at[hi, oth_ab_c] = dt_val
+                return df_t
+            nr_new = {c: "" for c in df_t.columns}
+            nr_new[mod_ab_c] = abn["module"]
+            nr_new[tid_ab_c] = key_u
+            nr_new[tname_ab_c] = abn["tool_name"]
+            nr_new[down_ab_c] = "FALSE"
+            nr_new[hrs_ab_c] = "0"
+            nr_new[rec_ab_c] = rec_val
+            nr_new[upd_ab_c] = now_ab_str
             if st_ab_c:
-                nr_ab[st_ab_c] = abn_status
+                nr_new[st_ab_c] = st_val
             if oth_ab_c:
-                nr_ab[oth_ab_c] = abn_dtype
-            df_ab_opt = pd.concat([df_ab_opt, pd.DataFrame([nr_ab])], ignore_index=True)
+                nr_new[oth_ab_c] = dt_val
+            return pd.concat([df_t, pd.DataFrame([nr_new])], ignore_index=True)
+
+        df_ab_opt = _upsert_abn_row_local(df_ab_opt, abn_db_key, packed_abn_local, abn_status, abn_dtype)
+        if new_cr_chunks is not None:
+            for ch_i, ch_str in enumerate(new_cr_chunks):
+                df_ab_opt = _upsert_abn_row_local(df_ab_opt, f"{abn_db_key}::CRPT::{ch_i}", ch_str)
 
         set_optimistic_sheet_df("case_center", df_ab_opt)
         df_case_db = df_ab_opt
         case_db_map, abnormal_case_db_map, _ = _parse_case_db_to_map(df_case_db)
 
-        def _bg_abn_case_save_job(ab_snap=dict(abn), db_k=abn_db_key, st_s=abn_status, dt_s=abn_dtype, ts_s=now_ab_str):
+        def _bg_abn_case_save_job(
+            ab_snap=dict(abn),
+            db_k=abn_db_key,
+            st_s=abn_status,
+            dt_s=abn_dtype,
+            cr_meta_s=dict(final_cr_meta),
+            cr_chunks_s=(list(new_cr_chunks) if new_cr_chunks is not None else None),
+            ts_s=now_ab_str,
+        ):
+            if cr_chunks_s is not None:
+                for ch_idx, ch_payload in enumerate(cr_chunks_s):
+                    pl_ch = {
+                        "action": "update_tool_case",
+                        "module": ab_snap["module"],
+                        "tool_id": f"{db_k}::CRPT::{ch_idx}",
+                        "tool_name": ab_snap["tool_name"],
+                        "tool_status": "CRPT",
+                        "had_downtime": False,
+                        "downtime_hours": "0",
+                        "tool_record": ch_payload,
+                        "others": "",
+                        "updated_at": ts_s,
+                    }
+                    r_ch = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_ch, timeout=35)
+                    if not (r_ch.status_code == 200 and "Success" in r_ch.text):
+                        return f"結案報告分段 {ch_idx+1} 同步失敗 ({r_ch.status_code}): {r_ch.text[:160]}"
+
             res_fb = _resolve_pasted_images_before_save(ab_snap.get("feedback", ""))
-            pk_cloud = pack_abnormal_case_record(st_s, res_fb, defect_type=dt_s)
+            pk_cloud = pack_abnormal_case_record(st_s, res_fb, defect_type=dt_s, closure_meta=cr_meta_s)
             pl_ab = {
                 "action": "update_tool_case",
                 "module": ab_snap["module"],
@@ -13282,15 +13744,21 @@ with all_tabs[6]:
         spc_specs_cc, spc_recs_cc = build_spc_group_specs_and_records(df_route_cc, df_spc_cc)
 
         log_latest_time_map = {}
+        log_checkout_time_map = {}
         if df_logs_cc is not None and not df_logs_cc.empty:
             lw_c = [c for c in df_logs_cc.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
             ls_c = next((c for c in df_logs_cc.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
             lt_c = next((c for c in df_logs_cc.columns if "check out" in str(c).lower() or "time" in str(c).lower()), "Check out Time")
+            la_c = next((c for c in df_logs_cc.columns if str(c).strip().lower() == "action"), "")
             if lw_c and ls_c in df_logs_cc.columns and lt_c in df_logs_cc.columns:
-                for wv_l, sv_l, tv_l in zip(df_logs_cc[lw_c[0]].tolist(), df_logs_cc[ls_c].tolist(), df_logs_cc[lt_c].tolist()):
+                act_vals_l = df_logs_cc[la_c].tolist() if (la_c and la_c in df_logs_cc.columns) else [""] * len(df_logs_cc)
+                for wv_l, sv_l, tv_l, av_l in zip(df_logs_cc[lw_c[0]].tolist(), df_logs_cc[ls_c].tolist(), df_logs_cc[lt_c].tolist(), act_vals_l):
                     tv_s = str(tv_l or "").strip()
                     if _ppt_parse_dt(tv_s) is not None:
-                        log_latest_time_map[(str(wv_l).strip().upper(), clean_step(sv_l))] = tv_s
+                        k_ws = (str(wv_l).strip().upper(), clean_step(sv_l))
+                        log_latest_time_map[k_ws] = tv_s
+                        if str(av_l or "").strip().upper() == "CHECK OUT":
+                            log_checkout_time_map[k_ws] = tv_s
 
         if not df_route_cc.empty:
             w_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
@@ -13479,9 +13947,18 @@ with all_tabs[6]:
                             st_lbl = clean_step(s_list_cc[r_idx])
                             desc_lbl = str(d_list_cc[r_idx] or "").strip()
                             det_owner_s = str(own_list_cc[r_idx] or "").strip()
-                            raw_fco_t = str(f_opt_raw[r_idx] or "").strip()
-                            if _ppt_parse_dt(raw_fco_t) is None:
-                                raw_fco_t = log_latest_time_map.get((wid_s.upper(), st_lbl), raw_fco_t)
+                            mother_fco_s = str(f_opt_raw[r_idx] or "").strip()
+                            # 重新進站時間：優先抓取母表當站 Check Out Time；若母表為非日期狀態則回查歷史 Check out 紀錄
+                            reentry_fco_t = mother_fco_s if _ppt_parse_dt(mother_fco_s) is not None else log_checkout_time_map.get((wid_s.upper(), st_lbl), "")
+                            raw_fco_t = mother_fco_s if _ppt_parse_dt(mother_fco_s) is not None else log_latest_time_map.get((wid_s.upper(), st_lbl), mother_fco_s)
+                            # 重新進站收件人：抓取下一站 (略過 SKIP) 之 Stage Owner
+                            nxt_stage_owner_s = ""
+                            for nxt_p_i in range(pos_i + 1, len(idxs)):
+                                nxt_ri = idxs[nxt_p_i]
+                                if f_list_cc[nxt_ri] == "SKIP":
+                                    continue
+                                nxt_stage_owner_s = str(own_list_cc[nxt_ri] or "").strip()
+                                break
                             def_desc_val = str(def_desc_list[r_idx] or "").strip()
 
                             if eff_res_u == "OOC":
@@ -13491,6 +13968,7 @@ with all_tabs[6]:
                                 saved_abn = abnormal_case_db_map.get(c_db_key, {})
                                 c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
                                 c_fb = str(saved_abn.get("feedback", "")).strip()
+                                c_cr_meta = dict(saved_abn.get("closure_meta") or {})
 
                                 tgt_num = _parse_first_float(tgt_list_cc[r_idx])
                                 ucl_num = _parse_first_float(ucl_list_cc[r_idx])
@@ -13522,7 +14000,10 @@ with all_tabs[6]:
                                     "step_desc": desc_lbl,
                                     "detect_owner": det_owner_s,
                                     "detect_time_raw": raw_fco_t,
+                                    "reentry_time_raw": reentry_fco_t,
+                                    "next_stage_owner": nxt_stage_owner_s,
                                     "defect_desc": def_desc_val,
+                                    "closure_meta": c_cr_meta,
                                     "_raw_feedback": c_fb,
                                     "_chart_svg": svg_chart,
                                     "_spc_series_pts": merged_pts,
@@ -13545,6 +14026,7 @@ with all_tabs[6]:
                                 c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
                                 c_dtype = str(saved_abn.get("defect_type", "")).strip() or cp_raw_s or "待分類"
                                 c_fb = str(saved_abn.get("feedback", "")).strip()
+                                c_cr_meta = dict(saved_abn.get("closure_meta") or {})
 
                                 defect_cases_list.append({
                                     "case_kind": "DEF",
@@ -13566,8 +14048,11 @@ with all_tabs[6]:
                                     "check_point": cp_raw_s,
                                     "detect_owner": det_owner_s,
                                     "detect_time_raw": raw_fco_t,
+                                    "reentry_time_raw": reentry_fco_t,
+                                    "next_stage_owner": nxt_stage_owner_s,
                                     "defect_desc": def_desc_val,
                                     "defect_img_url": img_raw_s,
+                                    "closure_meta": c_cr_meta,
                                     "_raw_feedback": c_fb,
                                 })
 
