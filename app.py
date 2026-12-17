@@ -10071,22 +10071,19 @@ def _add_niar_template_header(slide, main_title, subtitle_runs, gold_rgb=(196, 1
         rs.text = str(txt_seg)
         _ppt_set_run_font(rs, font_size=13.5, bold=is_b, color=col_rgb)
 
-def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_map, log_hold_map):
-    """彙整單片 Wafer 之四大模組 (黃光/蝕刻/薄膜/封裝) 進度狀態、KPI 計數與 History & Evidence 完整事件時間軸"""
-    wafer_col = next((c for c in w_grp.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases):
+    """
+    彙整單片含異常案件 (Defect Case / SPC OOC Case) Wafer 之四大模組進度狀態、KPI 計數與工程履歷：
+    僅抓取 Defect Case 與 SPC OOC Case 紀錄，不納入一般 SKIP / Hold / Kick-off 等過站異動資料。
+    """
     step_col = next((c for c in w_grp.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
     mod_col = next((c for c in w_grp.columns if "module" in str(c).lower()), "Module")
     desc_col = next((c for c in w_grp.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
     tool_col = next((c for c in w_grp.columns if "tool" in str(c).lower()), "Process Tool")
-    rec_col = next((c for c in w_grp.columns if "recipe" in str(c).lower()), "Recipe")
     cp_col = next((c for c in w_grp.columns if "check point" in str(c).lower()), "Check point")
     own_col = next((c for c in w_grp.columns if "owner" in str(c).lower()), "Stage Owner")
     fco_col = next((c for c in w_grp.columns if "check out" in str(c).lower()), "Check out Time")
     sh_col = next((c for c in w_grp.columns if "shuttle" in str(c).lower()), "Shuttle Name")
-    res_col = next((c for c in w_grp.columns if str(c).strip().lower() == "result"), "Result")
-    spc_d_col = next((c for c in w_grp.columns if str(c).strip().lower() == "spc data"), "SPC data")
-    spc_g_col = next((c for c in w_grp.columns if str(c).strip().lower() in ("spc group", "spc_group")), "SPC Group")
-    hn_col = find_mother_record_col(w_grp.columns) or "Hold Note"
     est_col = find_est_ship_col(w_grp.columns)
     tech_col = find_tech_col(w_grp.columns)
 
@@ -10110,27 +10107,20 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
     est_ship_raw = str(w_grp.iloc[-1].get(est_col, "")).strip() if (est_col and total_rows > 0) else ""
     est_ship_mmdd = _fmt_mmdd_from_any(est_ship_raw)
 
-    # 找出當站 WIP 索引與狀態
-    has_scrap, is_banked, wip_idx = False, False, total_rows
+    # 找出當站未完工位置 (僅用於判斷四大模組目前推進至哪一階段，不抓取 SKIP / Hold 備註)
+    wip_idx = total_rows
     for idx_r, r in w_grp.iterrows():
-        if str(r.get(fco_col, "")).strip().upper() == "SCRP":
-            has_scrap, wip_idx = True, idx_r
+        fv_u = str(r.get(fco_col, "")).strip().upper()
+        if fv_u in ("", "NAN", "INPR", "HOLD", "BANK", "SCRP"):
+            wip_idx = idx_r
             break
-    if not has_scrap:
-        for idx_r, r in w_grp.iterrows():
-            fv_u = str(r.get(fco_col, "")).strip().upper()
-            if fv_u in ("", "NAN", "INPR", "HOLD", "BANK"):
-                wip_idx = idx_r
-                if fv_u == "BANK":
-                    is_banked = True
-                break
 
-    is_shipped = (wip_idx == total_rows and not has_scrap and total_rows > 0)
+    is_shipped = (wip_idx == total_rows and total_rows > 0)
     wip_fco_u = str(w_grp.iloc[wip_idx].get(fco_col, "")).strip().upper() if wip_idx < total_rows else "DONE"
-    is_hold = (wip_fco_u == "HOLD") or has_scrap
 
-    # 將每一站歸屬至四大製程模組 (LI / ET / TF / PK；量測站 ME 自動跟隨前一個非量測製程站點)
+    # 將各製程步驟歸屬至四大製程模組 (LI / ET / TF / PK；量測站 ME 跟隨前一個非量測製程站點)
     step_records = []
+    step_lookup_by_clean = {}
     last_major_code = "LI"
     for idx_r, r in w_grp.iterrows():
         st_s = clean_step(r.get(step_col, "")) or str(idx_r + 1)
@@ -10150,7 +10140,7 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             is_me_flag = True
 
         sec_nm = _ppt_get_section_name(st_s, is_15_eff)
-        step_records.append({
+        sr_obj = {
             "idx": idx_r,
             "step": st_s,
             "major_code": eff_major,
@@ -10159,23 +10149,20 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             "section": sec_nm,
             "desc": re.sub(r"\s+", " ", str(r.get(desc_col, "")).strip()),
             "tool": canon_t or re.sub(r"\s+", " ", raw_t),
-            "recipe": re.sub(r"\s+", " ", str(r.get(rec_col, "")).strip()),
             "cp": re.sub(r"\s+", " ", str(r.get(cp_col, "")).strip()),
             "owner": str(r.get(own_col, "")).strip(),
             "fco_raw": fco_raw,
             "fco_u": fco_u,
             "fco_dt": _ppt_parse_dt(fco_raw),
-            "hold_note": str(r.get(hn_col, "")).strip() or log_hold_map.get((wid_s.upper(), st_s), ""),
-            "result_raw": str(r.get(res_col, "")).strip(),
-            "spc_data": str(r.get(spc_d_col, "")).strip(),
-            "spc_group": str(r.get(spc_g_col, "")).strip(),
-        })
+        }
+        step_records.append(sr_obj)
+        step_lookup_by_clean[st_s] = sr_obj
 
     curr_wip_rec = step_records[wip_idx] if wip_idx < len(step_records) else (step_records[-1] if step_records else None)
     active_major_code = curr_wip_rec["major_code"] if (curr_wip_rec and not is_shipped) else ""
     curr_section_name = curr_wip_rec["section"] if curr_wip_rec else ""
 
-    # 依四大模組整理 Cases
+    # 依四大模組整理該晶圓之 Defect Case 與 SPC OOC Case
     cases_by_major = {code: [] for code, _ in MAJOR_FOUR_MODS_META}
     for c_it in wafer_cases:
         mc_c = map_module_to_issue_code(c_it.get("Module", ""))
@@ -10204,7 +10191,8 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             st_badge = "PASS"
             rep_sr = m_done[-1] if m_done else (m_steps_all[-1] if m_steps_all else None)
         elif m_code == active_major_code:
-            st_badge = "HOLD" if (is_hold or is_banked) else "RUN"
+            # 僅當該模組存在未結案 (Open) 之 Defect / SPC OOC Case 且停於當站時標示 HOLD，不因一般 Hold 備註觸發
+            st_badge = "HOLD" if (bool(m_open_cases) and wip_fco_u == "HOLD") else "RUN"
             rep_sr = curr_wip_rec
         else:
             sec_done = [sr for sr in m_in_sec if sr["idx"] < wip_idx]
@@ -10230,10 +10218,12 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
                     st_badge = "PASS"
                     rep_sr = None
 
-        if st_badge == "PASS" and m_open_cases:
-            # 若該模組仍有未結案 Open Issue 且晶圓正處於 HOLD，突顯為 HOLD；否則保留 PASS 並在下一步顯示追蹤單號
-            if is_hold:
-                st_badge = "HOLD"
+        # 若該模組有 Defect / SPC OOC Case，代表工序優先對齊該案件發生之品質關卡站點
+        focus_case = m_open_cases[-1] if m_open_cases else (m_cases[-1] if (m_cases and st_badge == "PASS") else None)
+        if focus_case is not None:
+            case_st_key = clean_step(focus_case.get("proc_step") or focus_case.get("step") or "")
+            if case_st_key and case_st_key in step_lookup_by_clean:
+                rep_sr = step_lookup_by_clean[case_st_key]
 
         if st_badge == "PASS":
             pass_mod_cnt += 1
@@ -10290,7 +10280,7 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             plan_est_disp = f"待排程 → {est_ship_mmdd}" if (m_code == "PK" and est_ship_mmdd) else "待前站放行"
             actual_rel_disp = "—"
 
-        # 下一步 / 關聯 ID
+        # 下一步 / 關聯 ID（僅關聯 Defect Case 與 SPC OOC Case，不抓取一般 Hold / Skip 紀錄）
         if m_open_cases:
             c0 = m_open_cases[0]
             extra_c = f" 等 {len(m_open_cases)} 件" if len(m_open_cases) > 1 else ""
@@ -10302,12 +10292,15 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             if len(c_fact) > 26:
                 c_fact = c_fact[:25] + "…"
             next_action_disp = f"{c0['issue_id']}{extra_c} | {c_fact}"
-        elif st_badge == "HOLD" and curr_wip_rec:
-            hn_s = curr_wip_rec["hold_note"] or ("晶圓報廢停站" if has_scrap else ("Bank 暫存待命" if is_banked else "HOLD 待工程師確認處置"))
-            if len(hn_s) > 30:
-                hn_s = hn_s[:29] + "…"
-            next_action_disp = f"HOLD-S{curr_wip_rec['step']} | {hn_s}"
-        elif st_badge == "RUN" and curr_wip_rec:
+        elif m_cases:
+            c_last = m_cases[-1]
+            extra_cl = f" 等 {len(m_cases)} 件" if len(m_cases) > 1 else ""
+            if st_badge == "PASS":
+                next_action_disp = f"{c_last['issue_id']}{extra_cl} (Close) | 已結案放行交接"
+            else:
+                step_tag_now = f"S{curr_wip_rec['step']} " if curr_wip_rec else ""
+                next_action_disp = f"{c_last['issue_id']}{extra_cl} (Close) | {step_tag_now}依流程推進"
+        elif st_badge in ("RUN", "HOLD") and curr_wip_rec:
             nxt_sr = next((sr for sr in step_records if sr["idx"] > wip_idx and sr["fco_u"] != "SKIP"), None)
             nxt_hint = f" → 下一站 S{nxt_sr['step']} {nxt_sr['desc']}" if nxt_sr else " → 準備完工出貨"
             if len(nxt_hint) > 26:
@@ -10315,10 +10308,7 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             t_lbl = f" ({curr_wip_rec['tool']})" if curr_wip_rec["tool"] else ""
             next_action_disp = f"S{curr_wip_rec['step']}{t_lbl} 加工中{nxt_hint}"
         elif st_badge == "PASS":
-            if m_cases:
-                c_last = m_cases[-1]
-                next_action_disp = f"{c_last['issue_id']} (Close) | 已結案放行交接"
-            elif rep_sr:
+            if rep_sr:
                 next_action_disp = f"S{rep_sr['step']} 已完成放行交接"
             else:
                 next_action_disp = "已完成交接"
@@ -10337,9 +10327,9 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             "col_next": next_action_disp,
         })
 
-    # 計算 4 大 KPI 數值
+    # 計算 4 大 KPI 數值（100% 依據 Defect Case 與 SPC OOC Case，不計入一般 Hold）
     open_issue_cnt = len(open_cases_all)
-    open_action_cnt = len(open_cases_all) + (1 if (is_hold and not open_cases_all) else 0)
+    open_action_cnt = len(open_cases_all)
     high_risk_cnt = 0
     for oc in open_cases_all:
         blob_u = f"{oc.get('case_kind', '')} {oc.get('Defect Type', '')} {oc.get('defect_desc', '')} {oc.get('_raw_feedback', '')}".upper()
@@ -10348,16 +10338,14 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             or any(kw in blob_u for kw in ("RISK", "風險", "裂", "CHIPPING", "PEELING", "SCRAP", "報廢", "OPEN/SHORT"))
         ):
             high_risk_cnt += 1
-    if is_hold and high_risk_cnt == 0:
-        high_risk_cnt = 1
 
     # =====================================================================
-    # 建立『工程履歷 (History & Evidence)』完整追溯事件清單
+    # 建立『工程履歷 (History & Evidence)』事件清單：
+    # 僅納入該晶圓之 Defect Case 與 SPC OOC Case（不抓取 SKIP / Hold / Kick-off 等過站紀錄）
     # =====================================================================
     history_events = []
     evd_seq = 0
 
-    # 1) 異常案件 (Defect Cases & SPC OOC Cases) — 最優先關鍵工程事件
     for c_it in wafer_cases:
         evd_seq += 1
         evd_id = f"EVD-{evd_seq:03d}"
@@ -10425,137 +10413,14 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, df_logs, wafer_cases, case_db_
             "col_approval": f"{m_zh_c} Owner: {det_own}\n{app_line2}",
         })
 
-    # 2) wafer_status 特殊處置紀錄 (Hold / Unhold / Skip / Scrap / Kick off)
-    if df_logs is not None and not df_logs.empty:
-        lw_c = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
-        ls_c = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
-        la_c = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
-        lt_c = next((c for c in df_logs.columns if "check out" in str(c).lower() or "time" in str(c).lower()), "Check out Time")
-        lr_c = find_log_record_col(df_logs.columns)
-        if lw_c and ls_c in df_logs.columns and la_c in df_logs.columns:
-            sub_l = df_logs[df_logs[lw_c[0]].astype(str).str.strip().str.upper() == wid_s.upper()]
-            for _, lrow in sub_l.iterrows():
-                act_raw = str(lrow.get(la_c, "")).strip()
-                act_u = act_raw.upper()
-                if act_u not in ("HOLD", "UNHOLD", "SKIP", "SCRAP", "SCRP", "UNSCRAP", "KICK OFF"):
-                    continue
-                evd_seq += 1
-                evd_id = f"EVD-{evd_seq:03d}"
-                st_l = clean_step(lrow.get(ls_c, "")) or "1"
-                tm_raw = str(lrow.get(lt_c, "")).strip()
-                ldt = _ppt_parse_dt(tm_raw)
-                note_l = str(lrow.get(lr_c, "")).strip()
-                if len(note_l) > 42:
-                    note_l = note_l[:41] + "…"
-                sr_match = next((sr for sr in step_records if sr["step"] == st_l), None)
-                m_zh_l = MAJOR_CODE_TO_ZH.get(sr_match["major_code"], "整合") if sr_match else "整合"
-                own_l = (sr_match["owner"] if (sr_match and sr_match["owner"]) else lot_owner)
-
-                trans_map = {
-                    "KICK OFF": "BANK → INPR；批次出庫下線",
-                    "HOLD": "RUN → HOLD；暫停在製",
-                    "UNHOLD": "HOLD → RUN；解除暫停復工",
-                    "SKIP": "跳站處置 → SKIP",
-                    "SCRAP": "RUN → SCRP；報廢處置",
-                    "SCRP": "RUN → SCRP；報廢處置",
-                    "UNSCRAP": "SCRP → RUN；解除報廢",
-                }
-                ev_l1 = f"{m_zh_l} S{st_l} {trans_map.get(act_u, act_raw)}"
-                ev_l2 = note_l if note_l else (sr_match["desc"] if sr_match else "")
-                rel_tag = f"ACT-S{st_l}" if act_u != "HOLD" else f"HOLD-S{st_l}"
-
-                history_events.append({
-                    "priority": 1,
-                    "sort_ts": (ldt.timestamp() if ldt else 0.0),
-                    "step_num": _ppt_step_to_int(st_l),
-                    "col_time": _fmt_mmdd_time_or_ampm(tm_raw),
-                    "col_id": rel_tag,
-                    "col_event": f"{ev_l1}\n{ev_l2}".strip(),
-                    "col_evidence": f"{evd_id} | Wafer Status 異動紀錄\n[Action: {act_raw}]",
-                    "col_approval": f"{m_zh_l} Owner: {own_l}\n[系統留存紀錄]",
-                })
-
-    # 3) 補充各模組關鍵過站 / SPC 量測 / 附圖放行里程碑 (確保每片 Wafer 履歷皆完整呈現跨模組交接脈絡)
-    existing_case_steps = {str(c.get("step", "")).strip() for c in wafer_cases}
-    milestone_candidates = []
-    # 優先挑出有 SPC 量測值或有上傳檢驗圖片之已過站步驟
-    for sr in step_records:
-        if sr["idx"] < wip_idx and sr["fco_u"] != "SKIP" and sr["step"] not in existing_case_steps:
-            has_img_m = bool(parse_result_image_urls(sr["result_raw"]))
-            has_spc_m = bool(sr["spc_data"])
-            if has_img_m or has_spc_m:
-                milestone_candidates.append((0, sr))
-    # 再補充四大模組各自最後完成之放行關卡
-    for m_idx_g, (m_code, _) in enumerate(MAJOR_FOUR_MODS_META, 1):
-        done_m = [sr for sr in step_records if sr["major_code"] == m_code and sr["idx"] < wip_idx and sr["fco_u"] != "SKIP" and sr["step"] not in existing_case_steps]
-        if done_m:
-            milestone_candidates.append((1, done_m[-1]))
-
-    seen_ms_steps = set()
-    for _, sr in milestone_candidates:
-        if len(history_events) >= 5 and len(wafer_cases) > 0:
-            break
-        if len(history_events) >= 5:
-            break
-        if sr["step"] in seen_ms_steps:
-            continue
-        seen_ms_steps.add(sr["step"])
-        evd_seq += 1
-        evd_id = f"EVD-{evd_seq:03d}"
-        m_zh_m = MAJOR_CODE_TO_ZH.get(sr["major_code"], "製程")
-        gate_idx = [c for c, _ in MAJOR_FOUR_MODS_META].index(sr["major_code"]) + 1 if sr["major_code"] in MAJOR_CODE_TO_ZH else 1
-        imgs_m = parse_result_image_urls(sr["result_raw"])
-        http_m = [u for u in imgs_m if u.lower().startswith(("http://", "https://"))]
-
-        spc_part = f"；實測 {sr['spc_data']}" if sr["spc_data"] else "；完成過站交接"
-        if imgs_m:
-            evd_m_txt = f"{evd_id} | 檢驗影像 ({len(imgs_m)} 張)\n{http_m[0] if http_m else '[系統圖庫存證]'}"
-        elif sr["spc_data"]:
-            g_lbl_m = sr["spc_group"] or sr["cp"] or "SPC Data"
-            evd_m_txt = f"{evd_id} | 量測數據紀錄 ({g_lbl_m})\n[{sr['tool']} {sr['recipe']}]".strip()
-        else:
-            evd_m_txt = f"{evd_id} | 模組放行過站紀錄\n[{sr['tool']} {sr['recipe']}]".strip()
-
-        history_events.append({
-            "priority": 2,
-            "sort_ts": (sr["fco_dt"].timestamp() if sr["fco_dt"] else 0.0),
-            "step_num": _ppt_step_to_int(sr["step"]),
-            "col_time": _fmt_mmdd_time_or_ampm(sr["fco_raw"]),
-            "col_id": f"G{gate_idx} (S{sr['step']})",
-            "col_event": f"{m_zh_m} S{sr['step']} ({sr['desc']})\nRUN → PASS{spc_part}",
-            "col_evidence": evd_m_txt,
-            "col_approval": f"{m_zh_m} Owner: {sr['owner'] or lot_owner}\n[過站放行]",
-        })
-
-    # 若為剛下線尚無任何歷史過站與案件的全新晶圓，加入當站狀態列避免空白表
-    if not history_events and curr_wip_rec:
-        evd_seq += 1
-        m_zh_c = MAJOR_CODE_TO_ZH.get(curr_wip_rec["major_code"], "製程")
-        st_now = "HOLD" if is_hold else ("BANK" if is_banked else "RUN")
-        history_events.append({
-            "priority": 2,
-            "sort_ts": 0.0,
-            "step_num": _ppt_step_to_int(curr_wip_rec["step"]),
-            "col_time": "當站狀態",
-            "col_id": f"S{curr_wip_rec['step']}",
-            "col_event": f"{m_zh_c} S{curr_wip_rec['step']} ({curr_wip_rec['desc']})\n目前狀態 → {st_now}",
-            "col_evidence": f"EVD-{evd_seq:03d} | 線上即時貨況\n[{curr_wip_rec['tool'] or '待進站'}]",
-            "col_approval": f"{m_zh_c} Owner: {curr_wip_rec['owner'] or lot_owner}\n[在製追蹤]",
-        })
-
-    history_events.sort(key=lambda e: (0 if e["sort_ts"] > 0 else 1, e["sort_ts"], e["step_num"], e["priority"]))
+    history_events.sort(key=lambda e: (0 if e["sort_ts"] > 0 else 1, e["sort_ts"], e["step_num"]))
 
     # 上方 4 個流程方塊摘要文字
-    if wafer_cases:
-        iss_ids = [c["issue_id"] for c in wafer_cases]
-        iss_box_sub = "、".join(iss_ids[:2]) + (f" 等 {len(iss_ids)} 件" if len(iss_ids) > 2 else "")
-        act_ids = [c["act_id"] for c in wafer_cases]
-        act_box_sub = "、".join(act_ids[:2]) + (f" 等 {len(act_ids)} 件" if len(act_ids) > 2 else "")
-        evd_box_sub = f"Open {len(open_cases_all)} / Close {len(closed_cases_all)}｜驗證核准"
-    else:
-        iss_box_sub = "無異常立案 (Normal)"
-        act_box_sub = f"依標準流程推進 (S{curr_wip_rec['step']})" if (curr_wip_rec and not is_shipped) else "全數工序完工"
-        evd_box_sub = f"共 {len(history_events)} 筆過站驗證紀錄"
+    iss_ids = [c["issue_id"] for c in wafer_cases]
+    iss_box_sub = ("、".join(iss_ids[:2]) + (f" 等 {len(iss_ids)} 件" if len(iss_ids) > 2 else "")) if iss_ids else "—"
+    act_ids = [c["act_id"] for c in wafer_cases]
+    act_box_sub = ("、".join(act_ids[:2]) + (f" 等 {len(act_ids)} 件" if len(act_ids) > 2 else "")) if act_ids else "—"
+    evd_box_sub = f"Open {len(open_cases_all)} / Close {len(closed_cases_all)}｜驗證核准"
 
     return {
         "wid": wid_s,
@@ -10881,19 +10746,19 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
 
 def generate_wafer_integration_or_history_pptx_bytes(
     df_route,
-    df_logs,
-    ooc_cases_list,
-    defect_cases_list,
-    case_db_map,
-    selected_wafers,
+    df_logs=None,
+    ooc_cases_list=None,
+    defect_cases_list=None,
+    case_db_map=None,
+    selected_wafers=None,
     template_mode="overview",
     upd_date_str="",
     custom_owner="",
 ):
     """
-    依所選 Wafer ID 清單逐片獨立分頁 (By Wafer) 產出可編輯 PowerPoint (.pptx)：
+    僅針對具有 Defect Case 或 SPC OOC Case 之所選 Wafer ID 清單，逐片獨立分頁 (By Wafer) 產出可編輯 PowerPoint (.pptx)：
     - template_mode == 'overview' : 製程整合進度總覽 | 四大模組
-    - template_mode == 'history'  : 工程履歷 | 證據、版本與結案追溯
+    - template_mode == 'history'  : 工程履歷 | 證據、版本與結案追溯（僅列 Defect / SPC OOC Case，不抓 SKIP / Hold 等紀錄）
     - template_mode == 'both'     : 每片 Wafer 依序產出『製程整合進度總覽』+『工程履歷』
     """
     prs = Presentation()
@@ -10906,7 +10771,6 @@ def generate_wafer_integration_or_history_pptx_bytes(
         upd_date_str = datetime.datetime.now(tw_tz_p).strftime("%Y/%m/%d")
 
     wafer_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-    log_hold_map = build_log_hold_note_map(df_logs) if (df_logs is not None and not df_logs.empty) else {}
 
     cases_by_wid = {}
     for c_it in list(defect_cases_list or []) + list(ooc_cases_list or []):
@@ -10923,18 +10787,21 @@ def generate_wafer_integration_or_history_pptx_bytes(
             if ws:
                 groups_by_wid[ws.upper()] = (ws, grp_df)
 
-    for target_w in (selected_wafers or []):
+    target_list = list(selected_wafers) if selected_wafers is not None else sorted(
+        [groups_by_wid[wu][0] for wu in cases_by_wid if wu in groups_by_wid],
+        key=_wafer_lot_sort_tuple,
+    )
+
+    for target_w in target_list:
         tu = str(target_w).strip().upper()
-        if tu not in groups_by_wid:
+        w_cases = cases_by_wid.get(tu, [])
+        if not w_cases or tu not in groups_by_wid:
             continue
         canon_wid, w_grp = groups_by_wid[tu]
         ctx = _build_single_wafer_ppt_context(
             canon_wid,
             w_grp,
-            df_logs,
-            cases_by_wid.get(tu, []),
-            case_db_map or {},
-            log_hold_map,
+            w_cases,
         )
         if template_mode in ("overview", "both"):
             _draw_wafer_integration_overview_slide(prs, ctx, upd_date_str, custom_owner=custom_owner)
@@ -10945,8 +10812,8 @@ def generate_wafer_integration_or_history_pptx_bytes(
         sl_empty = prs.slides.add_slide(prs.slide_layouts[6])
         _add_niar_template_header(
             sl_empty,
-            "製程整合進度總覽 | 尚無選擇晶圓",
-            [("請至少勾選一片 Wafer ID 後重新匯出", False, (120, 120, 120))],
+            "製程整合進度總覽 | 目前無符合之異常案件晶圓",
+            [("僅納入具有 Defect Case 或 SPC OOC Case 之晶圓", False, (120, 120, 120))],
         )
 
     buf = BytesIO()
@@ -10960,38 +10827,46 @@ def show_wafer_integration_history_ppt_dialog(ooc_cases_list, defect_cases_list,
         return
 
     df_r_dlg, _ = fetch_route_data_via_csv("route_template")
-    df_l_dlg, _ = fetch_route_data_via_csv("wafer_status")
     if df_r_dlg is None or df_r_dlg.empty:
         st.error("目前無法讀取雲端母表資料，請稍後再試。")
         return
 
     w_col = next((c for c in df_r_dlg.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-    fco_col = next((c for c in df_r_dlg.columns if "check out" in str(c).lower()), "Check out Time")
-
-    all_wids = []
-    wip_wids = []
-    for wid_raw, w_grp in df_r_dlg.groupby(w_col, sort=False):
+    canon_wid_lookup = {}
+    for wid_raw in df_r_dlg[w_col].tolist() if w_col in df_r_dlg.columns else []:
         ws = str(wid_raw).strip()
-        if not ws:
-            continue
-        all_wids.append(ws)
-        f_vals = [str(x).strip().upper() for x in w_grp[fco_col].tolist()] if fco_col in w_grp.columns else []
-        if "SCRP" not in f_vals:
-            first_open = next((fv for fv in f_vals if fv in ("", "NAN", "INPR", "HOLD", "BANK")), "DONE")
-            if first_open in ("", "NAN", "INPR", "HOLD"):
-                wip_wids.append(ws)
+        if ws and ws.upper() not in canon_wid_lookup:
+            canon_wid_lookup[ws.upper()] = ws
 
-    all_wids.sort(key=_wafer_lot_sort_tuple)
-    wip_wids.sort(key=_wafer_lot_sort_tuple)
+    def_wid_set = set()
+    ooc_wid_set = set()
+    open_case_wid_set = set()
+    for c_d in (defect_cases_list or []):
+        wu = str(c_d.get("wafer_id", "")).strip().upper()
+        if wu in canon_wid_lookup:
+            def_wid_set.add(wu)
+            if normalize_case_track_status(c_d.get("Status", "Open")) == "Open":
+                open_case_wid_set.add(wu)
+    for c_o in (ooc_cases_list or []):
+        wu = str(c_o.get("wafer_id", "")).strip().upper()
+        if wu in canon_wid_lookup:
+            ooc_wid_set.add(wu)
+            if normalize_case_track_status(c_o.get("Status", "Open")) == "Open":
+                open_case_wid_set.add(wu)
 
-    case_wid_set = {
-        str(c.get("wafer_id", "")).strip().upper()
-        for c in (list(defect_cases_list or []) + list(ooc_cases_list or []))
-        if str(c.get("wafer_id", "")).strip()
-    }
-    case_wids = [w for w in all_wids if w.upper() in case_wid_set]
+    all_case_u_set = def_wid_set | ooc_wid_set
+    case_wids = sorted([canon_wid_lookup[wu] for wu in all_case_u_set], key=_wafer_lot_sort_tuple)
+    open_case_wids = sorted([canon_wid_lookup[wu] for wu in open_case_wid_set], key=_wafer_lot_sort_tuple)
+    def_only_wids = sorted([canon_wid_lookup[wu] for wu in def_wid_set], key=_wafer_lot_sort_tuple)
+    ooc_only_wids = sorted([canon_wid_lookup[wu] for wu in ooc_wid_set], key=_wafer_lot_sort_tuple)
 
-    st.markdown("依雲端即時過站資料與 Case Center 案件，**按每片 Wafer 自動獨立分頁 (By Wafer)** 產出 100% 原生可編輯 PowerPoint 簡報。")
+    st.markdown(
+        "僅抓取具有 **Defect Case** 或 **SPC OOC Case** 之晶圓，**按每片 Wafer 自動獨立分頁 (By Wafer)** 產出原生可編輯 PowerPoint 簡報（不包含一般 SKIP / Hold 等過站資料）。"
+    )
+
+    if not case_wids:
+        st.info("🎉 目前系統內尚無任何包含 Defect Case 或 SPC OOC Case 的晶圓可供匯出。")
+        return
 
     tpl_choice = st.radio(
         "1️⃣ 選擇簡報範本",
@@ -11014,37 +10889,44 @@ def show_wafer_integration_history_ppt_dialog(ooc_cases_list, defect_cases_list,
         file_prefix = "TSRI_製程整合總覽與工程履歷"
 
     srch_u = str(default_search_wid or "").strip().upper()
-    srch_matched = [w for w in all_wids if srch_u and srch_u in w.upper()]
+    srch_matched = [w for w in case_wids if srch_u and srch_u in w.upper()]
 
     scope_opts = []
     if srch_matched:
-        scope_opts.append(f"🔎 目前搜尋符合之晶圓 ({len(srch_matched)} 片)")
-    if case_wids:
-        scope_opts.append(f"⚠️ 有異常案件之晶圓 ({len(case_wids)} 片)")
-    if wip_wids:
-        scope_opts.append(f"🟢 所有在製中 WIP 晶圓 ({len(wip_wids)} 片)")
-    scope_opts.append(f"📋 全部晶圓 ({len(all_wids)} 片)")
+        scope_opts.append(f"🔎 目前搜尋符合之異常案件晶圓 ({len(srch_matched)} 片)")
+    scope_opts.append(f"⚠️ 全部異常案件晶圓 ({len(case_wids)} 片)")
+    if open_case_wids and len(open_case_wids) < len(case_wids):
+        scope_opts.append(f"🔴 僅含未結案 (Open) 案件晶圓 ({len(open_case_wids)} 片)")
+    if def_only_wids and ooc_only_wids:
+        scope_opts.append(f"🔍 僅 Defect Case 晶圓 ({len(def_only_wids)} 片)")
+        scope_opts.append(f"📉 僅 SPC OOC Case 晶圓 ({len(ooc_only_wids)} 片)")
 
-    picked_scope = st.radio(
-        "2️⃣ 快速帶入晶圓範圍",
-        options=scope_opts,
-        index=0,
-        horizontal=True,
-        key="cc_wafer_ppt_scope_radio",
-    )
+    if len(scope_opts) > 1:
+        picked_scope = st.radio(
+            "2️⃣ 快速篩選異常案件晶圓範圍",
+            options=scope_opts,
+            index=0,
+            horizontal=True,
+            key="cc_wafer_ppt_scope_radio",
+        )
+    else:
+        picked_scope = scope_opts[0]
+
     if picked_scope.startswith("🔎"):
         default_w_list = srch_matched
-    elif picked_scope.startswith("⚠️"):
-        default_w_list = case_wids
-    elif picked_scope.startswith("🟢"):
-        default_w_list = wip_wids
+    elif picked_scope.startswith("🔴"):
+        default_w_list = open_case_wids
+    elif picked_scope.startswith("🔍"):
+        default_w_list = def_only_wids
+    elif picked_scope.startswith("📉"):
+        default_w_list = ooc_only_wids
     else:
-        default_w_list = all_wids
+        default_w_list = case_wids
 
     ms_key = f"cc_wafer_ppt_ms_{picked_scope}"
     selected_wids = st.multiselect(
-        "確認欲輸出之 Wafer ID（可自由增減，簡報將依序每片獨立分頁）：",
-        options=all_wids,
+        "確認欲輸出之異常案件 Wafer ID（可自由增減，簡報將依序每片獨立分頁）：",
+        options=case_wids,
         default=default_w_list,
         key=ms_key,
     )
@@ -11063,12 +10945,11 @@ def show_wafer_integration_history_ppt_dialog(ooc_cases_list, defect_cases_list,
         )
 
     if not selected_wids:
-        st.warning("請至少選擇 1 片 Wafer ID 以產生簡報。")
+        st.warning("請至少選擇 1 片異常案件 Wafer ID 以產生簡報。")
         return
 
     pptx_out_bytes = generate_wafer_integration_or_history_pptx_bytes(
         df_r_dlg,
-        df_l_dlg,
         ooc_cases_list=ooc_cases_list,
         defect_cases_list=defect_cases_list,
         case_db_map=case_db_map,
@@ -11759,13 +11640,13 @@ def render_case_center_fragment(
 
     elif view_mode == "SPC OOC Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        ooc_h1, ooc_h_srch = st.columns([5.8, 1.6], vertical_alignment="center")
+        ooc_h1, ooc_h_srch, ooc_h_ppt = st.columns([4.65, 1.40, 1.35], vertical_alignment="center")
         with ooc_h1:
             st.markdown(
                 f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
                 f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
                 f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-                f"（點擊案件列可編輯立案時間、Status、Feedback 與結案報告；點擊『📥 輸出 PPT』可下載單頁 Defect Report）</span></div>",
+                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告；右側可產生 By Wafer 整合/履歷 PPT）</span></div>",
                 unsafe_allow_html=True,
             )
         with ooc_h_srch:
@@ -11775,6 +11656,14 @@ def render_case_center_fragment(
                 key="cc_ooc_wid_search_input",
                 label_visibility="collapsed",
             )
+        with ooc_h_ppt:
+            if st.button("📽️ 生成整合/履歷 PPT", key="cc_open_wafer_ppt_dlg_ooc_btn", use_container_width=True):
+                show_wafer_integration_history_ppt_dialog(
+                    ooc_cases_list=ooc_cases_list,
+                    defect_cases_list=defect_cases_list,
+                    case_db_map=case_db_map,
+                    default_search_wid=ooc_wid_q_raw,
+                )
         ooc_wid_q = str(ooc_wid_q_raw or "").strip().upper()
         vis_ooc_pairs = [
             (orig_i, c)
