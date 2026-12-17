@@ -8,6 +8,7 @@ import re
 import base64
 import json
 import zlib
+import zipfile
 import threading
 import concurrent.futures
 import html as html_lib
@@ -27,6 +28,17 @@ try:
     HAS_PPTX_GEN = True
 except ImportError:
     HAS_PPTX_GEN = False
+
+try:
+    import openpyxl
+    from openpyxl.styles import Font as XlFont, PatternFill as XlPatternFill, Alignment as XlAlignment, Border as XlBorder, Side as XlSide
+    from openpyxl.utils import get_column_letter as xl_get_col_letter
+    from openpyxl.worksheet.datavalidation import DataValidation as XlDataValidation
+    from openpyxl.formatting.rule import CellIsRule as XlCellIsRule
+    from openpyxl.chart import BarChart as XlBarChart, Reference as XlReference
+    HAS_OPENPYXL_GEN = True
+except ImportError:
+    HAS_OPENPYXL_GEN = False
 
 # =========================================================================
 # 0. 內建雙範本資料庫 (純文字結構，無須 zlib/base64，穩定不損毀)
@@ -326,10 +338,11 @@ def normalize_case_track_status(raw_status):
         return "Close"
     return "Open"
 
-def pack_abnormal_case_record(case_status, feedback_text, defect_type="", closure_meta=None):
-    """將 Case Status、Defect Type、結案報告 Metadata 與 Feedback 圖文封裝入紀錄欄位，免改 GAS 即可永久保存"""
+def pack_abnormal_case_record(case_status, feedback_text, defect_type="", closure_meta=None, filed_time=""):
+    """將 Case Status、Defect Type、立案時間、結案報告 Metadata 與 Feedback 圖文封裝入紀錄欄位，免改 GAS 即可永久保存"""
     st_clean = normalize_case_track_status(case_status)
     dt_clean = re.sub(r"[\[\]\r\n]", " ", str(defect_type or "").strip()).strip()
+    ft_clean = re.sub(r"[\[\]\r\n]", " ", str(filed_time or "").strip()).strip()
     fb_clean = str(feedback_text or "")
     while True:
         m1 = re.match(r"^\s*\[CSTATE:[^\]]*\]\s*", fb_clean, flags=re.IGNORECASE)
@@ -339,6 +352,10 @@ def pack_abnormal_case_record(case_status, feedback_text, defect_type="", closur
         m2 = re.match(r"^\s*\[DTYPE:[^\]]*\]\s*", fb_clean, flags=re.IGNORECASE)
         if m2:
             fb_clean = fb_clean[m2.end():]
+            continue
+        m_ft = re.match(r"^\s*\[FTIME:[^\]]*\]\s*", fb_clean, flags=re.IGNORECASE)
+        if m_ft:
+            fb_clean = fb_clean[m_ft.end():]
             continue
         m3 = re.match(r"^\s*\[CRMETA:[^\]]*\]\s*", fb_clean, flags=re.IGNORECASE)
         if m3:
@@ -352,11 +369,16 @@ def pack_abnormal_case_record(case_status, feedback_text, defect_type="", closur
             json.dumps(closure_meta, ensure_ascii=False).encode("utf-8")
         ).decode("ascii")
         cr_tag = f"[CRMETA:{meta_b64}]"
-    hdr = f"[CSTATE:{st_clean}]" + (f"[DTYPE:{dt_clean}]" if dt_clean else "") + cr_tag
+    hdr = (
+        f"[CSTATE:{st_clean}]"
+        + (f"[DTYPE:{dt_clean}]" if dt_clean else "")
+        + (f"[FTIME:{ft_clean}]" if ft_clean else "")
+        + cr_tag
+    )
     return f"{hdr}\n{fb_clean}" if fb_clean else hdr
 
 def unpack_abnormal_case_record_full(raw_record, explicit_status="", explicit_others=""):
-    """從雲端紀錄解析 (Case Status, Defect Type, Feedback 文字, 結案報告 Metadata dict)"""
+    """從雲端紀錄解析 (Case Status, Defect Type, Feedback 文字, 結案報告 Metadata dict, 立案時間字串)"""
     rec = str(raw_record or "")
     c_status = ""
     exp_u = str(explicit_status or "").strip().upper()
@@ -364,6 +386,7 @@ def unpack_abnormal_case_record_full(raw_record, explicit_status="", explicit_ot
         c_status = normalize_case_track_status(exp_u)
     d_type = str(explicit_others or "").strip()
     cr_meta = {}
+    f_time = ""
 
     while True:
         m_st = re.match(r"^\s*\[CSTATE:([^\]]*)\]\s*", rec, flags=re.IGNORECASE)
@@ -377,6 +400,12 @@ def unpack_abnormal_case_record_full(raw_record, explicit_status="", explicit_ot
             if not d_type:
                 d_type = m_dt.group(1).strip()
             rec = rec[m_dt.end():]
+            continue
+        m_ft = re.match(r"^\s*\[FTIME:([^\]]*)\]\s*", rec, flags=re.IGNORECASE)
+        if m_ft:
+            if not f_time:
+                f_time = m_ft.group(1).strip()
+            rec = rec[m_ft.end():]
             continue
         m_cr = re.match(r"^\s*\[CRMETA:([^\]]*)\]\s*", rec, flags=re.IGNORECASE)
         if m_cr:
@@ -393,11 +422,11 @@ def unpack_abnormal_case_record_full(raw_record, explicit_status="", explicit_ot
 
     if not c_status:
         c_status = "Open"
-    return c_status, d_type, rec.strip(), cr_meta
+    return c_status, d_type, rec.strip(), cr_meta, f_time
 
 def unpack_abnormal_case_record(raw_record, explicit_status="", explicit_others=""):
     """向下相容介面：回傳 (Case Status, Defect Type, Feedback 文字)"""
-    c_st, d_tp, fb_s, _ = unpack_abnormal_case_record_full(raw_record, explicit_status, explicit_others)
+    c_st, d_tp, fb_s, _, _ = unpack_abnormal_case_record_full(raw_record, explicit_status, explicit_others)
     return c_st, d_tp, fb_s
 
 def get_case_tool_db_key(tid, tname=""):
@@ -703,7 +732,7 @@ components.html(
                     const btns = pDoc.querySelectorAll('button');
                     for (const b of btns) {
                         const txt = (b.textContent || b.innerText || '').trim();
-                        if (txt === targetLbl || txt.indexOf(targetLbl) !== -1) {
+                        if (txt === targetLbl) {
                             b.click();
                             return true;
                         }
@@ -8185,6 +8214,73 @@ def build_inline_spc_ooc_svg(spc_group_name, target_v, ucl_v, lcl_v, series_pts,
     svg.append("</svg>")
     return "".join(svg)
 
+def parse_filed_date_ampm(raw_val):
+    """
+    解析立案時間字串為 (datetime.date_or_None, 'AM'|'PM'|'NONE'|'')。
+    支援格式：'2026/12/08 AM'、'2026-12-08 PM'、'12/8 AM'、或完整時間戳記 '2026-11-03 10:43:59'。
+    """
+    s = str(raw_val or "").strip()
+    if not s or s.upper() in ("NAN", "INPR", "HOLD", "BANK", "SCRP", "SKIP"):
+        return None, ""
+    if s.upper() == "NONE":
+        return None, "NONE"
+
+    m_ymd_ap = re.match(
+        r"^(\d{4})[-/\.](\d{1,2})[-/\.](\d{1,2})\s*(AM|PM|上午|下午)(?:\s+\d{1,2}:\d{1,2}(?::\d{1,2})?)?$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if m_ymd_ap:
+        try:
+            d_obj = datetime.date(int(m_ymd_ap.group(1)), int(m_ymd_ap.group(2)), int(m_ymd_ap.group(3)))
+            ap_tok = m_ymd_ap.group(4).upper()
+            ap_s = "PM" if ap_tok in ("PM", "下午") else "AM"
+            return d_obj, ap_s
+        except Exception:
+            pass
+
+    m_md_ap = re.match(r"^(\d{1,2})[-/\.](\d{1,2})\s*(AM|PM|上午|下午)$", s, flags=re.IGNORECASE)
+    if m_md_ap:
+        try:
+            tw_tz_f = datetime.timezone(datetime.timedelta(hours=8))
+            cur_yr = datetime.datetime.now(tw_tz_f).year
+            d_obj = datetime.date(cur_yr, int(m_md_ap.group(1)), int(m_md_ap.group(2)))
+            ap_tok = m_md_ap.group(3).upper()
+            ap_s = "PM" if ap_tok in ("PM", "下午") else "AM"
+            return d_obj, ap_s
+        except Exception:
+            pass
+
+    dt_full = _ppt_parse_dt(s)
+    if dt_full is not None:
+        return dt_full.date(), ("AM" if dt_full.hour < 12 else "PM")
+    return None, ""
+
+def format_filed_date_ampm_str(raw_val):
+    """將任意時間或立案字串統一格式化為『YYYY/MM/DD AM』或『YYYY/MM/DD PM』（無效或未設定則回傳空字串）"""
+    d_obj, ap_s = parse_filed_date_ampm(raw_val)
+    if d_obj is None or ap_s not in ("AM", "PM"):
+        return ""
+    return f"{d_obj.strftime('%Y/%m/%d')} {ap_s}"
+
+def render_filed_time_cell_html(filed_time_str):
+    """於 Case Center 表格渲染『立案時間』儲存格（僅顯示日期與 AM/PM 徽章，點擊可開啟視窗編輯）"""
+    norm_s = format_filed_date_ampm_str(filed_time_str)
+    if not norm_s:
+        return "<span style='color:#adb5bd; font-size:11.5px;'>點擊設定</span>"
+    parts = norm_s.split()
+    d_part = parts[0]
+    ap_part = parts[1] if len(parts) > 1 else "AM"
+    ap_bg = "#e7f5ff" if ap_part == "AM" else "#fff4e6"
+    ap_fg = "#1971c2" if ap_part == "AM" else "#d9480f"
+    ap_bd = "#a5d8ff" if ap_part == "AM" else "#ffd8a8"
+    return (
+        f"<div style='font-size:12.5px; font-weight:700; color:#212529; white-space:nowrap;'>{html_lib.escape(d_part)}</div>"
+        f"<div style='margin-top:3px;'><span style='background:{ap_bg}; color:{ap_fg}; border:1px solid {ap_bd}; "
+        f"font-size:10.5px; font-weight:800; padding:1px 7px; border-radius:4px; display:inline-block; letter-spacing:0.4px;'>"
+        f"{html_lib.escape(ap_part)}</span></div>"
+    )
+
 @make_auto_dismiss_dialog("📝 Case Feedback & Status 編輯視窗", width="large")
 def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
     case_kind = str(case_item.get("case_kind", "OOC")).upper()
@@ -8240,8 +8336,27 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
     status_opts = ["Open", "Ongoing", "Close"]
     default_st = normalize_case_track_status(curr_saved_info.get("status", case_item.get("Status", "Open")))
 
+    # 解析目前立案時間 (優先讀取已儲存之自訂立案時間，其次讀取案件自動帶入之立案時間；若皆無則預設今日日期與當前 AM/PM)
+    tw_tz_dlg_ft = datetime.timezone(datetime.timedelta(hours=8))
+    now_tw_ft = datetime.datetime.now(tw_tz_dlg_ft)
+    saved_ft_raw = str(curr_saved_info.get("filed_time", "")).strip()
+    case_ft_raw = str(case_item.get("filed_time", "")).strip()
+    if saved_ft_raw.upper() == "NONE":
+        init_ft_date = now_tw_ft.date()
+        init_ft_ap = "未設定"
+    else:
+        d_cand, ap_cand = parse_filed_date_ampm(saved_ft_raw or case_ft_raw)
+        if d_cand is not None and ap_cand in ("AM", "PM"):
+            init_ft_date = d_cand
+            init_ft_ap = ap_cand
+        else:
+            init_ft_date = now_tw_ft.date()
+            init_ft_ap = "AM" if now_tw_ft.hour < 12 else "PM"
+
+    ampm_opts = ["AM", "PM", "未設定"]
+
     if case_kind == "DEF":
-        c_st, c_dt = st.columns([1.2, 2.2], vertical_alignment="center")
+        c_st, c_fd, c_fap, c_dt = st.columns([0.95, 1.15, 0.85, 1.75], vertical_alignment="center")
         with c_st:
             picked_status = st.selectbox(
                 "🚦 Case Status",
@@ -8249,22 +8364,58 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
                 index=status_opts.index(default_st),
                 key=f"abn_st_sel_{db_key}",
             )
+        with c_fap:
+            picked_fampm = st.selectbox(
+                "🕒 立案時段",
+                options=ampm_opts,
+                index=ampm_opts.index(init_ft_ap),
+                key=f"abn_ft_ap_{db_key}",
+            )
+        with c_fd:
+            picked_fdate = st.date_input(
+                "📅 立案日期",
+                value=init_ft_date,
+                disabled=(picked_fampm == "未設定"),
+                key=f"abn_ft_dt_{db_key}",
+            )
         default_dtype = str(curr_saved_info.get("defect_type", "") or case_item.get("Defect Type", "")).strip()
         with c_dt:
             picked_dtype = st.text_input(
                 "🏷️ Defect Type (缺陷類型)",
                 value=default_dtype,
-                placeholder="例如：Chipping / Residue / Particle / Scratch / Bump Peeling...",
+                placeholder="例如：Chipping / 表面汙染 / Residue / Scratch...",
                 key=f"abn_dtype_in_{db_key}",
             )
     else:
-        picked_status = st.selectbox(
-            "🚦 Case Status",
-            options=status_opts,
-            index=status_opts.index(default_st),
-            key=f"abn_st_sel_{db_key}",
-        )
+        c_st, c_fd, c_fap = st.columns([1.2, 1.2, 0.9], vertical_alignment="center")
+        with c_st:
+            picked_status = st.selectbox(
+                "🚦 Case Status",
+                options=status_opts,
+                index=status_opts.index(default_st),
+                key=f"abn_st_sel_{db_key}",
+            )
+        with c_fap:
+            picked_fampm = st.selectbox(
+                "🕒 立案時段",
+                options=ampm_opts,
+                index=ampm_opts.index(init_ft_ap),
+                key=f"abn_ft_ap_{db_key}",
+            )
+        with c_fd:
+            picked_fdate = st.date_input(
+                "📅 立案日期",
+                value=init_ft_date,
+                disabled=(picked_fampm == "未設定"),
+                key=f"abn_ft_dt_{db_key}",
+            )
         picked_dtype = ""
+
+    picked_filed_time_str = (
+        "NONE"
+        if picked_fampm == "未設定"
+        else f"{picked_fdate.strftime('%Y/%m/%d')} {picked_fampm}"
+    )
 
     st.markdown("**📋 Feedback NotePad（Enter 換行即獨立成行；可直接按 `Ctrl+V` 貼上分析截圖，或反白文字套用顏色粗體）**")
     fb_key = f"abn_fb_txt_{db_key}"
@@ -8644,6 +8795,7 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
             "wafer_id": wid_s,
             "step": step_s,
             "status": picked_status,
+            "filed_time": picked_filed_time_str,
             "defect_type": picked_dtype.strip() if case_kind == "DEF" else "",
             "feedback": fb_input.strip(),
             "existing_cr_meta": existing_cr_meta,
@@ -8654,6 +8806,8 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
         for k_cl in (
             fb_key,
             f"abn_st_sel_{db_key}",
+            f"abn_ft_dt_{db_key}",
+            f"abn_ft_ap_{db_key}",
             f"abn_dtype_in_{db_key}",
             f"abn_cr_rm_{db_key}",
             f"abn_cr_file_{db_key}",
@@ -8667,6 +8821,8 @@ def _open_abnormal_case_dialog_clean(case_item, abnormal_case_db_map):
     for k_pop in (
         f"abn_fb_txt_{db_key}",
         f"abn_st_sel_{db_key}",
+        f"abn_ft_dt_{db_key}",
+        f"abn_ft_ap_{db_key}",
         f"abn_dtype_in_{db_key}",
         f"abn_cr_rm_{db_key}",
         f"abn_cr_file_{db_key}",
@@ -8790,6 +8946,17 @@ def generate_defect_report_pptx_bytes(case_item):
     proc_desc = str(case_item.get("proc_step_desc", "")).strip()
     defect_desc = str(case_item.get("defect_desc", "")).strip()
     time_ampm_str, has_valid_time = _format_issue_time_ampm(case_item.get("detect_time_raw", ""))
+    custom_ft_norm = format_filed_date_ampm_str(case_item.get("filed_time", ""))
+    if custom_ft_norm and (bool(case_item.get("filed_time_custom")) or not has_valid_time):
+        ft_p = custom_ft_norm.split()
+        issue_log_time_str = f"{ft_p[0]}\n{ft_p[1]}" if len(ft_p) == 2 else custom_ft_norm
+        has_issue_log_time = True
+        if not has_valid_time:
+            time_ampm_str = issue_log_time_str
+            has_valid_time = True
+    else:
+        issue_log_time_str = time_ampm_str
+        has_issue_log_time = has_valid_time
 
     # 1. 左上主標題 + 金色橫線 + Wafer ID / 發現異常人員
     tb_title = slide.shapes.add_textbox(Inches(0.45), Inches(0.30), Inches(7.25), Inches(0.62))
@@ -9118,7 +9285,7 @@ def generate_defect_report_pptx_bytes(case_item):
         headers_list=["Issue", "時間", "製程", "異常事實", "證據紀錄", "評估後製程風險", "暫行 or 過站", "備註"],
         cells_spec=[
             {"text": issue_id, "bold": True, "color": DARK_TXT},
-            {"text": time_ampm_str, "color": (DARK_TXT if has_valid_time else GRAY_HINT)},
+            {"text": issue_log_time_str, "color": (DARK_TXT if has_issue_log_time else GRAY_HINT)},
             {"text": proc_cell_txt, "color": DARK_TXT, "size": 9.0},
             {"text": abn_fact_txt, "color": abn_fact_col, "size": 9.0},
             {"text": evd_rec_txt, "color": evd_rec_col},
@@ -9218,6 +9385,541 @@ def generate_defect_report_pptx_bytes(case_item):
     prs.save(out_io)
     return out_io.getvalue()
 
+def _generate_minimal_xlsx_fallback_bytes(headers_list, rows_2d):
+    """零相依性純 Python OpenXML (.xlsx) 備援產生器：即使執行環境未安裝 openpyxl 亦能穩定匯出標準 Excel 檔案"""
+    def _xml_esc(val):
+        s = str(val if val is not None else "")
+        s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+    def _col_let(idx_1):
+        res = ""
+        n = idx_1
+        while n > 0:
+            n, rem = divmod(n - 1, 26)
+            res = chr(65 + rem) + res
+        return res
+
+    sheet_rows_xml = []
+    all_r = [headers_list] + list(rows_2d)
+    for r_i, r_vals in enumerate(all_r, 1):
+        cells_xml = []
+        for c_i, v in enumerate(r_vals, 1):
+            ref = f"{_col_let(c_i)}{r_i}"
+            cells_xml.append(f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{_xml_esc(v)}</t></is></c>')
+        sheet_rows_xml.append(f'<row r="{r_i}">{"".join(cells_xml)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(sheet_rows_xml)}</sheetData>'
+        '</worksheet>'
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Defect Case 總表" sheetId="1" r:id="rId1"/></sheets>'
+        '</workbook>'
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '</Relationships>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    ct_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '</Types>'
+    )
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct_xml)
+        zf.writestr("_rels/.rels", root_rels)
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return buf.getvalue()
+
+def generate_total_defect_cases_excel_bytes(defect_cases_list):
+    """
+    產出專業排版的『總 Defect Case 追蹤報表 (.xlsx)』：
+    - 分頁 1『Defect Case 總表』：完整收錄所有模組之 Defect Case 明細、立案時間 (日期 & AM/PM)、狀態條件格式與下拉選單、篩選器與凍結窗格
+    - 分頁 2『模組與類型統計』：以動態 COUNTIFS / SUM 公式彙整各製程模組與 Defect Type 件數、結案率，並內嵌模組案件統計圖表
+    """
+    cases = list(defect_cases_list or [])
+    sig = tuple(
+        (
+            c.get("db_key", ""),
+            c.get("issue_id", ""),
+            c.get("wafer_id", ""),
+            c.get("filed_time", ""),
+            c.get("Status", ""),
+            c.get("Module", ""),
+            c.get("proc_section", ""),
+            c.get("proc_step", ""),
+            c.get("Tool ID", ""),
+            c.get("Defect Type", ""),
+            c.get("defect_desc", ""),
+            c.get("_raw_feedback", ""),
+            c.get("defect_img_url", ""),
+            str(c.get("closure_meta") or ""),
+        )
+        for c in cases
+    )
+    cached_xl = st.session_state.get("_cc_total_defect_xlsx_cache")
+    if cached_xl and cached_xl.get("sig") == sig:
+        return cached_xl["bytes"]
+
+    headers = [
+        "項次",
+        "Issue ID",
+        "Wafer ID",
+        "立案時間",
+        "Status",
+        "Module",
+        "製程Section",
+        "製程步驟",
+        "檢驗站點",
+        "Tool ID",
+        "Tool Name",
+        "發現異常人員",
+        "重新進站時間",
+        "重新進站收件人",
+        "Defect Type",
+        "異常事實 (Defect Description)",
+        "Feedback 分析與對策",
+        "Defect 圖片連結",
+        "結案報告",
+    ]
+
+    prepared_rows = []
+    distinct_dtypes = []
+    for idx_1, dc in enumerate(cases, 1):
+        c_iss = str(dc.get("issue_id", "")).strip()
+        c_wid = str(dc.get("wafer_id", "")).strip()
+        c_ftime = format_filed_date_ampm_str(dc.get("filed_time", "")) or format_filed_date_ampm_str(dc.get("detect_time_raw", ""))
+        c_st = normalize_case_track_status(dc.get("Status", "Open"))
+        c_mod = str(dc.get("Module", "")).strip()
+        c_psec = str(dc.get("proc_section", "")).strip()
+        c_pstep = str(dc.get("proc_step", "")).strip()
+        c_pdesc = str(dc.get("proc_step_desc", "")).strip()
+        proc_step_disp = f"Step {c_pstep}: {c_pdesc}".strip(": ") if (c_pstep or c_pdesc) else ""
+
+        c_step = str(dc.get("step", "")).strip()
+        c_desc = str(dc.get("step_desc", "")).strip()
+        sub_i = int(dc.get("sub_defect_idx", 1) or 1)
+        sub_tot = int(dc.get("sub_defect_total", 1) or 1)
+        sub_tag = f" (同站 {sub_i}/{sub_tot})" if sub_tot > 1 else ""
+        insp_step_disp = (f"Step {c_step}: {c_desc}".strip(": ") + sub_tag) if (c_step or c_desc) else ""
+
+        c_tid = str(dc.get("Tool ID", "")).strip()
+        c_tname = str(dc.get("Tool Name", "")).strip()
+        c_owner = str(dc.get("detect_owner", "")).strip()
+
+        re_t_str, has_re_t = _format_issue_time_ampm(dc.get("reentry_time_raw", ""))
+        re_disp = re_t_str.replace("\n", " ") if has_re_t else ""
+        nxt_own = str(dc.get("next_stage_owner", "")).strip()
+
+        c_dtype = str(dc.get("Defect Type", "")).strip() or "待分類"
+        if c_dtype not in distinct_dtypes:
+            distinct_dtypes.append(c_dtype)
+        c_def_desc = str(dc.get("defect_desc", "")).strip()
+        clean_fb = strip_case_rich_tags(dc.get("_raw_feedback", "")).strip()
+
+        parsed_imgs = parse_result_image_urls(dc.get("defect_img_url", ""))
+        http_imgs = [u for u in parsed_imgs if u.lower().startswith(("http://", "https://"))]
+        inlined_cnt = len(parsed_imgs) - len(http_imgs)
+        if http_imgs and inlined_cnt > 0:
+            img_disp = "\n".join(http_imgs) + f"\n(另含 {inlined_cnt} 張內嵌圖片)"
+        elif http_imgs:
+            img_disp = "\n".join(http_imgs)
+        elif inlined_cnt > 0:
+            img_disp = f"(已上傳 {inlined_cnt} 張圖片，同步圖床中)"
+        else:
+            img_disp = ""
+
+        cr_meta = dc.get("closure_meta") or {}
+        cr_mode = str(cr_meta.get("mode", ""))
+        if cr_mode == "url" and cr_meta.get("url"):
+            cr_disp = str(cr_meta["url"]).strip()
+            cr_link = cr_disp
+        elif cr_mode == "chunks":
+            cr_disp = f"已上傳檔案: {cr_meta.get('name', '結案報告')}"
+            cr_link = ""
+        else:
+            cr_disp = "未上傳"
+            cr_link = ""
+
+        prepared_rows.append({
+            "values": [
+                idx_1,
+                c_iss,
+                c_wid,
+                c_ftime,
+                c_st,
+                c_mod,
+                c_psec,
+                proc_step_disp,
+                insp_step_disp,
+                c_tid,
+                c_tname,
+                c_owner,
+                re_disp,
+                nxt_own,
+                c_dtype,
+                c_def_desc,
+                clean_fb,
+                img_disp,
+                cr_disp,
+            ],
+            "first_http_img": (http_imgs[0] if len(http_imgs) == 1 else ""),
+            "cr_link": cr_link,
+        })
+
+    if not HAS_OPENPYXL_GEN:
+        out_b = _generate_minimal_xlsx_fallback_bytes(headers, [r["values"] for r in prepared_rows])
+        st.session_state["_cc_total_defect_xlsx_cache"] = {"sig": sig, "bytes": out_b}
+        return out_b
+
+    tw_tz_x = datetime.timezone(datetime.timedelta(hours=8))
+    now_x_str = datetime.datetime.now(tw_tz_x).strftime("%Y/%m/%d %H:%M")
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Defect Case 總表"
+    ws.views.sheetView[0].showGridLines = True
+
+    FONT_NAME = "Microsoft JhengHei"
+    NAVY_HEX = "123552"
+    SUB_BG_HEX = "EEF3F8"
+    ZEBRA_HEX = "F8FAFC"
+    BORDER_HEX = "D0D7DE"
+
+    thin_side = XlSide(border_style="thin", color=BORDER_HEX)
+    med_navy_bottom = XlSide(border_style="medium", color=NAVY_HEX)
+    cell_border = XlBorder(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    hdr_border = XlBorder(
+        left=XlSide(border_style="thin", color="2B547E"),
+        right=XlSide(border_style="thin", color="2B547E"),
+        top=med_navy_bottom,
+        bottom=med_navy_bottom,
+    )
+
+    # 頂部報表標題橫幅 (Row 1 ~ Row 2)
+    n_cols_xl = len(headers)
+    last_col_let = xl_get_col_letter(n_cols_xl)
+    ws.merge_cells(f"A1:{last_col_let}1")
+    ws["A1"] = "TSRI Lot Tracing System — Total Defect Case 異常與改善追蹤總表"
+    ws["A1"].font = XlFont(name=FONT_NAME, size=15, bold=True, color="FFFFFF")
+    ws["A1"].fill = XlPatternFill(fill_type="solid", fgColor=NAVY_HEX)
+    ws["A1"].alignment = XlAlignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[1].height = 32
+
+    ws.merge_cells(f"A2:{last_col_let}2")
+    open_cnt = sum(1 for r in prepared_rows if r["values"][4] == "Open")
+    ongoing_cnt = sum(1 for r in prepared_rows if r["values"][4] == "Ongoing")
+    close_cnt = sum(1 for r in prepared_rows if r["values"][4] == "Close")
+    ws["A2"] = (
+        f"匯出時間：{now_x_str} (UTC+8)   ｜   總案件數：{len(prepared_rows)} 件   "
+        f"（Open：{open_cnt} 件 ／ Ongoing：{ongoing_cnt} 件 ／ Close：{close_cnt} 件）"
+    )
+    ws["A2"].font = XlFont(name=FONT_NAME, size=10, bold=True, color="123552")
+    ws["A2"].fill = XlPatternFill(fill_type="solid", fgColor=SUB_BG_HEX)
+    ws["A2"].alignment = XlAlignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[2].height = 22
+
+    # 表頭列 (Row 3)
+    HDR_ROW = 3
+    ws.row_dimensions[HDR_ROW].height = 28
+    hdr_fill = XlPatternFill(fill_type="solid", fgColor="1B4965")
+    hdr_font = XlFont(name=FONT_NAME, size=10.5, bold=True, color="FFFFFF")
+    for c_i, h_text in enumerate(headers, 1):
+        hc = ws.cell(row=HDR_ROW, column=c_i, value=h_text)
+        hc.font = hdr_font
+        hc.fill = hdr_fill
+        hc.border = hdr_border
+        hc.alignment = XlAlignment(horizontal="center", vertical="center", wrap_text=True)
+
+    status_fills = {
+        "Open": XlPatternFill(fill_type="solid", fgColor="FFE3E3"),
+        "Ongoing": XlPatternFill(fill_type="solid", fgColor="D3F9D8"),
+        "Close": XlPatternFill(fill_type="solid", fgColor="E9ECEF"),
+    }
+    status_fonts = {
+        "Open": XlFont(name=FONT_NAME, size=10, bold=True, color="C92A2A"),
+        "Ongoing": XlFont(name=FONT_NAME, size=10, bold=True, color="2B8A3E"),
+        "Close": XlFont(name=FONT_NAME, size=10, bold=True, color="495057"),
+    }
+    zebra_fill = XlPatternFill(fill_type="solid", fgColor=ZEBRA_HEX)
+    white_fill = XlPatternFill(fill_type="solid", fgColor="FFFFFF")
+    center_cols = {1, 2, 3, 4, 5, 6, 10, 12, 13, 14}
+
+    DATA_START_ROW = 4
+    if not prepared_rows:
+        ws.merge_cells(f"A4:{last_col_let}4")
+        c_empty = ws.cell(row=4, column=1, value="目前尚無任何 Defect Case 紀錄")
+        c_empty.font = XlFont(name=FONT_NAME, size=10.5, italic=True, color="868E96")
+        c_empty.alignment = XlAlignment(horizontal="center", vertical="center")
+        ws.row_dimensions[4].height = 28
+        data_end_row = 4
+    else:
+        for offset_r, r_item in enumerate(prepared_rows):
+            cur_r = DATA_START_ROW + offset_r
+            vals = r_item["values"]
+            row_base_fill = zebra_fill if (offset_r % 2 == 1) else white_fill
+            max_lines_in_row = 1
+
+            for c_i, val in enumerate(vals, 1):
+                cell = ws.cell(row=cur_r, column=c_i, value=val)
+                cell.border = cell_border
+                s_val = str(val or "")
+                line_est = max(1, len(s_val.splitlines()))
+                if c_i in (16, 17) and len(s_val) > 26:
+                    line_est = max(line_est, (len(s_val) // 26) + 1)
+                if line_est > max_lines_in_row:
+                    max_lines_in_row = line_est
+
+                if c_i == 5:
+                    st_k = normalize_case_track_status(s_val)
+                    cell.fill = status_fills.get(st_k, white_fill)
+                    cell.font = status_fonts.get(st_k, XlFont(name=FONT_NAME, size=10, bold=True))
+                    cell.alignment = XlAlignment(horizontal="center", vertical="center")
+                elif c_i == 2:
+                    cell.fill = row_base_fill
+                    cell.font = XlFont(name=FONT_NAME, size=10, bold=True, color="123552")
+                    cell.alignment = XlAlignment(horizontal="center", vertical="center")
+                elif c_i == 3:
+                    cell.fill = row_base_fill
+                    cell.font = XlFont(name=FONT_NAME, size=10, bold=True, color="212529")
+                    cell.alignment = XlAlignment(horizontal="center", vertical="center")
+                elif c_i == 18 and r_item["first_http_img"]:
+                    cell.fill = row_base_fill
+                    cell.hyperlink = r_item["first_http_img"]
+                    cell.font = XlFont(name=FONT_NAME, size=9.5, underline="single", color="0D6EFD")
+                    cell.alignment = XlAlignment(horizontal="left", vertical="center", wrap_text=True)
+                elif c_i == 19 and r_item["cr_link"]:
+                    cell.fill = row_base_fill
+                    cell.hyperlink = r_item["cr_link"]
+                    cell.font = XlFont(name=FONT_NAME, size=9.5, underline="single", color="0D6EFD")
+                    cell.alignment = XlAlignment(horizontal="center", vertical="center", wrap_text=True)
+                else:
+                    cell.fill = row_base_fill
+                    cell.font = XlFont(name=FONT_NAME, size=10, bold=(c_i in (4, 15)), color="212529")
+                    h_al = "center" if c_i in center_cols else "left"
+                    cell.alignment = XlAlignment(horizontal=h_al, vertical="center", wrap_text=True)
+
+            ws.row_dimensions[cur_r].height = min(135, max(24, max_lines_in_row * 16 + 8))
+        data_end_row = DATA_START_ROW + len(prepared_rows) - 1
+
+        # Status 下拉選單驗證與動態條件格式 (於 Excel 內直接切換 Open / Ongoing / Close 時自動變色)
+        dv_status = XlDataValidation(type="list", formula1='"Open,Ongoing,Close"', allow_blank=False)
+        ws.add_data_validation(dv_status)
+        st_range = f"E{DATA_START_ROW}:E{data_end_row}"
+        dv_status.add(st_range)
+        for st_lbl_cf in ("Open", "Ongoing", "Close"):
+            ws.conditional_formatting.add(
+                st_range,
+                XlCellIsRule(
+                    operator="equal",
+                    formula=[f'"{st_lbl_cf}"'],
+                    stopIfTrue=True,
+                    fill=status_fills[st_lbl_cf],
+                    font=status_fonts[st_lbl_cf],
+                ),
+            )
+
+    ws.freeze_panes = "D4"
+    ws.auto_filter.ref = f"A{HDR_ROW}:{last_col_let}{data_end_row}"
+
+    col_widths_xl = [6, 13, 14, 15, 11, 10, 22, 24, 24, 12, 16, 14, 18, 14, 16, 34, 40, 32, 22]
+    for c_i, w_val in enumerate(col_widths_xl, 1):
+        ws.column_dimensions[xl_get_col_letter(c_i)].width = w_val
+
+    # =====================================================================
+    # 分頁 2：模組與類型統計 (Summary Dashboard + 動態公式 + 圖表)
+    # =====================================================================
+    ws_sum = wb.create_sheet(title="模組與類型統計")
+    ws_sum.views.sheetView[0].showGridLines = True
+
+    ws_sum.merge_cells("A1:G1")
+    ws_sum["A1"] = "Defect Case 模組與缺陷類型統計總覽 (Summary Dashboard)"
+    ws_sum["A1"].font = XlFont(name=FONT_NAME, size=14, bold=True, color="FFFFFF")
+    ws_sum["A1"].fill = XlPatternFill(fill_type="solid", fgColor=NAVY_HEX)
+    ws_sum["A1"].alignment = XlAlignment(horizontal="left", vertical="center", indent=1)
+    ws_sum.row_dimensions[1].height = 30
+
+    ws_sum["A3"] = "📌 各製程模組 (Module) 案件狀態統計"
+    ws_sum["A3"].font = XlFont(name=FONT_NAME, size=11.5, bold=True, color="123552")
+    ws_sum.row_dimensions[3].height = 22
+
+    sum_headers = ["Module", "Open", "Ongoing", "Close", "未結案數", "總案件數", "結案率"]
+    ws_sum.row_dimensions[4].height = 25
+    for c_i, sh_txt in enumerate(sum_headers, 1):
+        sc = ws_sum.cell(row=4, column=c_i, value=sh_txt)
+        sc.font = hdr_font
+        sc.fill = hdr_fill
+        sc.border = hdr_border
+        sc.alignment = XlAlignment(horizontal="center", vertical="center")
+
+    sheet1_ref = "'Defect Case 總表'"
+    mod_end_r = max(DATA_START_ROW, data_end_row)
+    has_real_rows = len(prepared_rows) > 0
+
+    for m_offset, mod_nm in enumerate(CASE_CENTER_MODULES):
+        r_m = 5 + m_offset
+        ws_sum.row_dimensions[r_m].height = 22
+        r_fill = zebra_fill if (m_offset % 2 == 1) else white_fill
+
+        c_m = ws_sum.cell(row=r_m, column=1, value=mod_nm)
+        c_m.font = XlFont(name=FONT_NAME, size=10, bold=True, color="123552")
+        c_m.fill = r_fill
+        c_m.border = cell_border
+        c_m.alignment = XlAlignment(horizontal="center", vertical="center")
+
+        if has_real_rows:
+            f_open = f'=COUNTIFS({sheet1_ref}!$F${DATA_START_ROW}:$F${mod_end_r}, A{r_m}, {sheet1_ref}!$E${DATA_START_ROW}:$E${mod_end_r}, "Open")'
+            f_ong = f'=COUNTIFS({sheet1_ref}!$F${DATA_START_ROW}:$F${mod_end_r}, A{r_m}, {sheet1_ref}!$E${DATA_START_ROW}:$E${mod_end_r}, "Ongoing")'
+            f_cls = f'=COUNTIFS({sheet1_ref}!$F${DATA_START_ROW}:$F${mod_end_r}, A{r_m}, {sheet1_ref}!$E${DATA_START_ROW}:$E${mod_end_r}, "Close")'
+        else:
+            f_open = f_ong = f_cls = 0
+
+        for col_idx_s, f_val in ((2, f_open), (3, f_ong), (4, f_cls)):
+            cc_s = ws_sum.cell(row=r_m, column=col_idx_s, value=f_val)
+            cc_s.font = XlFont(name=FONT_NAME, size=10, color="212529")
+            cc_s.fill = r_fill
+            cc_s.border = cell_border
+            cc_s.alignment = XlAlignment(horizontal="center", vertical="center")
+            cc_s.number_format = "0"
+
+        c_active = ws_sum.cell(row=r_m, column=5, value=f"=B{r_m}+C{r_m}")
+        c_active.font = XlFont(name=FONT_NAME, size=10, bold=True, color="C92A2A")
+        c_active.fill = r_fill
+        c_active.border = cell_border
+        c_active.alignment = XlAlignment(horizontal="center", vertical="center")
+        c_active.number_format = "0"
+
+        c_tot = ws_sum.cell(row=r_m, column=6, value=f"=SUM(B{r_m}:D{r_m})")
+        c_tot.font = XlFont(name=FONT_NAME, size=10, bold=True, color="212529")
+        c_tot.fill = r_fill
+        c_tot.border = cell_border
+        c_tot.alignment = XlAlignment(horizontal="center", vertical="center")
+        c_tot.number_format = "0"
+
+        c_rate = ws_sum.cell(row=r_m, column=7, value=f"=IFERROR(D{r_m}/F{r_m}, 0)")
+        c_rate.font = XlFont(name=FONT_NAME, size=10, color="198754")
+        c_rate.fill = r_fill
+        c_rate.border = cell_border
+        c_rate.alignment = XlAlignment(horizontal="center", vertical="center")
+        c_rate.number_format = "0.0%"
+
+    tot_row_m = 5 + len(CASE_CENTER_MODULES)
+    ws_sum.row_dimensions[tot_row_m].height = 24
+    tot_fill = XlPatternFill(fill_type="solid", fgColor=SUB_BG_HEX)
+    c_tlbl = ws_sum.cell(row=tot_row_m, column=1, value="Total 合計")
+    c_tlbl.font = XlFont(name=FONT_NAME, size=10.5, bold=True, color="123552")
+    c_tlbl.fill = tot_fill
+    c_tlbl.border = hdr_border
+    c_tlbl.alignment = XlAlignment(horizontal="center", vertical="center")
+
+    for col_i_t in range(2, 7):
+        col_l = xl_get_col_letter(col_i_t)
+        ct_cell = ws_sum.cell(row=tot_row_m, column=col_i_t, value=f"=SUM({col_l}5:{col_l}{tot_row_m - 1})")
+        ct_cell.font = XlFont(name=FONT_NAME, size=10.5, bold=True, color="123552")
+        ct_cell.fill = tot_fill
+        ct_cell.border = hdr_border
+        ct_cell.alignment = XlAlignment(horizontal="center", vertical="center")
+        ct_cell.number_format = "0"
+
+    c_trate = ws_sum.cell(row=tot_row_m, column=7, value=f"=IFERROR(D{tot_row_m}/F{tot_row_m}, 0)")
+    c_trate.font = XlFont(name=FONT_NAME, size=10.5, bold=True, color="123552")
+    c_trate.fill = tot_fill
+    c_trate.border = hdr_border
+    c_trate.alignment = XlAlignment(horizontal="center", vertical="center")
+    c_trate.number_format = "0.0%"
+
+    # Defect Type 分布統計表
+    dt_start_hdr = tot_row_m + 2
+    ws_sum.cell(row=dt_start_hdr, column=1, value="🏷️ 各缺陷類型 (Defect Type) 數量分布").font = XlFont(
+        name=FONT_NAME, size=11.5, bold=True, color="123552"
+    )
+    dt_tbl_hdr = dt_start_hdr + 1
+    ws_sum.row_dimensions[dt_tbl_hdr].height = 24
+    for c_i, h_dt in enumerate(["Defect Type", "案件數", "佔比"], 1):
+        hc_d = ws_sum.cell(row=dt_tbl_hdr, column=c_i, value=h_dt)
+        hc_d.font = hdr_font
+        hc_d.fill = hdr_fill
+        hc_d.border = hdr_border
+        hc_d.alignment = XlAlignment(horizontal="center", vertical="center")
+
+    dtype_list_for_sum = distinct_dtypes if distinct_dtypes else ["待分類"]
+    for d_off, dt_nm in enumerate(dtype_list_for_sum):
+        rr_d = dt_tbl_hdr + 1 + d_off
+        ws_sum.row_dimensions[rr_d].height = 21
+        rf_d = zebra_fill if (d_off % 2 == 1) else white_fill
+
+        cd1 = ws_sum.cell(row=rr_d, column=1, value=dt_nm)
+        cd1.font = XlFont(name=FONT_NAME, size=10, bold=True, color="212529")
+        cd1.fill = rf_d
+        cd1.border = cell_border
+        cd1.alignment = XlAlignment(horizontal="left", vertical="center")
+
+        f_dt_cnt = f"=COUNTIF({sheet1_ref}!$O${DATA_START_ROW}:$O${mod_end_r}, A{rr_d})" if has_real_rows else 0
+        cd2 = ws_sum.cell(row=rr_d, column=2, value=f_dt_cnt)
+        cd2.font = XlFont(name=FONT_NAME, size=10, color="212529")
+        cd2.fill = rf_d
+        cd2.border = cell_border
+        cd2.alignment = XlAlignment(horizontal="center", vertical="center")
+        cd2.number_format = "0"
+
+        cd3 = ws_sum.cell(row=rr_d, column=3, value=f"=IFERROR(B{rr_d}/$F${tot_row_m}, 0)")
+        cd3.font = XlFont(name=FONT_NAME, size=10, color="495057")
+        cd3.fill = rf_d
+        cd3.border = cell_border
+        cd3.alignment = XlAlignment(horizontal="center", vertical="center")
+        cd3.number_format = "0.0%"
+
+    # 內嵌各模組 Defect Case 狀態堆疊長條圖
+    chart_mod = XlBarChart()
+    chart_mod.type = "col"
+    chart_mod.grouping = "stacked"
+    chart_mod.overlap = 100
+    chart_mod.title = "各製程模組 Defect Case 狀態分布"
+    chart_mod.y_axis.title = "案件數"
+    chart_mod.x_axis.title = "Module"
+    chart_mod.width = 16.5
+    chart_mod.height = 10.5
+
+    data_ref = XlReference(ws_sum, min_col=2, min_row=4, max_col=4, max_row=tot_row_m - 1)
+    cats_ref = XlReference(ws_sum, min_col=1, min_row=5, max_row=tot_row_m - 1)
+    chart_mod.add_data(data_ref, titles_from_data=True)
+    chart_mod.set_categories(cats_ref)
+    series_hex = ["DC3545", "28A745", "6C757D"]
+    for s_i, hx in enumerate(series_hex):
+        if s_i < len(chart_mod.series):
+            chart_mod.series[s_i].graphicalProperties.solidFill = hx
+    ws_sum.add_chart(chart_mod, "I3")
+
+    for c_i, w_s in enumerate([18, 12, 12, 12, 13, 13, 13], 1):
+        ws_sum.column_dimensions[xl_get_col_letter(c_i)].width = w_s
+
+    out_xl = BytesIO()
+    wb.save(out_xl)
+    xl_bytes = out_xl.getvalue()
+    st.session_state["_cc_total_defect_xlsx_cache"] = {"sig": sig, "bytes": xl_bytes}
+    return xl_bytes
+
 def _clean_md_html(raw_html):
     """移除 HTML 多行字串每行前導空白，徹底杜絕 Markdown CommonMark 因縮排 >= 4 空白誤判為程式碼區塊"""
     return "\n".join(ln.lstrip() for ln in str(raw_html).splitlines() if ln.strip())
@@ -9316,8 +10018,7 @@ def render_case_center_fragment(
                 if st.button(f"CCTOOL-{b_idx}", key=f"cc_hid_tool_{b_idx}_{ver_cur}"):
                     clicked_from_pill = (active_mod_for_btns, t_it_b)
         elif view_mode == "SPC OOC Case":
-            vis_ooc_btns = [c for c in ooc_cases_list if (not active_mod_for_btns or c["Module"] == active_mod_for_btns)]
-            for o_idx, o_case in enumerate(vis_ooc_btns):
+            for o_idx, o_case in enumerate(ooc_cases_list):
                 if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
                     clicked_abnormal_case = o_case
                 if st.button(f"CCRPTOOC-{o_idx}", key=f"cc_hid_rptooc_{o_idx}_{ver_cur}"):
@@ -9325,8 +10026,7 @@ def render_case_center_fragment(
                 if st.button(f"CCCRPTOOC-{o_idx}", key=f"cc_hid_crptooc_{o_idx}_{ver_cur}"):
                     clicked_closure_report_case = o_case
         elif view_mode == "Defect Case":
-            vis_def_btns = [c for c in defect_cases_list if (not active_mod_for_btns or c["Module"] == active_mod_for_btns)]
-            for d_idx, d_case in enumerate(vis_def_btns):
+            for d_idx, d_case in enumerate(defect_cases_list):
                 if st.button(f"CCDEF-{d_idx}", key=f"cc_hid_def_{d_idx}_{ver_cur}"):
                     clicked_abnormal_case = d_case
                 if st.button(f"CCRPTDEF-{d_idx}", key=f"cc_hid_rptdef_{d_idx}_{ver_cur}"):
@@ -9662,7 +10362,7 @@ def render_case_center_fragment(
         border-right: none;
     }
     table.cc-case-wide-table {
-        min-width: 1460px;
+        min-width: 1540px;
     }
     .cc-crpt-dl-btn {
         cursor: pointer;
@@ -9874,16 +10574,43 @@ def render_case_center_fragment(
 
     elif view_mode == "SPC OOC Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        st.markdown(
-            f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
-            f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
-            f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-            f"（點擊案件列或『📤 上傳報告』可編輯圖文、Status 與上傳結案報告；點擊『📥 輸出 PPT』可直接下載單頁可編輯 Defect Report）</span></div>",
-            unsafe_allow_html=True,
-        )
-        vis_ooc = [c for c in ooc_cases_list if (not active_mod or c["Module"] == active_mod)]
-        if not vis_ooc:
-            if active_mod and ooc_cases_list:
+        ooc_h1, ooc_h_srch = st.columns([5.8, 1.6], vertical_alignment="center")
+        with ooc_h1:
+            st.markdown(
+                f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
+                f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
+                f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
+                f"（點擊案件列可編輯立案時間、Status、Feedback 與結案報告；點擊『📥 輸出 PPT』可下載單頁 Defect Report）</span></div>",
+                unsafe_allow_html=True,
+            )
+        with ooc_h_srch:
+            ooc_wid_q_raw = st.text_input(
+                "ooc_case_wid_search",
+                placeholder="🔎 輸入搜尋 Wafer ID...",
+                key="cc_ooc_wid_search_input",
+                label_visibility="collapsed",
+            )
+        ooc_wid_q = str(ooc_wid_q_raw or "").strip().upper()
+        vis_ooc_pairs = [
+            (orig_i, c)
+            for orig_i, c in enumerate(ooc_cases_list)
+            if (not active_mod or c["Module"] == active_mod)
+            and (not ooc_wid_q or ooc_wid_q in str(c.get("wafer_id", "")).strip().upper())
+        ]
+        if not vis_ooc_pairs:
+            if ooc_wid_q:
+                other_mod_hits_o = [
+                    c for c in ooc_cases_list
+                    if ooc_wid_q in str(c.get("wafer_id", "")).strip().upper()
+                ]
+                if active_mod and other_mod_hits_o:
+                    st.info(
+                        f"🔎 目前 **{active_mod}** 模組查無 Wafer ID 包含「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case。"
+                        f"（💡 其他模組共有 {len(other_mod_hits_o)} 件符合，再次點擊上方 Module 總表 `{active_mod}` 取消勾選即可檢視全部模組）"
+                    )
+                else:
+                    st.info(f"🔎 查無 Wafer ID 包含「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case 紀錄。")
+            elif active_mod and ooc_cases_list:
                 st.info(f"🎉 目前 **{active_mod}** 模組無任何 SPC OOC Case。（💡 其他模組共有 {len(ooc_cases_list)} 件，可點擊上方 Module 總表切換模組，或再次點擊 `{active_mod}` 取消勾選以檢視全部模組案件）")
             else:
                 st.success("🎉 目前無任何 SPC OOC Case 紀錄。")
@@ -9895,25 +10622,26 @@ def render_case_center_fragment(
                 <table class="cc-detail-table cc-case-wide-table">
                     <thead>
                         <tr>
-                            <th style="width: 6.5%; text-align: center;">Issue ID</th>
+                            <th style="width: 6%; text-align: center;">Issue ID</th>
                             <th style="width: 6.5%; text-align: center;">Wafer ID</th>
+                            <th style="width: 6.5%; text-align: center;">立案時間</th>
                             <th style="width: 4.5%; text-align: center;">Module</th>
-                            <th style="width: 8.5%;">製程Section</th>
-                            <th style="width: 9.5%;">製程步驟</th>
-                            <th style="width: 6%; text-align: center;">Tool ID</th>
-                            <th style="width: 7%;">Tool Name</th>
+                            <th style="width: 8%;">製程Section</th>
+                            <th style="width: 9%;">製程步驟</th>
+                            <th style="width: 5.5%; text-align: center;">Tool ID</th>
+                            <th style="width: 6.5%;">Tool Name</th>
                             <th style="width: 5.5%; text-align: center;">Status</th>
-                            <th style="width: 10%;">SPC Group</th>
-                            <th style="width: 12%;">Feedback</th>
-                            <th style="width: 11%;">SPC Chart</th>
-                            <th style="width: 6.5%; text-align: center;">Defect Report</th>
-                            <th style="width: 6.5%; text-align: center;">結案報告</th>
+                            <th style="width: 9.5%;">SPC Group</th>
+                            <th style="width: 11.5%;">Feedback</th>
+                            <th style="width: 10%;">SPC Chart</th>
+                            <th style="width: 5.5%; text-align: center;">Defect Report</th>
+                            <th style="width: 5.5%; text-align: center;">結案報告</th>
                         </tr>
                     </thead>
                     <tbody>
                 """,
             ]
-            for o_idx, oc in enumerate(vis_ooc):
+            for o_idx, oc in vis_ooc_pairs:
                 c_iss = oc.get("issue_id", "")
                 c_mod = oc["Module"]
                 c_psec = oc.get("proc_section", "")
@@ -9924,6 +10652,7 @@ def render_case_center_fragment(
                 c_st = normalize_case_track_status(oc.get("Status", "Open"))
                 c_grp = oc.get("spc_group", "")
                 c_wid = oc.get("wafer_id", "")
+                c_ftime = oc.get("filed_time", "")
                 c_step = oc.get("step", "")
                 c_desc = oc.get("step_desc", "")
                 c_val = oc.get("spc_val", "")
@@ -9937,7 +10666,7 @@ def render_case_center_fragment(
                 fb_html = (
                     render_case_rich_html(raw_fb)
                     if raw_fb
-                    else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並更新 Status)</span>"
+                    else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並更新 Status 與立案時間)</span>"
                 )
                 iss_cell_html = (
                     f"<div style='font-weight:900; color:#123552; background:#e7f5ff; border:1px solid #a5d8ff; "
@@ -9947,6 +10676,7 @@ def render_case_center_fragment(
                 wid_cell_html = (
                     f"<div style='font-size:13px; font-weight:700; color:#212529;'>{html_lib.escape(c_wid)}</div>"
                 )
+                ftime_cell_html = render_filed_time_cell_html(c_ftime)
                 det_sub_html = (
                     f"<div style='font-size:11px; color:#868e96; margin-top:3px;'>量測: S{html_lib.escape(c_step)} {html_lib.escape(c_desc)}</div>"
                     if str(c_pstep) != str(c_step) else ""
@@ -9999,9 +10729,10 @@ def render_case_center_fragment(
 
                 ooc_parts.append(
                     f"<tr class='cc-clickable-tr' data-cc-target-key='{t_key_ooc}' data-cc-btn='{t_lbl_ooc}' "
-                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) Feedback、Status 與結案報告'>"
+                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) 立案時間、Feedback、Status 與結案報告'>"
                     f"<td style='text-align:center; vertical-align:middle;'>{iss_cell_html}</td>"
                     f"<td style='text-align:center; vertical-align:middle;'>{wid_cell_html}</td>"
+                    f"<td style='text-align:center; vertical-align:middle;'>{ftime_cell_html}</td>"
                     f"<td style='text-align:center; vertical-align:middle;'>{html_lib.escape(c_mod)}</td>"
                     f"<td style='vertical-align:middle; font-weight:600; color:#123552;'>{html_lib.escape(c_psec)}</td>"
                     f"<td style='vertical-align:middle;'>{pstep_cell_html}</td>"
@@ -10020,16 +10751,56 @@ def render_case_center_fragment(
 
     elif view_mode == "Defect Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        st.markdown(
-            f"<div style='font-size: 17px; font-weight: bold; margin-bottom: 8px;'>"
-            f"🔍 {mod_scope_lbl} — Defect Case 追蹤明細 "
-            f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-            f"（點擊案件列或『📤 上傳報告』可編輯圖文、Status、Defect Type 與上傳結案報告；點擊『📥 輸出 PPT』可直接下載單頁可編輯 Defect Report）</span></div>",
-            unsafe_allow_html=True,
-        )
-        vis_def = [c for c in defect_cases_list if (not active_mod or c["Module"] == active_mod)]
-        if not vis_def:
-            if active_mod and defect_cases_list:
+        dc_h_title, dc_h_search, dc_h_export = st.columns([4.75, 1.45, 1.20], vertical_alignment="center")
+        with dc_h_title:
+            st.markdown(
+                f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
+                f"🔍 {mod_scope_lbl} — Defect Case 追蹤明細 "
+                f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
+                f"（點擊案件列可編輯立案時間、Status、Defect Type、Feedback 與結案報告；點擊『📥 輸出 PPT』可下載單頁 Defect Report）</span></div>",
+                unsafe_allow_html=True,
+            )
+        with dc_h_search:
+            def_wid_q_raw = st.text_input(
+                "defect_case_wid_search",
+                placeholder="🔎 輸入搜尋 Wafer ID...",
+                key="cc_defect_wid_search_input",
+                label_visibility="collapsed",
+            )
+        with dc_h_export:
+            tw_tz_xl = datetime.timezone(datetime.timedelta(hours=8))
+            xl_dt_tag = datetime.datetime.now(tw_tz_xl).strftime("%Y%m%d")
+            xlsx_total_bytes = generate_total_defect_cases_excel_bytes(defect_cases_list)
+            st.download_button(
+                label="📊 輸出總 Defect Excel",
+                data=xlsx_total_bytes,
+                file_name=f"TSRI_Total_Defect_Cases_{xl_dt_tag}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="cc_export_total_defect_xlsx_btn",
+                use_container_width=True,
+            )
+
+        def_wid_q = str(def_wid_q_raw or "").strip().upper()
+        vis_def_pairs = [
+            (orig_i, c)
+            for orig_i, c in enumerate(defect_cases_list)
+            if (not active_mod or c["Module"] == active_mod)
+            and (not def_wid_q or def_wid_q in str(c.get("wafer_id", "")).strip().upper())
+        ]
+        if not vis_def_pairs:
+            if def_wid_q:
+                other_mod_hits_d = [
+                    c for c in defect_cases_list
+                    if def_wid_q in str(c.get("wafer_id", "")).strip().upper()
+                ]
+                if active_mod and other_mod_hits_d:
+                    st.info(
+                        f"🔎 目前 **{active_mod}** 模組查無 Wafer ID 包含「`{def_wid_q_raw.strip()}`」的 Defect Case。"
+                        f"（💡 其他模組共有 {len(other_mod_hits_d)} 件符合，再次點擊上方 Module 總表 `{active_mod}` 取消勾選即可檢視全部模組）"
+                    )
+                else:
+                    st.info(f"🔎 查無 Wafer ID 包含「`{def_wid_q_raw.strip()}`」的 Defect Case 紀錄。")
+            elif active_mod and defect_cases_list:
                 st.info(f"🎉 目前 **{active_mod}** 模組無任何 Defect Case。（💡 其他模組共有 {len(defect_cases_list)} 件，可點擊上方 Module 總表切換模組，或再次點擊 `{active_mod}` 取消勾選以檢視全部模組案件）")
             else:
                 st.success("🎉 目前無任何 Defect Case 紀錄。")
@@ -10041,25 +10812,26 @@ def render_case_center_fragment(
                 <table class="cc-detail-table cc-case-wide-table">
                     <thead>
                         <tr>
-                            <th style="width: 6.5%; text-align: center;">Issue ID</th>
+                            <th style="width: 6%; text-align: center;">Issue ID</th>
                             <th style="width: 6.5%; text-align: center;">Wafer ID</th>
+                            <th style="width: 6.5%; text-align: center;">立案時間</th>
                             <th style="width: 4.5%; text-align: center;">Module</th>
-                            <th style="width: 8.5%;">製程Section</th>
-                            <th style="width: 9.5%;">製程步驟</th>
-                            <th style="width: 6%; text-align: center;">Tool ID</th>
-                            <th style="width: 7%;">Tool Name</th>
+                            <th style="width: 8%;">製程Section</th>
+                            <th style="width: 9%;">製程步驟</th>
+                            <th style="width: 5.5%; text-align: center;">Tool ID</th>
+                            <th style="width: 6.5%;">Tool Name</th>
                             <th style="width: 5.5%; text-align: center;">Status</th>
-                            <th style="width: 10%;">Defect Type</th>
-                            <th style="width: 12%;">Feedback</th>
-                            <th style="width: 11%; text-align: center;">Defect圖片</th>
-                            <th style="width: 6.5%; text-align: center;">Defect Report</th>
-                            <th style="width: 6.5%; text-align: center;">結案報告</th>
+                            <th style="width: 9.5%;">Defect Type</th>
+                            <th style="width: 11.5%;">Feedback</th>
+                            <th style="width: 10%; text-align: center;">Defect圖片</th>
+                            <th style="width: 5.5%; text-align: center;">Defect Report</th>
+                            <th style="width: 5.5%; text-align: center;">結案報告</th>
                         </tr>
                     </thead>
                     <tbody>
                 """,
             ]
-            for d_idx, dc in enumerate(vis_def):
+            for d_idx, dc in vis_def_pairs:
                 c_iss = dc.get("issue_id", "")
                 c_mod = dc["Module"]
                 c_psec = dc.get("proc_section", "")
@@ -10070,6 +10842,7 @@ def render_case_center_fragment(
                 c_st = normalize_case_track_status(dc.get("Status", "Open"))
                 c_dtype = str(dc.get("Defect Type", "")).strip() or "待分類"
                 c_wid = dc.get("wafer_id", "")
+                c_ftime = dc.get("filed_time", "")
                 c_step = dc.get("step", "")
                 c_desc = dc.get("step_desc", "")
                 c_def_desc = str(dc.get("defect_desc", "")).strip()
@@ -10081,7 +10854,7 @@ def render_case_center_fragment(
                 fb_html = (
                     render_case_rich_html(raw_fb)
                     if raw_fb
-                    else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並修改 Status 與 Defect Type)</span>"
+                    else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並修改立案時間、Status 與 Defect Type)</span>"
                 )
                 iss_cell_html = (
                     f"<div style='font-weight:900; color:#123552; background:#e7f5ff; border:1px solid #a5d8ff; "
@@ -10091,6 +10864,7 @@ def render_case_center_fragment(
                 wid_cell_html = (
                     f"<div style='font-size:13px; font-weight:700; color:#212529;'>{html_lib.escape(c_wid)}</div>"
                 )
+                ftime_cell_html = render_filed_time_cell_html(c_ftime)
                 sub_i_d = int(dc.get("sub_defect_idx", 1) or 1)
                 sub_tot_d = int(dc.get("sub_defect_total", 1) or 1)
                 sub_badge_html = (
@@ -10173,9 +10947,10 @@ def render_case_center_fragment(
 
                 def_parts.append(
                     f"<tr class='cc-clickable-tr' data-cc-target-key='{t_key_def}' data-cc-btn='{t_lbl_def}' "
-                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) Feedback、Status、Defect Type 與結案報告'>"
+                    f"title='點擊編輯 {html_lib.escape(c_iss)} ({html_lib.escape(c_wid)} Step {html_lib.escape(c_step)}) 立案時間、Feedback、Status、Defect Type 與結案報告'>"
                     f"<td style='text-align:center; vertical-align:middle;'>{iss_cell_html}</td>"
                     f"<td style='text-align:center; vertical-align:middle;'>{wid_cell_html}</td>"
+                    f"<td style='text-align:center; vertical-align:middle;'>{ftime_cell_html}</td>"
                     f"<td style='text-align:center; vertical-align:middle;'>{html_lib.escape(c_mod)}</td>"
                     f"<td style='vertical-align:middle; font-weight:600; color:#123552;'>{html_lib.escape(c_psec)}</td>"
                     f"<td style='vertical-align:middle;'>{pstep_cell_html}</td>"
@@ -10213,7 +10988,7 @@ def render_case_center_fragment(
                         const btns = pDoc.querySelectorAll('button');
                         for (const b of btns) {
                             const txt = (b.textContent || b.innerText || '').trim();
-                            if (txt === targetLbl || txt.indexOf(targetLbl) !== -1) {
+                            if (txt === targetLbl) {
                                 b.click();
                                 return true;
                             }
@@ -13787,12 +14562,13 @@ with all_tabs[6]:
                 continue
 
             if is_abnormal_case_db_key(raw_tid_val):
-                c_st_p, d_type_p, fb_clean_p, cr_meta_p = unpack_abnormal_case_record_full(
+                c_st_p, d_type_p, fb_clean_p, cr_meta_p, f_time_p = unpack_abnormal_case_record_full(
                     raw_rec_cell, explicit_status=exp_st, explicit_others=exp_oth
                 )
                 abn_m[raw_tid_val.upper()] = {
                     "status": c_st_p,
                     "defect_type": d_type_p,
+                    "filed_time": f_time_p,
                     "feedback": fb_clean_p,
                     "closure_meta": cr_meta_p,
                     "closure_chunks": [],
@@ -14078,6 +14854,7 @@ with all_tabs[6]:
         abn_db_key = str(abn["db_key"]).strip().upper()
         abn_status = normalize_case_track_status(abn.get("status", "Open"))
         abn_dtype = str(abn.get("defect_type", "")).strip()
+        abn_ftime = str(abn.get("filed_time", "")).strip()
         abn_fb_local = str(abn.get("feedback", "")).strip()
 
         # 解析結案報告變更：新上傳檔案 > 新貼上外部連結 > 移除現有報告 > 維持現有報告
@@ -14112,7 +14889,7 @@ with all_tabs[6]:
             final_cr_meta = prev_cr_meta
 
         packed_abn_local = pack_abnormal_case_record(
-            abn_status, abn_fb_local, defect_type=abn_dtype, closure_meta=final_cr_meta
+            abn_status, abn_fb_local, defect_type=abn_dtype, closure_meta=final_cr_meta, filed_time=abn_ftime
         )
 
         std_cc_cols_ab = ["Module", "Tool ID", "Tool Name", "Had Downtime", "Downtime Hours", "Tool Record", "Updated At"]
@@ -14178,6 +14955,7 @@ with all_tabs[6]:
             db_k=abn_db_key,
             st_s=abn_status,
             dt_s=abn_dtype,
+            ft_s=abn_ftime,
             cr_meta_s=dict(final_cr_meta),
             cr_chunks_s=(list(new_cr_chunks) if new_cr_chunks is not None else None),
             ts_s=now_ab_str,
@@ -14201,7 +14979,7 @@ with all_tabs[6]:
                         return f"結案報告分段 {ch_idx+1} 同步失敗 ({r_ch.status_code}): {r_ch.text[:160]}"
 
             res_fb = _resolve_pasted_images_before_save(ab_snap.get("feedback", ""))
-            pk_cloud = pack_abnormal_case_record(st_s, res_fb, defect_type=dt_s, closure_meta=cr_meta_s)
+            pk_cloud = pack_abnormal_case_record(st_s, res_fb, defect_type=dt_s, closure_meta=cr_meta_s, filed_time=ft_s)
             pl_ab = {
                 "action": "update_tool_case",
                 "module": ab_snap["module"],
@@ -14481,6 +15259,14 @@ with all_tabs[6]:
                                 c_status = normalize_case_track_status(saved_abn.get("status", "Open"))
                                 c_fb = str(saved_abn.get("feedback", "")).strip()
                                 c_cr_meta = dict(saved_abn.get("closure_meta") or {})
+                                raw_saved_ft_o = str(saved_abn.get("filed_time", "")).strip()
+                                if raw_saved_ft_o.upper() == "NONE":
+                                    eff_ft_o, is_cust_ft_o = "", True
+                                elif format_filed_date_ampm_str(raw_saved_ft_o):
+                                    eff_ft_o, is_cust_ft_o = format_filed_date_ampm_str(raw_saved_ft_o), True
+                                else:
+                                    eff_ft_o = format_filed_date_ampm_str(raw_fco_t) or format_filed_date_ampm_str(saved_abn.get("updated_at", ""))
+                                    is_cust_ft_o = False
 
                                 tgt_num = _parse_first_float(tgt_list_cc[r_idx])
                                 ucl_num = _parse_first_float(ucl_list_cc[r_idx])
@@ -14508,6 +15294,8 @@ with all_tabs[6]:
                                     "ucl_str": str(ucl_list_cc[r_idx] or "").strip(),
                                     "lcl_str": str(lcl_list_cc[r_idx] or "").strip(),
                                     "wafer_id": wid_s,
+                                    "filed_time": eff_ft_o,
+                                    "filed_time_custom": is_cust_ft_o,
                                     "step": st_lbl,
                                     "step_desc": desc_lbl,
                                     "detect_owner": det_owner_s,
@@ -14551,6 +15339,14 @@ with all_tabs[6]:
                                     c_dtype = str(saved_abn.get("defect_type", "")).strip() or entry_dt_s or cp_raw_s or "待分類"
                                     c_fb = str(saved_abn.get("feedback", "")).strip()
                                     c_cr_meta = dict(saved_abn.get("closure_meta") or {})
+                                    raw_saved_ft_d = str(saved_abn.get("filed_time", "")).strip()
+                                    if raw_saved_ft_d.upper() == "NONE":
+                                        eff_ft_d, is_cust_ft_d = "", True
+                                    elif format_filed_date_ampm_str(raw_saved_ft_d):
+                                        eff_ft_d, is_cust_ft_d = format_filed_date_ampm_str(raw_saved_ft_d), True
+                                    else:
+                                        eff_ft_d = format_filed_date_ampm_str(raw_fco_t) or format_filed_date_ampm_str(saved_abn.get("updated_at", ""))
+                                        is_cust_ft_d = False
                                     entry_dd_s = str(d_entry.get("defect_desc", "")).strip()
                                     entry_img_str = join_result_image_urls(d_entry.get("imgs") or [])
 
@@ -14571,6 +15367,8 @@ with all_tabs[6]:
                                         "Status": c_status,
                                         "Defect Type": c_dtype,
                                         "wafer_id": wid_s,
+                                        "filed_time": eff_ft_d,
+                                        "filed_time_custom": is_cust_ft_d,
                                         "step": st_lbl,
                                         "step_desc": desc_lbl,
                                         "check_point": cp_raw_s,
