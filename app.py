@@ -317,6 +317,79 @@ def guess_closure_report_mime(filename):
         return "application/zip"
     return "application/octet-stream"
 
+def upload_closure_report_to_gas_drive(orig_fname, mime_type, file_bytes, wafer_id="", issue_id="", cleanup_case_key=""):
+    """
+    透過 Google Apps Script 將結案報告檔案直接存入 Google Drive 資料夾（自動建立 TSRI_Case_Closure_Reports），
+    回傳乾淨的 Google Drive 檢視網址，完全不再於 Google 試算表寫入任何 ::CRPT:: 分段亂碼列。
+    """
+    if not file_bytes:
+        return {"ok": False, "error": "上傳檔案內容為空"}
+    clean_orig = re.sub(r"[\\/:*?\"<>|\r\n]+", "_", str(orig_fname or "Closure_Report.pptx").strip()).strip("_") or "Closure_Report.pptx"
+    prefix_parts = [
+        re.sub(r"[^A-Za-z0-9_-]", "", str(issue_id or "").strip()),
+        re.sub(r"[^A-Za-z0-9_-]", "", str(wafer_id or "").strip()),
+    ]
+    prefix_str = "_".join([p for p in prefix_parts if p])
+    drive_store_name = f"[{prefix_str}]_{clean_orig}" if prefix_str else clean_orig
+
+    payload = {
+        "action": "upload_closure_report",
+        "file_name": drive_store_name,
+        "orig_name": clean_orig,
+        "mime_type": str(mime_type or "").strip() or guess_closure_report_mime(clean_orig),
+        "file_b64": base64.b64encode(file_bytes).decode("ascii"),
+        "case_key": str(cleanup_case_key or "").strip().upper(),
+    }
+    try:
+        resp = requests.post(MY_ORGANIZATION_GAS_URL, json=payload, timeout=120)
+    except Exception as exc:
+        return {"ok": False, "error": f"連線至 Google Apps Script 失敗：{exc}"}
+
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"GAS 伺服器回傳 HTTP {resp.status_code}：{resp.text[:180]}"}
+
+    txt_r = (resp.text or "").strip()
+    try:
+        j = resp.json()
+        if isinstance(j, dict) and j.get("status") == "Success" and j.get("url"):
+            return {
+                "ok": True,
+                "url": str(j["url"]).strip(),
+                "file_id": str(j.get("file_id", "")).strip(),
+                "deleted_crpt_rows": int(j.get("deleted_crpt_rows", 0) or 0),
+            }
+        if isinstance(j, dict) and j.get("error"):
+            return {"ok": False, "error": f"GAS 回報錯誤：{j['error']}"}
+    except Exception:
+        pass
+
+    return {
+        "ok": False,
+        "error": (
+            "尚未偵測到 GAS 的 Google Drive 檔案上傳介面（或尚未授權/重新部署新版本）。"
+            f" 請確認已於 Apps Script 貼上 `handleClosureReportAction_` 程式碼、執行一次 `authorizeDrivePermission` 並以「管理部署作業 ➔ 編輯 ➔ 新版本」部署。（原始回應：{txt_r[:140]}）"
+        ),
+    }
+
+def cleanup_gas_crpt_rows(case_key="", all_crpt=False):
+    """呼叫 GAS 後端將試算表 case_center 內的舊版 ::CRPT:: 分段列由下往上刪除"""
+    payload = {
+        "action": "cleanup_crpt_rows",
+        "case_key": str(case_key or "").strip().upper(),
+        "all_crpt": bool(all_crpt),
+    }
+    try:
+        resp = requests.post(MY_ORGANIZATION_GAS_URL, json=payload, timeout=90)
+        if resp.status_code == 200:
+            j = resp.json()
+            if isinstance(j, dict) and j.get("status") == "Success":
+                return {"ok": True, "deleted_crpt_rows": int(j.get("deleted_crpt_rows", 0) or 0)}
+            if isinstance(j, dict) and j.get("error"):
+                return {"ok": False, "error": str(j["error"])}
+        return {"ok": False, "error": f"GAS 回應未支援清理動作 ({resp.status_code})：{resp.text[:140]}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"清理請求連線失敗：{exc}"}
+
 def make_abnormal_case_db_key(case_kind, wafer_id, step_no, sub_idx=1):
     """產生 SPC OOC Case / Defect Case 在雲端 case_center 表中的唯一儲存鍵值（同站多筆 Defect 第 2 筆起自動附加 ::D2, ::D3）"""
     kind_u = str(case_kind).strip().upper()
@@ -8736,7 +8809,7 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
     )
 
     st.markdown("---")
-    st.markdown("**📎 結案報告 (Closure Report — 可直接上傳檔案或貼上雲端報告連結)**")
+    st.markdown("**📎 結案報告 (Closure Report — 上傳檔案將自動存入 Google Drive 並於試算表僅留單行連結，不產生分段亂碼列)**")
     existing_cr_meta = dict(curr_saved_info.get("closure_meta") or case_item.get("closure_meta") or {})
     has_existing_cr = bool(existing_cr_meta.get("mode"))
     remove_existing_cr = False
@@ -8746,18 +8819,18 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
         cr_col_info, cr_col_act = st.columns([2.6, 1.1], vertical_alignment="center")
         with cr_col_info:
             if cr_mode_now == "url" and existing_cr_meta.get("url"):
-                st.success(f"📄 目前已綁定結案報告：**[{cr_disp_name}]({existing_cr_meta['url']})**")
+                st.success(f"📄 目前已綁定雲端結案報告：**[{cr_disp_name}]({existing_cr_meta['url']})**")
             else:
                 sz_kb = round(int(existing_cr_meta.get("size", 0) or 0) / 1024.0, 1)
                 sz_part = f" ({sz_kb} KB)" if sz_kb > 0 else ""
-                st.success(f"📄 目前已上傳結案報告：**`{cr_disp_name}`**{sz_part}")
+                st.warning(f"📄 目前為舊版試算表分段報告：**`{cr_disp_name}`**{sz_part} *(重新上傳或於總表點擊一鍵轉存即可清理分段列)*")
         with cr_col_act:
             remove_existing_cr = st.checkbox("🗑️ 移除現有結案報告", value=False, key=f"abn_cr_rm_{db_key}")
 
     cr_up_c1, cr_up_c2 = st.columns([1.45, 1.35])
     with cr_up_c1:
         uploaded_cr_file = st.file_uploader(
-            "上傳結案報告檔案 (支援 PPTX / PDF / DOCX / XLSX / 圖片 / ZIP)",
+            "上傳結案報告檔案 (自動存入 Google Drive 資料夾，支援 PPTX / PDF / DOCX / XLSX / 圖片 / ZIP)",
             type=["pptx", "ppt", "pdf", "docx", "xlsx", "png", "jpg", "jpeg", "zip"],
             accept_multiple_files=False,
             key=f"abn_cr_file_{db_key}",
@@ -8765,23 +8838,37 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
     with cr_up_c2:
         default_cr_url = str(existing_cr_meta.get("url", "")) if existing_cr_meta.get("mode") == "url" else ""
         input_cr_url = st.text_input(
-            "或貼上雲端結案報告連結 (Google Drive / SharePoint / OneDrive URL)",
+            "或直接貼上雲端結案報告連結 (Google Drive / SharePoint / OneDrive URL)",
             value=default_cr_url,
             placeholder="https://...",
             key=f"abn_cr_url_{db_key}",
         )
 
     if st.button("💾 儲存 Case 狀態、Feedback 與結案報告至雲端 (Save to Cloud)", type="primary", use_container_width=True):
-        cr_file_payload = None
+        uploaded_drive_meta = None
         if uploaded_cr_file is not None:
             raw_cr_b = uploaded_cr_file.getvalue()
             if raw_cr_b:
                 cr_fname = str(getattr(uploaded_cr_file, "name", "") or "Closure_Report.pptx").strip()
                 cr_mime = str(getattr(uploaded_cr_file, "type", "") or "").strip() or guess_closure_report_mime(cr_fname)
-                cr_file_payload = {
+                with st.spinner(f"☁️ 正在將「{cr_fname}」上傳至 Google Drive 資料夾..."):
+                    up_res = upload_closure_report_to_gas_drive(
+                        orig_fname=cr_fname,
+                        mime_type=cr_mime,
+                        file_bytes=raw_cr_b,
+                        wafer_id=wid_s,
+                        issue_id=iss_id_hdr,
+                        cleanup_case_key=(db_key if existing_cr_meta.get("mode") == "chunks" else ""),
+                    )
+                if not up_res.get("ok"):
+                    st.error(f"⚠️ 結案報告上傳至 Google Drive 失敗：{up_res.get('error', '未知錯誤')}")
+                    return
+                uploaded_drive_meta = {
+                    "mode": "url",
                     "name": cr_fname,
-                    "mime": cr_mime,
-                    "bytes": raw_cr_b,
+                    "url": up_res["url"],
+                    "file_id": up_res.get("file_id", ""),
+                    "size": len(raw_cr_b),
                 }
         st.session_state.case_notepad_open = False
         st.session_state.abnormal_case_save_action = {
@@ -8798,7 +8885,7 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
             "feedback": fb_input.strip(),
             "existing_cr_meta": existing_cr_meta,
             "remove_cr": bool(remove_existing_cr),
-            "cr_file_payload": cr_file_payload,
+            "uploaded_drive_meta": uploaded_drive_meta,
             "cr_url_input": input_cr_url.strip(),
         }
         for k_cl in (
@@ -11016,6 +11103,7 @@ def render_case_center_fragment(
     defect_cases_list=None,
     abnormal_case_db_map=None,
     route_err_msg="",
+    legacy_crpt_cnt=0,
 ):
     if ooc_cases_list is None:
         ooc_cases_list = []
@@ -11042,6 +11130,22 @@ def render_case_center_fragment(
 
     if route_err_msg:
         st.warning(f"⚠️ 目前無法連線讀取雲端母表計算即時 WIP：{route_err_msg}")
+
+    if int(legacy_crpt_cnt or 0) > 0:
+        cr_b1, cr_b2, cr_b3 = st.columns([3.8, 1.55, 1.35], vertical_alignment="center")
+        with cr_b1:
+            st.warning(
+                f"🧹 偵測到雲端 `case_center` 分頁內尚有 **`{legacy_crpt_cnt}`** 列舊版結案報告分段編碼 (`::CRPT::`)。"
+                " 可一鍵將舊報告自動轉存至 Google Drive 並將試算表分段列全數清除："
+            )
+        with cr_b2:
+            if st.button("☁️ 轉存 Drive 並清除分段列", key="cc_migrate_all_crpt_btn", type="primary", use_container_width=True):
+                st.session_state.cc_legacy_crpt_maintenance_action = "migrate_and_clean"
+                st.rerun()
+        with cr_b3:
+            if st.button("🗑️ 直接清除所有分段列", key="cc_purge_all_crpt_btn", use_container_width=True):
+                st.session_state.cc_legacy_crpt_maintenance_action = "purge_only"
+                st.rerun()
 
     if (
         st.session_state.case_notepad_open
@@ -15933,6 +16037,129 @@ with all_tabs[6]:
         except Exception:
             pass
 
+    if "cc_legacy_crpt_maintenance_action" in st.session_state:
+        maint_mode = st.session_state.pop("cc_legacy_crpt_maintenance_action", "")
+        tw_tz_m = datetime.timezone(datetime.timedelta(hours=8))
+        now_m_str = datetime.datetime.now(tw_tz_m).strftime("%Y-%m-%d %H:%M:%S")
+        migrated_cnt = 0
+        maint_err = ""
+
+        if df_case_db is not None and not df_case_db.empty:
+            tid_c_m = next((c for c in df_case_db.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+            mod_c_m = next((c for c in df_case_db.columns if "module" in str(c).lower()), "Module")
+            tname_c_m = next((c for c in df_case_db.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
+
+            if maint_mode == "migrate_and_clean":
+                with st.spinner("☁️ 正在將舊版分段結案報告轉存至 Google Drive 並清理試算表分段列..."):
+                    for case_k_u, abn_info in list(abnormal_case_db_map.items()):
+                        c_meta_old = abn_info.get("closure_meta") or {}
+                        if c_meta_old.get("mode") != "chunks":
+                            continue
+                        chunks_old = abn_info.get("closure_chunks") or []
+                        need_n = int(c_meta_old.get("count", 0) or 0)
+                        if not chunks_old or (need_n > 0 and (len(chunks_old) < need_n or any(not x for x in chunks_old[:need_n]))):
+                            continue
+                        try:
+                            raw_bytes_old = decode_crpt_chunks_to_file_bytes(chunks_old[:need_n] if need_n > 0 else chunks_old)
+                        except Exception:
+                            continue
+                        if not raw_bytes_old:
+                            continue
+                        f_nm_old = str(c_meta_old.get("name") or "Closure_Report.pptx").strip()
+                        f_mm_old = str(c_meta_old.get("mime") or guess_closure_report_mime(f_nm_old)).strip()
+                        parts_k = case_k_u.split("::")
+                        wid_k = parts_k[1] if len(parts_k) >= 2 else ""
+                        up_m = upload_closure_report_to_gas_drive(
+                            orig_fname=f_nm_old,
+                            mime_type=f_mm_old,
+                            file_bytes=raw_bytes_old,
+                            wafer_id=wid_k,
+                            cleanup_case_key=case_k_u,
+                        )
+                        if not up_m.get("ok"):
+                            maint_err = up_m.get("error", "上傳至 Google Drive 失敗")
+                            break
+
+                        new_url_meta = {
+                            "mode": "url",
+                            "name": f_nm_old,
+                            "url": up_m["url"],
+                            "file_id": up_m.get("file_id", ""),
+                            "size": len(raw_bytes_old),
+                        }
+                        hit_r = df_case_db[df_case_db[tid_c_m].astype(str).str.strip().str.upper() == case_k_u]
+                        mod_v_m = str(hit_r.iloc[0].get(mod_c_m, "")).strip() if not hit_r.empty else ""
+                        tnm_v_m = str(hit_r.iloc[0].get(tname_c_m, "")).strip() if not hit_r.empty else ""
+                        pk_migrated = pack_abnormal_case_record(
+                            abn_info.get("status", "Open"),
+                            abn_info.get("feedback", ""),
+                            defect_type=abn_info.get("defect_type", ""),
+                            closure_meta=new_url_meta,
+                            filed_time=abn_info.get("filed_time", ""),
+                        )
+                        pl_upd_m = {
+                            "action": "update_tool_case",
+                            "module": mod_v_m,
+                            "tool_id": case_k_u,
+                            "tool_name": tnm_v_m,
+                            "tool_status": abn_info.get("status", "Open"),
+                            "had_downtime": False,
+                            "downtime_hours": "0",
+                            "tool_record": pk_migrated,
+                            "others": abn_info.get("defect_type", ""),
+                            "updated_at": now_m_str,
+                        }
+                        requests.post(MY_ORGANIZATION_GAS_URL, json=pl_upd_m, timeout=30)
+                        migrated_cnt += 1
+
+            if not maint_err:
+                with st.spinner("🧹 正在從 Google 試算表刪除所有 ::CRPT:: 分段列..."):
+                    cl_res = cleanup_gas_crpt_rows(all_crpt=True)
+                if not cl_res.get("ok"):
+                    maint_err = cl_res.get("error", "清理失敗")
+                else:
+                    if maint_mode == "purge_only":
+                        for case_k_u, abn_info in list(abnormal_case_db_map.items()):
+                            if (abn_info.get("closure_meta") or {}).get("mode") == "chunks":
+                                hit_r = df_case_db[df_case_db[tid_c_m].astype(str).str.strip().str.upper() == case_k_u]
+                                mod_v_m = str(hit_r.iloc[0].get(mod_c_m, "")).strip() if not hit_r.empty else ""
+                                tnm_v_m = str(hit_r.iloc[0].get(tname_c_m, "")).strip() if not hit_r.empty else ""
+                                pk_purged = pack_abnormal_case_record(
+                                    abn_info.get("status", "Open"),
+                                    abn_info.get("feedback", ""),
+                                    defect_type=abn_info.get("defect_type", ""),
+                                    closure_meta={},
+                                    filed_time=abn_info.get("filed_time", ""),
+                                )
+                                requests.post(
+                                    MY_ORGANIZATION_GAS_URL,
+                                    json={
+                                        "action": "update_tool_case",
+                                        "module": mod_v_m,
+                                        "tool_id": case_k_u,
+                                        "tool_name": tnm_v_m,
+                                        "tool_status": abn_info.get("status", "Open"),
+                                        "had_downtime": False,
+                                        "downtime_hours": "0",
+                                        "tool_record": pk_purged,
+                                        "others": abn_info.get("defect_type", ""),
+                                        "updated_at": now_m_str,
+                                    },
+                                    timeout=30,
+                                )
+                    del_n = cl_res.get("deleted_crpt_rows", 0)
+                    clear_all_caches_and_overrides()
+                    st.session_state.case_tool_table_ver += 1
+                    st.session_state._instant_toast_msg = (
+                        f"✅ 已轉存 {migrated_cnt} 份結案報告至 Google Drive，並從試算表清除 {del_n} 列分段亂碼！"
+                        if maint_mode == "migrate_and_clean"
+                        else f"✅ 已從試算表清除 {del_n} 列 ::CRPT:: 分段編碼！"
+                    )
+                    st.rerun()
+
+        if maint_err:
+            st.error(f"⚠️ 執行清理時發生異常：{maint_err}")
+
     if "abnormal_case_save_action" in st.session_state:
         abn = st.session_state.abnormal_case_save_action
         del st.session_state["abnormal_case_save_action"]
@@ -15946,22 +16173,17 @@ with all_tabs[6]:
         abn_ftime = str(abn.get("filed_time", "")).strip()
         abn_fb_local = str(abn.get("feedback", "")).strip()
 
-        # 解析結案報告變更：新上傳檔案 > 新貼上外部連結 > 移除現有報告 > 維持現有報告
+        # 解析結案報告變更：新上傳至 Google Drive > 新貼上外部連結 > 移除現有報告 > 維持現有報告 (全程 0 ::CRPT:: 分段列)
         prev_cr_meta = dict(abn.get("existing_cr_meta") or {})
-        cr_file_pl = abn.get("cr_file_payload")
+        up_drive_meta = abn.get("uploaded_drive_meta")
         cr_url_in = str(abn.get("cr_url_input", "")).strip()
         remove_cr_flag = bool(abn.get("remove_cr", False))
+        need_cleanup_old_crpt = False
 
-        new_cr_chunks = None
-        if cr_file_pl and cr_file_pl.get("bytes"):
-            new_cr_chunks = encode_file_bytes_to_crpt_chunks(cr_file_pl["bytes"])
-            final_cr_meta = {
-                "mode": "chunks",
-                "name": cr_file_pl["name"],
-                "mime": cr_file_pl["mime"],
-                "size": len(cr_file_pl["bytes"]),
-                "count": len(new_cr_chunks),
-            }
+        if isinstance(up_drive_meta, dict) and up_drive_meta.get("url"):
+            final_cr_meta = dict(up_drive_meta)
+            if prev_cr_meta.get("mode") == "chunks":
+                need_cleanup_old_crpt = True
         elif cr_url_in and not remove_cr_flag:
             url_disp_nm = prev_cr_meta.get("name") if (prev_cr_meta.get("mode") == "url" and prev_cr_meta.get("url") == cr_url_in) else ""
             if not url_disp_nm:
@@ -15972,8 +16194,12 @@ with all_tabs[6]:
                 "name": url_disp_nm,
                 "url": cr_url_in,
             }
+            if prev_cr_meta.get("mode") == "chunks":
+                need_cleanup_old_crpt = True
         elif remove_cr_flag or (prev_cr_meta.get("mode") == "url" and not cr_url_in):
             final_cr_meta = {}
+            if prev_cr_meta.get("mode") == "chunks":
+                need_cleanup_old_crpt = True
         else:
             final_cr_meta = prev_cr_meta
 
@@ -16030,10 +16256,12 @@ with all_tabs[6]:
                 nr_new[oth_ab_c] = dt_val
             return pd.concat([df_t, pd.DataFrame([nr_new])], ignore_index=True)
 
+        if need_cleanup_old_crpt or (isinstance(up_drive_meta, dict) and up_drive_meta.get("url")):
+            crpt_prefix_u = f"{abn_db_key}::CRPT::"
+            keep_mask = ~df_ab_opt[tid_ab_c].astype(str).str.strip().str.upper().str.startswith(crpt_prefix_u)
+            df_ab_opt = df_ab_opt[keep_mask].reset_index(drop=True)
+
         df_ab_opt = _upsert_abn_row_local(df_ab_opt, abn_db_key, packed_abn_local, abn_status, abn_dtype)
-        if new_cr_chunks is not None:
-            for ch_i, ch_str in enumerate(new_cr_chunks):
-                df_ab_opt = _upsert_abn_row_local(df_ab_opt, f"{abn_db_key}::CRPT::{ch_i}", ch_str)
 
         set_optimistic_sheet_df("case_center", df_ab_opt)
         df_case_db = df_ab_opt
@@ -16046,26 +16274,11 @@ with all_tabs[6]:
             dt_s=abn_dtype,
             ft_s=abn_ftime,
             cr_meta_s=dict(final_cr_meta),
-            cr_chunks_s=(list(new_cr_chunks) if new_cr_chunks is not None else None),
+            clean_old_crpt=bool(need_cleanup_old_crpt),
             ts_s=now_ab_str,
         ):
-            if cr_chunks_s is not None:
-                for ch_idx, ch_payload in enumerate(cr_chunks_s):
-                    pl_ch = {
-                        "action": "update_tool_case",
-                        "module": ab_snap["module"],
-                        "tool_id": f"{db_k}::CRPT::{ch_idx}",
-                        "tool_name": ab_snap["tool_name"],
-                        "tool_status": "CRPT",
-                        "had_downtime": False,
-                        "downtime_hours": "0",
-                        "tool_record": ch_payload,
-                        "others": "",
-                        "updated_at": ts_s,
-                    }
-                    r_ch = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_ch, timeout=35)
-                    if not (r_ch.status_code == 200 and "Success" in r_ch.text):
-                        return f"結案報告分段 {ch_idx+1} 同步失敗 ({r_ch.status_code}): {r_ch.text[:160]}"
+            if clean_old_crpt:
+                cleanup_gas_crpt_rows(case_key=db_k, all_crpt=False)
 
             res_fb = _resolve_pasted_images_before_save(ab_snap.get("feedback", ""))
             pk_cloud = pack_abnormal_case_record(st_s, res_fb, defect_type=dt_s, closure_meta=cr_meta_s, filed_time=ft_s)
@@ -16593,6 +16806,12 @@ with all_tabs[6]:
             "defect_cases_list": defect_cases_list,
         }
 
+    legacy_crpt_rows_now = 0
+    if df_case_db is not None and not df_case_db.empty:
+        tid_col_cnt = next((c for c in df_case_db.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        if tid_col_cnt in df_case_db.columns:
+            legacy_crpt_rows_now = sum(1 for tv in df_case_db[tid_col_cnt].tolist() if is_closure_report_chunk_db_key(tv))
+
     render_case_center_fragment(
         module_summary_rows,
         tool_detail_map,
@@ -16602,6 +16821,7 @@ with all_tabs[6]:
         defect_cases_list=defect_cases_list,
         abnormal_case_db_map=abnormal_case_db_map,
         route_err_msg=(cc_route_status if df_route_cc.empty else ""),
+        legacy_crpt_cnt=legacy_crpt_rows_now,
     )
 
 
