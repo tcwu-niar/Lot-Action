@@ -1420,7 +1420,7 @@ def _apply_optimistic_route_and_log_patch(
 
             if col_updates:
                 for c_k, c_v in col_updates.items():
-                    if c_k not in df_r.columns and str(c_k).strip().lower() == "defect description":
+                    if c_k not in df_r.columns and str(c_k).strip().lower() in ("defect description", "spc result", "spc_result", "result"):
                         df_r[c_k] = ""
                     if c_k in df_r.columns:
                         df_r.loc[row_mask, c_k] = str(c_v).strip()
@@ -2955,58 +2955,78 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     with c3:
         edit_cp = st.text_input("Check Point", value=target_row_dict.get("Check point", ""))
     
-    spc_data = st.text_input("**Data**")
-    spc_group_ongoing = extract_row_spc_group(target_row_dict)
-    spc_5pts_ongoing = render_spc_5pt_expander(spc_group_ongoing, tw_id, safe_ts_no, "og_spc", "**Data**")
-
     is_wc_ongoing = is_wafer_check_row(target_row_dict)
-    wc_result_ongoing = None
-    wc_def_desc_ongoing = ""
-    og_multi_defect_items = None
-    result_images = []
+    spc_res_k_og = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
+    prev_res_raw_og = str(target_row_dict.get(spc_res_k_og, "")).strip()
+    prev_wc_og = prev_res_raw_og.upper()
+    def_desc_k_og = find_defect_desc_col(target_row_dict.keys()) or "Defect Description"
+    prev_def_desc_og = str(target_row_dict.get(def_desc_k_og, "")).strip()
 
-    if is_wc_ongoing:
-        spc_res_k_og = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
-        prev_wc_og = str(target_row_dict.get(spc_res_k_og, "")).strip().upper()
-        def_wc_idx_og = 1 if prev_wc_og == "DEFECT" else 0
-        def_desc_k_og = find_defect_desc_col(target_row_dict.keys()) or "Defect Description"
-        prev_def_desc_og = str(target_row_dict.get(def_desc_k_og, "")).strip()
+    og_d_col1, og_d_col2 = st.columns([1.15, 1.45])
+    with og_d_col1:
+        st.markdown("**Data**")
+        spc_data = st.text_input("**Data**", label_visibility="collapsed")
+    with og_d_col2:
+        if is_wc_ongoing:
+            st.markdown("**🔍 Wafer Check Result** *(預設 Pass；選 Defect 可登記同站多筆異常)*")
+            og_res_opts = ["Pass", "Defect"]
+            def_wc_idx_og = 1 if prev_wc_og == "DEFECT" else 0
+        else:
+            st.markdown("**🔍 Check / SPC Result (線上檢驗 / Defect 登記)**")
+            keep_lbl_og = (
+                f"保持原值 ({prev_res_raw_og})"
+                if prev_res_raw_og and prev_wc_og not in ("PASS", "DEFECT")
+                else "未設定 / 自動判定"
+            )
+            og_res_opts = [keep_lbl_og, "Pass", "Defect", "清除判定"]
+            if prev_wc_og == "PASS":
+                def_wc_idx_og = 1
+            elif prev_wc_og == "DEFECT":
+                def_wc_idx_og = 2
+            else:
+                def_wc_idx_og = 0
 
-        st.markdown("**🔍 Wafer Check Result** *(未特別選擇將自動預設為 Pass；若選 Defect 可新增同站多筆異常並分別上傳對應照片)*")
-        wc_result_ongoing = st.radio(
+        picked_og_res = st.radio(
             "Wafer Check Result",
-            options=["Pass", "Defect"],
+            options=og_res_opts,
             index=def_wc_idx_og,
             horizontal=True,
             label_visibility="collapsed",
             key=f"og_wc_res_{tw_id}_{safe_ts_no}",
         )
 
-        if wc_result_ongoing == "Defect":
-            og_multi_defect_items = render_multi_defect_editor_ui(
-                "og",
-                tw_id,
-                safe_ts_no,
-                prev_def_desc_og,
-                target_row_dict.get("Result", ""),
-                allow_img_mode_choice=True,
-            )
-        else:
-            st.markdown("**📝 檢驗備註 / Defect Description** *(選填)*")
-            wc_def_desc_ongoing = st.text_input(
-                "Defect Description",
-                value=prev_def_desc_og,
-                placeholder="Pass 站點若有補充說明可填寫於此...",
-                label_visibility="collapsed",
-                key=f"og_def_desc_{tw_id}_{safe_ts_no}",
-            )
-            result_images = st.file_uploader(
-                "**Result Images (可一次選取或拖曳多張圖片上傳)**",
-                type=["png", "jpg", "jpeg"],
-                accept_multiple_files=True,
-                key=f"img_{tw_id}_{safe_ts_no}",
-            )
+    if picked_og_res in ("Pass", "Defect"):
+        wc_result_ongoing = picked_og_res
+    elif picked_og_res == "清除判定":
+        wc_result_ongoing = "__CLEAR__"
     else:
+        wc_result_ongoing = None
+
+    spc_group_ongoing = extract_row_spc_group(target_row_dict)
+    spc_5pts_ongoing = render_spc_5pt_expander(spc_group_ongoing, tw_id, safe_ts_no, "og_spc", "**Data**")
+
+    wc_def_desc_ongoing = ""
+    og_multi_defect_items = None
+    result_images = []
+
+    if wc_result_ongoing == "Defect":
+        og_multi_defect_items = render_multi_defect_editor_ui(
+            "og",
+            tw_id,
+            safe_ts_no,
+            prev_def_desc_og,
+            target_row_dict.get("Result", ""),
+            allow_img_mode_choice=True,
+        )
+    else:
+        st.markdown("**📝 Defect Description / 檢驗備註** *(選填)*")
+        wc_def_desc_ongoing = st.text_input(
+            "Defect Description",
+            value=prev_def_desc_og,
+            placeholder="可填寫站點備註；若需登錄同站多筆 Defect 並分別綁定照片，請先將上方判定選為 Defect...",
+            label_visibility="collapsed",
+            key=f"og_def_desc_{tw_id}_{safe_ts_no}",
+        )
         result_images = st.file_uploader(
             "**Result Images (可一次選取或拖曳多張圖片上傳)**",
             type=["png", "jpg", "jpeg"],
@@ -14096,10 +14116,13 @@ with all_tabs[0]:
             if opt_data_urls_og:
                 local_col_updates["Result"] = join_result_image_urls(existing_og_imgs + opt_data_urls_og)
 
-        fields = {"Process Tool": pa["tool"], "Recipe": pa["recipe"], "Check point": pa["cp"]}
-        if pa.get("is_wafer_check"):
-            dd_col_og = find_defect_desc_col(pa["orig_row"].keys()) or "Defect Description"
-            fields[dd_col_og] = eff_def_desc_og
+        dd_col_og = find_defect_desc_col(pa["orig_row"].keys()) or "Defect Description"
+        fields = {
+            "Process Tool": pa["tool"],
+            "Recipe": pa["recipe"],
+            "Check point": pa["cp"],
+            dd_col_og: eff_def_desc_og,
+        }
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
@@ -14152,11 +14175,12 @@ with all_tabs[0]:
                 local_col_updates["備註"] = new_spc_val
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name=備註&new_value={requests.utils.quote(new_spc_val)}")
 
-        # 自動計算 SPC Result (Pass / OOC) 或寫入 Wafer Check 判定結果 (Pass / Defect，未選預設 Pass)
+        # 自動計算 SPC Result (Pass / OOC) 或寫入檢驗與製程站點判定結果 (支援任意製程站點直接登記 Defect)
         spc_res_col_og_save = next(
             (k for k in pa["orig_row"].keys() if str(k).strip().lower() in ("spc result", "spc_result")),
-            "SPC Result" if "SPC Result" in pa["orig_row"] else None,
+            "SPC Result",
         )
+        orig_spc_res_v = str(pa["orig_row"].get(spc_res_col_og_save, "")).strip()
         eff_spc_for_eval_og = new_spc_val if new_spc_val else str(pa["orig_row"].get("SPC data", "")).strip()
         tgt_k_og = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "target"), "Target")
         ucl_k_og = next((k for k in pa["orig_row"].keys() if str(k).strip().lower() == "ucl"), "UCL")
@@ -14168,25 +14192,35 @@ with all_tabs[0]:
             pa["orig_row"].get(ucl_k_og, ""),
             pa["orig_row"].get(lcl_k_og, ""),
         )
-        new_spc_res_og = ""
-        if auto_spc_res_og:
-            new_spc_res_og = auto_spc_res_og
-        elif pa.get("is_wafer_check") and pa["name"] in ("Check out", "Key in data", "Hold", "Scrap"):
-            wc_pick_og = str(pa.get("wafer_check_res") or "Pass").strip()
-            if pa["name"] in ("Hold", "Scrap") and wc_pick_og != "Defect":
-                orig_res_prev = str(pa["orig_row"].get(spc_res_col_og_save or "SPC Result", "")).strip()
-                new_spc_res_og = orig_res_prev if orig_res_prev else "Pass"
-            else:
-                new_spc_res_og = "Defect" if wc_pick_og.upper() == "DEFECT" else "Pass"
+        wc_pick_og_raw = pa.get("wafer_check_res")
+        wc_pick_og_u = str(wc_pick_og_raw or "").strip().upper()
+        desired_spc_res_og = orig_spc_res_v
 
-        if spc_res_col_og_save and new_spc_res_og:
-            orig_spc_res_v = str(pa["orig_row"].get(spc_res_col_og_save, "")).strip()
-            if new_spc_res_og != orig_spc_res_v:
-                local_col_updates[spc_res_col_og_save] = new_spc_res_og
-                urls_to_send.append(
-                    f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}"
-                    f"&column_name={requests.utils.quote(spc_res_col_og_save)}&new_value={requests.utils.quote(new_spc_res_og)}"
-                )
+        if wc_pick_og_u == "DEFECT":
+            desired_spc_res_og = "Defect"
+        elif auto_spc_res_og:
+            desired_spc_res_og = auto_spc_res_og
+        elif wc_pick_og_raw == "__CLEAR__":
+            desired_spc_res_og = ""
+        elif wc_pick_og_u == "PASS":
+            if pa.get("is_wafer_check"):
+                if pa["name"] in ("Check out", "Key in data", "Hold", "Scrap"):
+                    if pa["name"] in ("Hold", "Scrap") and orig_spc_res_v:
+                        desired_spc_res_og = orig_spc_res_v
+                    else:
+                        desired_spc_res_og = "Pass"
+            else:
+                desired_spc_res_og = "Pass"
+        elif pa.get("is_wafer_check") and pa["name"] in ("Check out", "Key in data", "Hold", "Scrap"):
+            desired_spc_res_og = orig_spc_res_v if (pa["name"] in ("Hold", "Scrap") and orig_spc_res_v) else "Pass"
+
+        if desired_spc_res_og != orig_spc_res_v:
+            local_col_updates[spc_res_col_og_save] = desired_spc_res_og
+            safe_spc_res_og = desired_spc_res_og if desired_spc_res_og != "" else " "
+            urls_to_send.append(
+                f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}"
+                f"&column_name={requests.utils.quote(spc_res_col_og_save)}&new_value={requests.utils.quote(safe_spc_res_og)}"
+            )
 
         enc_time = requests.utils.quote(now_str)
         raw_comment_str = str(pa.get("comment", "")).strip()
