@@ -191,6 +191,7 @@ def load_builtin_template_df(tpl_key):
             "LCL": lcl,
             "SPC Result": "",
             "Defect Description": "",
+            "Rework次數": "",
             "Tech.": "TSV1.5"
         })
     return pd.DataFrame(rows)
@@ -1197,6 +1198,24 @@ def find_defect_desc_col(columns):
             return c
     return None
 
+def find_rework_col(columns):
+    for c in columns:
+        cl = str(c).strip().lower()
+        if cl in ["rework次數", "rework 次數", "rework count", "rework_count", "rework"]:
+            return c
+    for c in columns:
+        cl = str(c).strip().lower()
+        if "rework" in cl:
+            return c
+    return None
+
+def parse_rework_int(raw_val):
+    s = str(raw_val if raw_val is not None else "").strip()
+    if not s or s.lower() in ("nan", "none"):
+        return 0
+    m = re.search(r"\d+", s)
+    return int(m.group(0)) if m else 0
+
 def extract_first_non_empty(w_group, col_name):
     if not col_name or col_name not in w_group.columns:
         return ""
@@ -1402,8 +1421,10 @@ def _apply_optimistic_route_and_log_patch(
     jump_step="",
     avail_steps=None,
     spc_val="",
+    rework_count_val="",
 ):
     """在本地記憶體即時套用母表 (route_template) 與歷史紀錄 (wafer_status) 變更，使畫面 0 延遲反應最新貨況"""
+    eff_rw_for_log = str(rework_count_val or "").strip()
     df_r_cur, _ = fetch_route_data_via_csv("route_template")
     if df_r_cur is not None and not df_r_cur.empty:
         df_r = df_r_cur.copy()
@@ -1420,12 +1441,15 @@ def _apply_optimistic_route_and_log_patch(
 
             if col_updates:
                 for c_k, c_v in col_updates.items():
-                    if c_k not in df_r.columns and str(c_k).strip().lower() in ("defect description", "spc result", "spc_result", "result"):
+                    if c_k not in df_r.columns and str(c_k).strip().lower() in (
+                        "defect description", "spc result", "spc_result", "result", "rework次數", "rework 次數", "rework count"
+                    ):
                         df_r[c_k] = ""
                     if c_k in df_r.columns:
                         df_r.loc[row_mask, c_k] = str(c_v).strip()
 
             act_u = str(action_name or "").strip().upper()
+            rw_col_r = find_rework_col(df_r.columns)
             if fco_col in df_r.columns and act_u:
                 if act_u == "CHECK OUT":
                     df_r.loc[row_mask, fco_col] = now_str
@@ -1437,6 +1461,34 @@ def _apply_optimistic_route_and_log_patch(
                     df_r.loc[row_mask, fco_col] = "BANK"
                 elif act_u in ("SCRAP", "SCRP"):
                     df_r.loc[row_mask, fco_col] = "SCRP"
+                elif act_u == "REWORK":
+                    if not rw_col_r:
+                        df_r["Rework次數"] = ""
+                        rw_col_r = "Rework次數"
+                    hn_col_r = find_mother_record_col(df_r.columns)
+                    avail_c = [clean_step(x) for x in (avail_steps or [])]
+                    tgt_c = clean_step(jump_step) or sno_clean
+                    if sno_clean in avail_c and tgt_c in avail_c:
+                        c_i = avail_c.index(sno_clean)
+                        t_i = avail_c.index(tgt_c)
+                        lo_i, hi_i = min(t_i, c_i), max(t_i, c_i)
+                        steps_rw_set = set(avail_c[lo_i : hi_i + 1])
+                    else:
+                        steps_rw_set = {sno_clean, tgt_c}
+
+                    max_rw_seen = 0
+                    for idx_rw in df_r.index[w_mask & s_cleaned_series.isin(steps_rw_set)]:
+                        cur_fco_u = str(df_r.at[idx_rw, fco_col]).strip().upper()
+                        if cur_fco_u != "SKIP":
+                            df_r.at[idx_rw, fco_col] = ""
+                            nxt_rw = parse_rework_int(df_r.at[idx_rw, rw_col_r]) + 1
+                            df_r.at[idx_rw, rw_col_r] = str(nxt_rw)
+                            if nxt_rw > max_rw_seen:
+                                max_rw_seen = nxt_rw
+                        if clean_step(df_r.at[idx_rw, s_col]) == sno_clean and hn_col_r and cur_fco_u == "HOLD":
+                            df_r.at[idx_rw, hn_col_r] = ""
+                    if not eff_rw_for_log and max_rw_seen > 0:
+                        eff_rw_for_log = str(max_rw_seen)
                 elif act_u == "JUMP / SKIP STAGE" and avail_steps:
                     avail_c = [clean_step(x) for x in avail_steps]
                     tgt_c = clean_step(jump_step)
@@ -1450,36 +1502,50 @@ def _apply_optimistic_route_and_log_patch(
                             steps_to_skip = set(avail_c[c_i : t_i])
                             df_r.loc[w_mask & s_cleaned_series.isin(steps_to_skip), fco_col] = "SKIP"
 
+            if not eff_rw_for_log and rw_col_r and rw_col_r in df_r.columns and row_mask.any():
+                cur_rw_cell = str(df_r.loc[row_mask, rw_col_r].iloc[0]).strip()
+                if cur_rw_cell:
+                    eff_rw_for_log = cur_rw_cell
+
             set_optimistic_sheet_df("route_template", df_r)
 
-    # 同步附加一筆即時歷史紀錄至本地 wafer_status，讓 Wafer History / Hold Note 立即顯示
+    # 同步附加一筆即時歷史紀錄至本地 wafer_status，讓 Wafer History / Hold Note / Rework次數 立即顯示
     if action_name:
         df_l_cur, _ = fetch_route_data_via_csv("wafer_status")
-        if df_l_cur is not None and len(df_l_cur.columns) > 0:
+        if df_l_cur is None or len(df_l_cur.columns) == 0:
+            df_l = pd.DataFrame(columns=["Wafer ID", "Step", "Action", "Check out Time", "Action Record", "SPC data", "Rework次數"])
+        else:
             df_l = df_l_cur.copy()
-            lw_cols = [c for c in df_l.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
-            ls_col = next((c for c in df_l.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
-            la_col = next((c for c in df_l.columns if str(c).strip().lower() == "action"), "Action")
-            lt_col = next((c for c in df_l.columns if "check out" in str(c).lower()), "Check out Time")
-            lh_col = find_log_record_col(df_l.columns)
 
-            new_log = {c: "" for c in df_l.columns}
-            if lw_cols:
-                new_log[lw_cols[0]] = str(w_id).strip()
-            if ls_col in df_l.columns:
-                new_log[ls_col] = clean_step(s_no)
-            if la_col in df_l.columns:
-                act_disp = "Skip" if action_name == "Jump / Skip Stage" else action_name
-                new_log[la_col] = act_disp
-            if lt_col in df_l.columns:
-                new_log[lt_col] = now_str
-            if lh_col in df_l.columns and comment_str:
-                new_log[lh_col] = comment_str
-            if "SPC data" in df_l.columns and spc_val:
-                new_log["SPC data"] = spc_val
+        lw_cols = [c for c in df_l.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+        ls_col = next((c for c in df_l.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+        la_col = next((c for c in df_l.columns if str(c).strip().lower() == "action"), "Action")
+        lt_col = next((c for c in df_l.columns if "check out" in str(c).lower()), "Check out Time")
+        lh_col = find_log_record_col(df_l.columns)
+        lrw_col = find_rework_col(df_l.columns)
+        if not lrw_col and (str(action_name).strip().upper() == "REWORK" or eff_rw_for_log):
+            df_l["Rework次數"] = ""
+            lrw_col = "Rework次數"
 
-            df_l = pd.concat([df_l, pd.DataFrame([new_log])], ignore_index=True)
-            set_optimistic_sheet_df("wafer_status", df_l)
+        new_log = {c: "" for c in df_l.columns}
+        if lw_cols:
+            new_log[lw_cols[0]] = str(w_id).strip()
+        if ls_col in df_l.columns:
+            new_log[ls_col] = clean_step(s_no)
+        if la_col in df_l.columns:
+            act_disp = "Skip" if action_name == "Jump / Skip Stage" else action_name
+            new_log[la_col] = act_disp
+        if lt_col in df_l.columns:
+            new_log[lt_col] = now_str
+        if lh_col in df_l.columns and comment_str:
+            new_log[lh_col] = comment_str
+        if "SPC data" in df_l.columns and spc_val:
+            new_log["SPC data"] = spc_val
+        if lrw_col and lrw_col in df_l.columns and eff_rw_for_log:
+            new_log[lrw_col] = eff_rw_for_log
+
+        df_l = pd.concat([df_l, pd.DataFrame([new_log])], ignore_index=True)
+        set_optimistic_sheet_df("wafer_status", df_l)
 
 def _run_sequential_gas_urls(urls_list):
     """背景依序發送 GAS GET 更新請求，回傳錯誤訊息 (若全數成功則回傳空字串)"""
@@ -1513,7 +1579,7 @@ def build_log_hold_note_map(df_logs):
                 note_v = str(nv).strip()
                 if note_v:
                     hold_map[(str(wv).strip().upper(), clean_step(sv))] = note_v
-            elif act_v in ["UNHOLD", "UNSCRAP"]:
+            elif act_v in ["UNHOLD", "UNSCRAP", "REWORK"]:
                 hold_map.pop((str(wv).strip().upper(), clean_step(sv)), None)
     return hold_map
 
@@ -2539,7 +2605,8 @@ def make_route_row_styler(wip_row_idx, has_scrap, wip_is_hold, spc_res_col_name=
         out_styles = []
         for col_n in row.index:
             cell_css = base_css
-            if str(col_n).strip().lower() in ("spc result", "spc_result"):
+            col_low = str(col_n).strip().lower()
+            if col_low in ("spc result", "spc_result"):
                 val_u = str(row[col_n] or "").strip().upper()
                 if val_u == "PASS":
                     bg_part = "background-color: #fff3cd;" if (is_wip and wip_is_hold) else ("background-color: #d4edda;" if is_wip else "")
@@ -2547,6 +2614,14 @@ def make_route_row_styler(wip_row_idx, has_scrap, wip_is_hold, spc_res_col_name=
                 elif val_u in ("OOC", "DEFECT"):
                     bg_part = "background-color: #fff3cd;" if (is_wip and wip_is_hold) else ("background-color: #ffe3e3;" if not is_wip else "background-color: #f8d7da;")
                     cell_css = f"{bg_part} color: #dc3545; font-weight: bold;"
+            elif "rework" in col_low:
+                if parse_rework_int(row[col_n]) > 0:
+                    bg_part = (
+                        "background-color: #fff3cd;"
+                        if (is_wip and wip_is_hold)
+                        else ("background-color: #d4edda;" if is_wip else "background-color: #fff4e6;")
+                    )
+                    cell_css = f"{bg_part} color: #d9480f; font-weight: bold;"
             out_styles.append(cell_css)
         return out_styles
     return _style_fn
@@ -2917,7 +2992,10 @@ def resolve_multi_defect_cloud_result_str(bg_plan):
 @make_auto_dismiss_dialog(" ", width="large")
 def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     safe_ts_no = clean_step(ts_no)
-    st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_ts_no}`")
+    rw_col_og_hdr = find_rework_col(target_row_dict.keys())
+    curr_step_rw_cnt = parse_rework_int(target_row_dict.get(rw_col_og_hdr, "")) if rw_col_og_hdr else 0
+    rw_hdr_badge = f" | **Rework次數:** `{curr_step_rw_cnt}`" if (rw_col_og_hdr or curr_step_rw_cnt > 0) else ""
+    st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_ts_no}`{rw_hdr_badge}")
     st.caption("*(💡 This Wafer ID has been synced to the Wafer History tab)*")
     
     df_route_hist, _ = fetch_route_data_via_csv("route_template")
@@ -3040,14 +3118,78 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
     if is_scrap:
         options = ["Unscrap"]
     elif is_held:
-        options = ["Release Hold"]
+        options = ["Release Hold", "Rework"]
     else:
-        options = ["Check Out", "Save Data Only", "Jump / Skip Stage", "Hold", "Bank in", "Scrap"]
+        options = ["Check Out", "Save Data Only", "Rework", "Jump / Skip Stage", "Hold", "Bank in", "Scrap"]
         
     action_type = st.radio("Wafer Action Options", options=options, horizontal=True, label_visibility="collapsed")
     
     jump_target, comment = None, ""
-    if action_type == "Jump / Skip Stage":
+    if action_type == "Rework":
+        avail_cleaned = [clean_step(s) for s in (avail_steps or []) if clean_step(s)]
+        if safe_ts_no in avail_cleaned:
+            curr_pos_rw = avail_cleaned.index(safe_ts_no)
+            rw_cand_steps = avail_cleaned[: curr_pos_rw + 1]
+        else:
+            rw_cand_steps = avail_cleaned if avail_cleaned else [safe_ts_no]
+
+        step_label_map_rw = {}
+        skip_steps_rw = set()
+        if not df_route_hist.empty:
+            w_cols_rw = [c for c in df_route_hist.columns if "wafer" in str(c).lower()]
+            s_col_rw = next((c for c in df_route_hist.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+            d_col_rw = next((c for c in df_route_hist.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
+            m_col_rw = next((c for c in df_route_hist.columns if "module" in str(c).lower()), "Module")
+            t_col_rw = next((c for c in df_route_hist.columns if "tool" in str(c).lower()), "Process Tool")
+            f_col_rw = next((c for c in df_route_hist.columns if "check out" in str(c).lower()), "Check out Time")
+            rw_c_rw = find_rework_col(df_route_hist.columns)
+            if w_cols_rw and s_col_rw in df_route_hist.columns:
+                sub_rw_df = df_route_hist[df_route_hist[w_cols_rw[0]].astype(str).str.strip().str.upper() == str(tw_id).strip().upper()]
+                for _, rr in sub_rw_df.iterrows():
+                    sc_v = clean_step(rr.get(s_col_rw, ""))
+                    if not sc_v:
+                        continue
+                    f_u = str(rr.get(f_col_rw, "")).strip().upper()
+                    if f_u == "SKIP" and sc_v != safe_ts_no:
+                        skip_steps_rw.add(sc_v)
+                    desc_v = str(rr.get(d_col_rw, "")).strip()
+                    mod_v = str(rr.get(m_col_rw, "")).strip()
+                    tool_v = re.sub(r"\s+", " ", str(rr.get(t_col_rw, "")).strip())
+                    rw_n = parse_rework_int(rr.get(rw_c_rw, "")) if rw_c_rw else 0
+                    meta_p = " / ".join([x for x in (mod_v, tool_v) if x])
+                    rw_p = f" [已 Rework {rw_n} 次]" if rw_n > 0 else ""
+                    cur_p = " (目前當站)" if sc_v == safe_ts_no else ""
+                    step_label_map_rw[sc_v] = (
+                        f"Step {sc_v} — {desc_v}"
+                        + (f" ({meta_p})" if meta_p else "")
+                        + rw_p
+                        + cur_p
+                    )
+
+        non_skip_rw_opts = [s for s in rw_cand_steps if s not in skip_steps_rw]
+        final_rw_opts = non_skip_rw_opts if non_skip_rw_opts else rw_cand_steps
+        def_rw_idx = max(0, len(final_rw_opts) - 1)
+
+        rw_c1, rw_c2 = st.columns([1.25, 1.55])
+        with rw_c1:
+            jump_target = st.selectbox(
+                "🔄 Rework 跳回站點 (選擇重工起始站):",
+                options=final_rw_opts,
+                index=def_rw_idx,
+                format_func=lambda s: step_label_map_rw.get(s, f"Step {s}"),
+                key=f"og_rw_target_{tw_id}_{safe_ts_no}",
+            )
+        with rw_c2:
+            comment = st.text_input(
+                "📝 Reason for rework (重工原因 — 將寫入 Wafer History):",
+                placeholder="例如：顯影偏移重工 / 蝕刻殘留補做...",
+                key=f"og_rw_reason_{tw_id}_{safe_ts_no}",
+            )
+        st.caption(
+            f"💡 送出後將自動清除 `Step {jump_target}` ～ `Step {safe_ts_no}` 區間內非 SKIP 站點之過站時間、"
+            f"將 `Rework次數` 自動 `+1`，並同步寫入 `route_template` 與 `wafer_status` (Wafer History)。"
+        )
+    elif action_type == "Jump / Skip Stage":
         jump_target = st.selectbox("Jump to step (Forward or Backward):", options=avail_steps)
         comment = st.text_input("Reason for jump/skip:")
     elif action_type == "Hold":
@@ -3067,6 +3209,8 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
             action_name = "Check out"
         elif action_type == "Save Data Only":
             action_name = "Key in data"
+        elif action_type == "Rework":
+            action_name = "Rework"
         elif action_type == "Jump / Skip Stage":
             action_name = "Jump / Skip Stage"
         elif action_type == "Hold":
@@ -3147,7 +3291,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
 
                     target_cols_order = [
                         "step", "stage owner", "step description", "process tool", "recipe", 
-                        "check point", "spc data", "result", "check out time", "q time", 
+                        "check point", "spc data", "result", "check out time", "rework次數", "q time", 
                         "spc group", "target", "ucl", "lcl", "spc result", "defect description"
                     ]
                     final_cols = []
@@ -3156,6 +3300,9 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                             if str(c).strip().lower() == tgt:
                                 final_cols.append(c)
                                 break
+                    rw_col_og_tbl = find_rework_col(display_route.columns)
+                    if rw_col_og_tbl and rw_col_og_tbl not in final_cols:
+                        final_cols.append(rw_col_og_tbl)
                     if hn_col_hist and hn_col_hist not in final_cols:
                         final_cols.append(hn_col_hist)
                                 
@@ -3296,8 +3443,19 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
     
     st.markdown("---")
     st.markdown("**Status Management (Rework / Undo)**")
+    rw_col_hist_dlg = find_rework_col(target_row_dict.keys()) or "Rework次數"
+    curr_rw_hist_str = str(target_row_dict.get(rw_col_hist_dlg, "")).strip()
     current_fco = str(target_row_dict.get("Check out Time", "")).strip()
-    st.markdown(f"**Current Status / Time:** `{current_fco if current_fco else 'Empty'}`")
+    st_info_c1, st_info_c2 = st.columns([2.2, 1.0], vertical_alignment="center")
+    with st_info_c1:
+        st.markdown(f"**Current Status / Time:** `{current_fco if current_fco else 'Empty'}`")
+    with st_info_c2:
+        edit_rework_cnt = st.text_input(
+            "🔄 Rework次數 (此站累計重工次數)",
+            value=curr_rw_hist_str,
+            placeholder="0",
+            key=f"hist_rw_cnt_{tw_id}_{safe_s_no}",
+        )
     
     fco_action = st.radio(
         "Modify Check out Time:",
@@ -3356,6 +3514,8 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "recipe": edit_recipe,
             "cp": edit_cp,
             "fco": edit_fco,
+            "rework_col": rw_col_hist_dlg,
+            "rework_cnt": edit_rework_cnt,
             "orig_row": target_row_dict
         }
         st.rerun()
@@ -3458,10 +3618,23 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
             if not df_logs.empty:
                 log_wafer_cols = [c for c in df_logs.columns if "Wafer" in c or "wafer" in c or "晶圓" in c]
                 log_step_col = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+                log_act_col_f = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
+                log_rec_col_f = find_log_record_col(df_logs.columns)
                 if log_wafer_cols and log_step_col in df_logs.columns:
                     log_wafer_col = log_wafer_cols[0]
-                    clean_log_steps = df_logs[log_step_col].apply(clean_step)
-                    step_logs = df_logs[(df_logs[log_wafer_col].astype(str).str.strip().str.upper() == search_id.strip().upper()) & (clean_log_steps == target_step_no)]
+                    w_sub_logs = df_logs[df_logs[log_wafer_col].astype(str).str.strip().str.upper() == search_id.strip().upper()]
+                    if not w_sub_logs.empty:
+                        clean_log_steps = w_sub_logs[log_step_col].apply(clean_step)
+                        exact_step_mask = (clean_log_steps == target_step_no)
+                        if log_act_col_f in w_sub_logs.columns and log_rec_col_f in w_sub_logs.columns:
+                            tgt_pat = rf"➔\s*Step\s*{re.escape(target_step_no)}(?:|\])"
+                            rw_jump_to_here_mask = (
+                                (w_sub_logs[log_act_col_f].astype(str).str.strip().str.upper() == "REWORK")
+                                & w_sub_logs[log_rec_col_f].astype(str).str.contains(tgt_pat, flags=re.IGNORECASE, regex=True, na=False)
+                            )
+                            step_logs = w_sub_logs[exact_step_mask | rw_jump_to_here_mask]
+                        else:
+                            step_logs = w_sub_logs[exact_step_mask]
             
             mother_result_val = str(original_display_route.iloc[selected_idx].get("Result", "")).strip()
             parsed_mother_imgs = parse_result_image_urls(mother_result_val)
@@ -3475,19 +3648,35 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                 mother_spc_val = str(original_display_route.iloc[selected_idx].get("Comments", "")).strip()
             if not mother_spc_val:
                 mother_spc_val = str(original_display_route.iloc[selected_idx].get("備註", "")).strip()
+            mother_rw_col = find_rework_col(original_display_route.columns)
+            mother_rw_val = str(original_display_route.iloc[selected_idx].get(mother_rw_col, "")).strip() if mother_rw_col else ""
 
             if not step_logs.empty:
                 rec_col_log = find_log_record_col(step_logs.columns)
-                html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 650px; border-collapse: collapse; border: 1px solid #ddd;">']
-                html_parts.append('<tr style="background-color: #f8f9fa; color: #333;"><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 12%;">動作 (Action)</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">日期與時間</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 26%;">Action Record</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 22%;">SPC data</th><th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 20%;">Result (檢驗圖片)</th></tr>')
+                rw_col_log = find_rework_col(step_logs.columns)
+                html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 720px; border-collapse: collapse; border: 1px solid #ddd;">']
+                html_parts.append(
+                    '<tr style="background-color: #f8f9fa; color: #333;">'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 12%;">動作 (Action)</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 18%;">日期與時間</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 26%;">Action Record</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 10%;">Rework次數</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 16%;">SPC data</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 18%;">Result (檢驗圖片)</th>'
+                    '</tr>'
+                )
                 
                 for _, log_row in step_logs.iterrows():
-                    action_val = str(log_row.get("Action", "")).strip()
                     fco_log_col = next((c for c in step_logs.columns if "check out" in str(c).lower()), "Check out Time")
                     act_log_col = next((c for c in step_logs.columns if str(c).strip().lower() == "action"), "Action")
                     action_val = str(log_row.get(act_log_col, "")).strip()
+                    act_u_row = action_val.upper()
                     time_val = str(log_row.get(fco_log_col, "")).strip()
                     action_rec_val = str(log_row.get(rec_col_log, log_row.get("Hold Note", ""))).strip()
+                    rw_log_val = str(log_row.get(rw_col_log, "")).strip() if rw_col_log else ""
+                    if not rw_log_val and act_u_row == "REWORK":
+                        m_rw_tag = re.search(r"Rework\s*#(\d+)", action_rec_val, flags=re.IGNORECASE)
+                        rw_log_val = m_rw_tag.group(1) if m_rw_tag else mother_rw_val
                     
                     spc_val = str(log_row.get("SPC data", "")).strip() or mother_spc_val
                     if not spc_val:
@@ -3495,9 +3684,30 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     if not spc_val:
                         spc_val = str(log_row.get("備註", "")).strip()
                     
-                    bg_color = "#fff3cd" if action_val.upper() == "HOLD" else "#ffffff"
-                    text_color = "#d9534f" if action_val.upper() == "HOLD" else "#000000"
-                    html_parts.append(f'<tr style="background-color: {bg_color};"><td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold;">{action_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{time_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{action_rec_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{spc_val}</td><td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td></tr>')
+                    if act_u_row == "REWORK":
+                        bg_color = "#fff4e6"
+                        text_color = "#d9480f"
+                    elif act_u_row == "HOLD":
+                        bg_color = "#fff3cd"
+                        text_color = "#d9534f"
+                    else:
+                        bg_color = "#ffffff"
+                        text_color = "#000000"
+                    rw_disp_html = (
+                        f'<span style="color:#d9480f; font-weight:bold;">{html_lib.escape(rw_log_val)}</span>'
+                        if parse_rework_int(rw_log_val) > 0
+                        else html_lib.escape(rw_log_val)
+                    )
+                    html_parts.append(
+                        f'<tr style="background-color: {bg_color};">'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold; color: {text_color if act_u_row == "REWORK" else "#000"};">{html_lib.escape(action_val)}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{html_lib.escape(time_val)}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{html_lib.escape(action_rec_val)}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{rw_disp_html}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{html_lib.escape(spc_val)}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td>'
+                        f'</tr>'
+                    )
                 html_parts.append('</table></div>')
                 st.markdown("".join(html_parts), unsafe_allow_html=True)
             else:
@@ -14250,6 +14460,52 @@ with all_tabs[0]:
             if hn_actual_col:
                 local_col_updates[hn_actual_col] = ""
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(hn_actual_col)}&new_value=%20")
+        elif act == "Rework":
+            curr_step = clean_step(pa["s_no"])
+            target_step = clean_step(pa.get("jump_step") or curr_step) or curr_step
+            avail = [clean_step(x) for x in (pa.get("avail_steps") or [])]
+
+            max_prev_rw = 0
+            rw_col_orig = find_rework_col(pa["orig_row"].keys())
+            if rw_col_orig:
+                max_prev_rw = parse_rework_int(pa["orig_row"].get(rw_col_orig, ""))
+
+            df_r_rw_chk, _ = fetch_route_data_via_csv("route_template")
+            if df_r_rw_chk is not None and not df_r_rw_chk.empty:
+                wc_rw = next((c for c in df_r_rw_chk.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+                sc_rw = next((c for c in df_r_rw_chk.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+                fc_rw = next((c for c in df_r_rw_chk.columns if "check out" in str(c).lower()), "Check out Time")
+                rc_rw = find_rework_col(df_r_rw_chk.columns)
+                if wc_rw in df_r_rw_chk.columns and sc_rw in df_r_rw_chk.columns and rc_rw:
+                    if curr_step in avail and target_step in avail:
+                        ci_r, ti_r = avail.index(curr_step), avail.index(target_step)
+                        rng_steps = set(avail[min(ci_r, ti_r) : max(ci_r, ti_r) + 1])
+                    else:
+                        rng_steps = {curr_step, target_step}
+                    sub_w_rw = df_r_rw_chk[
+                        (df_r_rw_chk[wc_rw].astype(str).str.strip().str.upper() == str(pa["w_id"]).strip().upper())
+                        & (df_r_rw_chk[sc_rw].apply(clean_step).isin(rng_steps))
+                    ]
+                    for _, r_rw_it in sub_w_rw.iterrows():
+                        if str(r_rw_it.get(fc_rw, "")).strip().upper() != "SKIP":
+                            v_i = parse_rework_int(r_rw_it.get(rc_rw, ""))
+                            if v_i > max_prev_rw:
+                                max_prev_rw = v_i
+
+            next_rw_num = max_prev_rw + 1
+            expected_rw_cnt_str = str(next_rw_num)
+            if target_step != curr_step:
+                rw_tag_prefix = f"[Rework #{next_rw_num} | Step {curr_step} ➔ Step {target_step}]"
+            else:
+                rw_tag_prefix = f"[Rework #{next_rw_num} | Step {curr_step} 本站重工]"
+            raw_comment_str = f"{rw_tag_prefix} {raw_comment_str}".strip()
+            enc_rw_comment = requests.utils.quote(raw_comment_str)
+            enc_target = requests.utils.quote(gas_safe_step(target_step))
+            urls_to_send.append(
+                f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}"
+                f"&action=Rework&target_step={enc_target}&comment={enc_rw_comment}"
+                f"&time={enc_time}&rework_count={next_rw_num}"
+            )
         elif act == "Bank":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Bank&comment={enc_comment}&time={enc_time}")
         elif act == "Jump / Skip Stage":
@@ -14282,6 +14538,7 @@ with all_tabs[0]:
             jump_step=pa.get("jump_step", ""),
             avail_steps=pa.get("avail_steps", []),
             spc_val=new_spc_val,
+            rework_count_val=locals().get("expected_rw_cnt_str", ""),
         )
 
         if urls_to_send or img_payloads_og or mdef_bg_plan_og is not None or spc_payload_og is not None:
@@ -14329,7 +14586,13 @@ with all_tabs[0]:
         old_key = f"ongoing_wafer_table_{st.session_state.ongoing_table_ver}"
         st.session_state.ongoing_table_ver += 1
         st.session_state.pop(old_key, None)
-        st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 貨況（背景同步試算表中）"
+        if act == "Rework":
+            tgt_rw_s = clean_step(pa.get("jump_step") or pa["s_no"])
+            st.session_state._instant_toast_msg = (
+                f"已即時執行 {pa['w_id']} Rework 跳回 Step {tgt_rw_s}（Rework次數: {locals().get('expected_rw_cnt_str', '1')}，背景同步試算表中）"
+            )
+        else:
+            st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 貨況（背景同步試算表中）"
         st.rerun()
 
     df_route, conn_status = fetch_route_data_via_csv("route_template")
@@ -14605,6 +14868,9 @@ with all_tabs[1]:
             "Check out Time": pa.get("fco", ""),
             dd_col_h: eff_def_desc_h,
         }
+        if "rework_cnt" in pa:
+            rw_col_h_save = pa.get("rework_col") or find_rework_col(pa["orig_row"].keys()) or "Rework次數"
+            fields[rw_col_h_save] = pa.get("rework_cnt", "")
         for f_name, f_val in fields.items():
             orig_val = str(pa["orig_row"].get(f_name, "")).strip()
             new_v_str = str(f_val).strip()
@@ -14741,7 +15007,7 @@ with all_tabs[1]:
 
             target_cols_order = [
                 "step", "stage owner", "step description", "process tool", "recipe", 
-                "check point", "spc data", "result", "check out time", "q time", 
+                "check point", "spc data", "result", "check out time", "rework次數", "q time", 
                 "spc group", "target", "ucl", "lcl", "spc result", "defect description"
             ]
             final_cols = []
@@ -14751,8 +15017,60 @@ with all_tabs[1]:
                         final_cols.append(c)
                         break
 
+            rw_col_hist_main = find_rework_col(display_route.columns)
+            if rw_col_hist_main and rw_col_hist_main not in final_cols:
+                if "Check out Time" in final_cols:
+                    final_cols.insert(final_cols.index("Check out Time") + 1, rw_col_hist_main)
+                else:
+                    final_cols.append(rw_col_hist_main)
+
             if hn_col_main and hn_col_main not in final_cols:
                 final_cols.append(hn_col_main)
+
+            # 若該晶圓曾發生 Rework，於 Wafer History 頂部自動呈現 Rework 歷史紀錄摘要卡
+            rw_events_banner = []
+            if not df_logs.empty:
+                lw_c_b = [c for c in df_logs.columns if "Wafer" in c or "wafer" in c or "晶圓" in c]
+                ls_c_b = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+                la_c_b = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
+                lt_c_b = next((c for c in df_logs.columns if "check out" in str(c).lower()), "Check out Time")
+                lr_c_b = find_log_record_col(df_logs.columns)
+                lrw_c_b = find_rework_col(df_logs.columns)
+                if lw_c_b and la_c_b in df_logs.columns:
+                    sub_rw_logs = df_logs[
+                        (df_logs[lw_c_b[0]].astype(str).str.strip().str.upper() == search_id.strip().upper())
+                        & (df_logs[la_c_b].astype(str).str.strip().str.upper() == "REWORK")
+                    ]
+                    for _, rwl in sub_rw_logs.iterrows():
+                        st_b = clean_step(rwl.get(ls_c_b, ""))
+                        tm_b = str(rwl.get(lt_c_b, "")).strip()
+                        rc_b = str(rwl.get(lr_c_b, "")).strip()
+                        cnt_b = str(rwl.get(lrw_c_b, "")).strip() if lrw_c_b else ""
+                        cnt_badge = f" (Rework次數: {html_lib.escape(cnt_b)})" if cnt_b else ""
+                        rw_events_banner.append(
+                            f"<div style='margin:3px 0; font-size:13.5px;'>"
+                            f"<span style='color:#d9480f; font-weight:bold;'>🔄 Step {html_lib.escape(st_b)}</span>"
+                            f" ｜ <span style='color:#495057;'>{html_lib.escape(tm_b)}</span>"
+                            f"{cnt_badge} — <b>{html_lib.escape(rc_b)}</b></div>"
+                        )
+            max_mother_rw = (
+                max([parse_rework_int(v) for v in display_route[rw_col_hist_main].tolist()] or [0])
+                if rw_col_hist_main and rw_col_hist_main in display_route.columns
+                else 0
+            )
+            if rw_events_banner or max_mother_rw > 0:
+                hdr_stat = (
+                    f"共 {len(rw_events_banner)} 筆 Rework 紀錄 ｜ 單站最高 Rework次數: {max_mother_rw}"
+                    if rw_events_banner
+                    else f"單站最高 Rework次數: {max_mother_rw}"
+                )
+                st.markdown(
+                    f"<div style='background-color:#fff4e6; border-left:4px solid #fd7e14; padding:10px 15px; border-radius:5px; margin-bottom:10px;'>"
+                    f"<div style='font-weight:bold; color:#d9480f; font-size:14.5px; margin-bottom:3px;'>🔄 Wafer Rework 歷史總覽 ({html_lib.escape(hdr_stat)})</div>"
+                    f"{''.join(rw_events_banner)}"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
 
             tech_col_hist = find_tech_col(display_route.columns)
             if tech_col_hist and tech_col_hist not in final_cols:
