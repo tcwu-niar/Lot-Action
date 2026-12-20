@@ -8107,7 +8107,25 @@ def show_case_notepad_dialog(mod_name, tool_id, tool_name, db_key, wip_wafers_in
                 const ta = taTarget || getActiveTextarea();
                 if (!ta) return;
                 const cd = e.clipboardData || (e.originalEvent && e.originalEvent.clipboardData);
-                if (!cd || !cd.items) return;
+                if (!cd) return;
+
+                // 優先檢查是否為複製文字：Excel / PPT / Word / LINE / Teams 複製文字時常會同時在剪貼簿附帶一張預覽圖，
+                // 只要剪貼簿內含有非空白純文字 (text/plain)，且 HTML 內並非單純複製 <img> 圖片元素，就一律當作文字正常貼上！
+                let plainTxt = '';
+                let htmlTxt = '';
+                try {
+                    plainTxt = cd.getData('text/plain') || '';
+                    htmlTxt = cd.getData('text/html') || '';
+                } catch (err) {}
+
+                if (plainTxt && plainTxt.trim().length > 0) {
+                    return; // 交還瀏覽器原生貼上純文字，絕不誤轉為圖片
+                }
+                if (htmlTxt && htmlTxt.trim().length > 0 && !/<img\b/i.test(htmlTxt)) {
+                    return; // 無圖片標籤之富文本亦直接貼上文字
+                }
+
+                if (!cd.items) return;
                 for (let i = 0; i < cd.items.length; i++) {
                     const item = cd.items[i];
                     if (item.type && item.type.indexOf('image') !== -1) {
@@ -8870,7 +8888,25 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
                 const ta = taTarget || getActiveTextarea();
                 if (!ta) return;
                 const cd = e.clipboardData || (e.originalEvent && e.originalEvent.clipboardData);
-                if (!cd || !cd.items) return;
+                if (!cd) return;
+
+                // 優先檢查是否為複製文字：Excel / PPT / Word / LINE / Teams 複製文字時常會同時在剪貼簿附帶一張預覽圖，
+                // 只要剪貼簿內含有非空白純文字 (text/plain)，且 HTML 內並非單純複製 <img> 圖片元素，就一律當作文字正常貼上！
+                let plainTxt = '';
+                let htmlTxt = '';
+                try {
+                    plainTxt = cd.getData('text/plain') || '';
+                    htmlTxt = cd.getData('text/html') || '';
+                } catch (err) {}
+
+                if (plainTxt && plainTxt.trim().length > 0) {
+                    return; // 交還瀏覽器原生貼上純文字，絕不誤轉為圖片
+                }
+                if (htmlTxt && htmlTxt.trim().length > 0 && !/<img\b/i.test(htmlTxt)) {
+                    return; // 無圖片標籤之富文本亦直接貼上文字
+                }
+
+                if (!cd.items) return;
                 for (let i = 0; i < cd.items.length; i++) {
                     const item = cd.items[i];
                     if (item.type && item.type.indexOf('image') !== -1) {
@@ -12171,7 +12207,7 @@ def render_case_center_fragment(
     if abnormal_case_db_map is None:
         abnormal_case_db_map = {}
 
-    cc_h1, cc_h_flt, cc_h2 = st.columns([2.45, 1.15, 0.85], vertical_alignment="center")
+    cc_h1, cc_h_flt, cc_h_ppt, cc_h2 = st.columns([2.15, 1.10, 1.15, 0.85], vertical_alignment="center")
     with cc_h1:
         st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Case Center</div>", unsafe_allow_html=True)
     with cc_h_flt:
@@ -12181,6 +12217,23 @@ def render_case_center_fragment(
             key="case_center_view_mode",
             label_visibility="collapsed",
         )
+    with cc_h_ppt:
+        active_srch_hint = (
+            st.session_state.get("cc_defect_wid_search_input", "")
+            if st.session_state.get("case_center_view_mode") == "Defect Case"
+            else (
+                st.session_state.get("cc_ooc_wid_search_input", "")
+                if st.session_state.get("case_center_view_mode") == "SPC OOC Case"
+                else ""
+            )
+        )
+        if st.button("📽️ 生成整合/履歷 PPT", key="cc_top_open_wafer_ppt_dlg_btn", use_container_width=True):
+            show_wafer_integration_history_ppt_dialog(
+                ooc_cases_list=ooc_cases_list,
+                defect_cases_list=defect_cases_list,
+                case_db_map=case_db_map,
+                default_search_wid=active_srch_hint,
+            )
     with cc_h2:
         if st.button("Refresh Data", use_container_width=True, key="case_center_refresh"):
             clear_all_caches_and_overrides()
@@ -12818,13 +12871,13 @@ def render_case_center_fragment(
 
     elif view_mode == "SPC OOC Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        ooc_h1, ooc_h_srch, ooc_h_ppt = st.columns([4.65, 1.40, 1.35], vertical_alignment="center")
+        ooc_h1, ooc_h_srch = st.columns([5.60, 1.55], vertical_alignment="center")
         with ooc_h1:
             st.markdown(
                 f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
                 f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
                 f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告；右側可產生 By Wafer 整合/履歷 PPT）</span></div>",
+                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告）</span></div>",
                 unsafe_allow_html=True,
             )
         with ooc_h_srch:
@@ -12834,14 +12887,6 @@ def render_case_center_fragment(
                 key="cc_ooc_wid_search_input",
                 label_visibility="collapsed",
             )
-        with ooc_h_ppt:
-            if st.button("📽️ 生成整合/履歷 PPT", key="cc_open_wafer_ppt_dlg_ooc_btn", use_container_width=True):
-                show_wafer_integration_history_ppt_dialog(
-                    ooc_cases_list=ooc_cases_list,
-                    defect_cases_list=defect_cases_list,
-                    case_db_map=case_db_map,
-                    default_search_wid=ooc_wid_q_raw,
-                )
         ooc_wid_q = str(ooc_wid_q_raw or "").strip().upper()
         vis_ooc_pairs = [
             (orig_i, c)
@@ -13011,13 +13056,13 @@ def render_case_center_fragment(
 
     elif view_mode == "Defect Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        dc_h_title, dc_h_search, dc_h_export, dc_h_ppt = st.columns([3.85, 1.35, 1.25, 1.35], vertical_alignment="center")
+        dc_h_title, dc_h_search, dc_h_export = st.columns([4.75, 1.45, 1.35], vertical_alignment="center")
         with dc_h_title:
             st.markdown(
                 f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
                 f"🔍 {mod_scope_lbl} — Defect Case 追蹤明細 "
                 f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告；右側可匯出總表 Excel 或 By Wafer 整合/履歷 PPT）</span></div>",
+                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告；右側可匯出總表 Excel）</span></div>",
                 unsafe_allow_html=True,
             )
         with dc_h_search:
@@ -13039,14 +13084,6 @@ def render_case_center_fragment(
                 key="cc_export_total_defect_xlsx_btn",
                 use_container_width=True,
             )
-        with dc_h_ppt:
-            if st.button("📽️ 生成整合/履歷 PPT", key="cc_open_wafer_ppt_dlg_btn", use_container_width=True):
-                show_wafer_integration_history_ppt_dialog(
-                    ooc_cases_list=ooc_cases_list,
-                    defect_cases_list=defect_cases_list,
-                    case_db_map=case_db_map,
-                    default_search_wid=def_wid_q_raw,
-                )
 
         def_wid_q = str(def_wid_q_raw or "").strip().upper()
         vis_def_pairs = [
