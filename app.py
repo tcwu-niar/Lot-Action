@@ -8,6 +8,7 @@ import re
 import base64
 import json
 import zlib
+import uuid
 import zipfile
 import threading
 import concurrent.futures
@@ -6819,12 +6820,9 @@ def show_weekly_report_dialog():
 
 @optional_fragment
 def render_overview_header_fragment(inpr_for_est_dialog, est_ship_col):
-    ov_h1, ov_h_int, ov_h2, ov_h3 = st.columns([3.8, 1.65, 1.45, 1.55], vertical_alignment="center")
+    ov_h1, ov_h2, ov_h3 = st.columns([4.9, 1.5, 1.6], vertical_alignment="center")
     with ov_h1:
         st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.2rem;'>Active Interposer Wafer Status</div>", unsafe_allow_html=True)
-    with ov_h_int:
-        if st.button("📑 製程整合總覽", use_container_width=True, key="open_integ_overview_ppt_btn"):
-            show_wafer_integration_history_ppt_dialog()
     with ov_h2:
         if st.button("📊 Weekly Report", use_container_width=True, key="open_weekly_ppt_btn"):
             show_weekly_report_dialog()
@@ -11917,6 +11915,73 @@ def _classify_wafer_state_cat_fast(grp_df, fco_col):
             return "BANK" if fv == "BANK" else "WIP"
     return "SHIPPED"
 
+PPTX_P14_NS = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+PPTX_SECTION_EXT_URI = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"
+
+def _format_shuttle_lot_section_name(shuttle_str, wid_str, grp_df=None):
+    """組裝工程履歷專用 PowerPoint 分節名稱：`Shuttle/Lot`（如 `T18-C14B/Lot7`）"""
+    sh_clean = str(shuttle_str or "").strip() or "未命名Shuttle"
+    lot_clean = extract_lot_id_tag(wid_str)
+    if not lot_clean and grp_df is not None and not grp_df.empty:
+        prod_c = next((c for c in grp_df.columns if "product type" in str(c).lower()), None)
+        if prod_c:
+            lot_clean = extract_first_non_empty(grp_df, prod_c)
+    lot_clean = str(lot_clean or "").strip()
+    if lot_clean and lot_clean.upper() != sh_clean.upper():
+        return f"{sh_clean}/{lot_clean}"
+    return sh_clean
+
+def _apply_pptx_native_sections(prs, raw_section_groups):
+    """
+    於 PowerPoint 檔案 (`ppt/presentation.xml`) 寫入原生分節 (`p14:sectionLst`)：
+    - 自動將連續相同名稱的分節合併為同一節
+    - 開啟 PPT 時左側縮圖窗格即自動呈現可收合之分節標題（如 `T18-C14A` 或 `T18-C14B/Lot7`）
+    """
+    if not raw_section_groups:
+        return
+    merged_groups = []
+    for sec_nm, sids in raw_section_groups:
+        clean_sids = [int(sid) for sid in (sids or []) if sid is not None]
+        if not clean_sids:
+            continue
+        nm_str = str(sec_nm or "").strip() or "Section"
+        if merged_groups and merged_groups[-1][0] == nm_str:
+            merged_groups[-1][1].extend(clean_sids)
+        else:
+            merged_groups.append((nm_str, list(clean_sids)))
+
+    if not merged_groups:
+        return
+
+    try:
+        from lxml import etree
+        pres_el = prs._element
+        ext_lst = pres_el.find(qn("p:extLst"))
+        if ext_lst is None:
+            ext_lst = etree.SubElement(pres_el, qn("p:extLst"))
+        for old_ext in list(ext_lst.findall(qn("p:ext"))):
+            if old_ext.get("uri") == PPTX_SECTION_EXT_URI:
+                ext_lst.remove(old_ext)
+
+        ext_el = etree.SubElement(ext_lst, qn("p:ext"))
+        ext_el.set("uri", PPTX_SECTION_EXT_URI)
+
+        sec_lst = etree.SubElement(
+            ext_el,
+            f"{{{PPTX_P14_NS}}}sectionLst",
+            nsmap={"p14": PPTX_P14_NS},
+        )
+        for sec_name, slide_ids in merged_groups:
+            sec_el = etree.SubElement(sec_lst, f"{{{PPTX_P14_NS}}}section")
+            sec_el.set("name", sec_name)
+            sec_el.set("id", "{" + str(uuid.uuid4()).upper() + "}")
+            sld_id_lst = etree.SubElement(sec_el, f"{{{PPTX_P14_NS}}}sldIdLst")
+            for sid in slide_ids:
+                sld_id_el = etree.SubElement(sld_id_lst, f"{{{PPTX_P14_NS}}}sldId")
+                sld_id_el.set("id", str(sid))
+    except Exception:
+        pass
+
 def generate_wafer_integration_or_history_pptx_bytes(
     df_route,
     df_logs=None,
@@ -11931,13 +11996,15 @@ def generate_wafer_integration_or_history_pptx_bytes(
     custom_owner="",
 ):
     """
-    產出可編輯 PowerPoint (.pptx)：
+    產出可編輯 PowerPoint (.pptx) 並自動建立 PowerPoint 原生分節 (Section)：
     - template_mode == 'overview' : 『製程整合進度總覽 | 四大模組』
-      依所選團隊 (Shuttle) 匯總，固定分頁：第 1 頁在製中、第 2 頁已出貨、第 3 頁 Bank 中 Wafer；
+      依所選團隊 (Shuttle) 匯總並以【Shuttle】名稱建立 PowerPoint 分節（如 `T18-C14A`），
+      固定分頁：第 1 頁在製中、第 2 頁已出貨、第 3 頁 Bank 中 Wafer；
       整合 Owner 固定為『漢鼎』，四大模組負責人固定為 黃光[育德] / 蝕刻[祐名] / 薄膜[博任] / 封裝[沛伶]。
     - template_mode == 'history'  : 『工程履歷 | 證據、版本與結案追溯』
-      依所選異常案件 Wafer ID 清單逐片獨立分頁 (By Wafer)，整合 Owner 預設為『明道』。
-    - template_mode == 'both'     : 先依所選團隊產出『製程整合進度總覽』，再產出所選異常晶圓之『工程履歷』。
+      依所選異常案件 Wafer ID 清單逐片獨立分頁，並以【Shuttle/Lot】建立 PowerPoint 分節（如 `T18-C14B/Lot7`），
+      整合 Owner 預設為『明道』。
+    - template_mode == 'both'     : 每個團隊先建立【Shuttle】分節產出『製程整合進度總覽』，再建立【Shuttle/Lot】分節產出『工程履歷』。
     """
     prs = Presentation()
     _ppt_apply_default_jhenghei_theme(prs)
@@ -11970,6 +12037,7 @@ def generate_wafer_integration_or_history_pptx_bytes(
         cases_by_wid[w_u].sort(key=lambda c: _ppt_step_to_int(c.get("step", "1")))
 
     groups_by_wid = {}
+    wid_to_shuttle_map = {}
     wafers_by_shuttle = {}
     shuttle_order = []
     if df_route is not None and not df_route.empty and wafer_col in df_route.columns:
@@ -11979,6 +12047,7 @@ def generate_wafer_integration_or_history_pptx_bytes(
                 continue
             groups_by_wid[ws.upper()] = (ws, grp_df)
             sh_s = extract_first_non_empty(grp_df, sh_col) or extract_lot_id_tag(ws) or "未命名Shuttle"
+            wid_to_shuttle_map[ws.upper()] = sh_s
             if sh_s not in wafers_by_shuttle:
                 wafers_by_shuttle[sh_s] = []
                 shuttle_order.append(sh_s)
@@ -11989,18 +12058,26 @@ def generate_wafer_integration_or_history_pptx_bytes(
     shuttle_order.sort(
         key=lambda sh: min((_wafer_lot_sort_tuple(w) for w in wafers_by_shuttle[sh]), default=(999999, 999999, sh))
     )
+    shuttle_rank_map = {sh: idx for idx, sh in enumerate(shuttle_order)}
 
-    # 1. 工程履歷單獨模式 (By Wafer 獨立分頁，對齊右圖邏輯)
+    pptx_section_groups = []
+
+    # 1. 工程履歷單獨模式 (依 Shuttle/Lot 排序並以 `Shuttle/Lot` 建立 PowerPoint 分節)
     if template_mode == "history":
         if selected_wafers is not None:
-            hist_targets = list(selected_wafers)
+            raw_hist_targets = [w for w in selected_wafers if str(w).strip().upper() in groups_by_wid]
         else:
             def_w_u = {str(c.get("wafer_id", "")).strip().upper() for c in (defect_cases_list or [])}
             base_u = def_w_u if def_w_u else set(cases_by_wid.keys())
-            hist_targets = sorted(
-                [groups_by_wid[wu][0] for wu in base_u if wu in groups_by_wid],
-                key=_wafer_lot_sort_tuple,
-            )
+            raw_hist_targets = [groups_by_wid[wu][0] for wu in base_u if wu in groups_by_wid]
+
+        hist_targets = sorted(
+            raw_hist_targets,
+            key=lambda w: (
+                shuttle_rank_map.get(wid_to_shuttle_map.get(str(w).strip().upper(), ""), 9999),
+                _wafer_lot_sort_tuple(w),
+            ),
+        )
 
         hist_owner_eff = custom_owner.strip() if str(custom_owner or "").strip() else "明道"
         for target_w in hist_targets:
@@ -12015,9 +12092,14 @@ def generate_wafer_integration_or_history_pptx_bytes(
                 w_cases,
                 case_db_map=case_db_map,
             )
+            before_cnt = len(prs.slides)
             _draw_wafer_engineering_history_slides(prs, ctx_h, upd_date_str, custom_owner=hist_owner_eff)
+            added_sids = [prs.slides[i].slide_id for i in range(before_cnt, len(prs.slides))]
+            if added_sids:
+                sec_lbl = _format_shuttle_lot_section_name(ctx_h.get("shuttle", ""), canon_wid, grp_df=w_grp)
+                pptx_section_groups.append((sec_lbl, added_sids))
 
-    # 2. 製程整合進度總覽 或 兩者皆產生 (依團隊 Shuttle 分頁：第 1 頁在製中 / 第 2 頁已出貨 / 第 3 頁 Bank 中)
+    # 2. 製程整合進度總覽 (以 `Shuttle` 分節) 或 兩者皆產生 (`Shuttle` + `Shuttle/Lot` 分節)
     else:
         allowed_w_set = (
             {str(w).strip().upper() for w in selected_wafers if str(w).strip()}
@@ -12078,7 +12160,11 @@ def generate_wafer_integration_or_history_pptx_bytes(
                     "open_action_cnt": tot_open_act,
                     "wafer_entries": wafer_entries,
                 }
+                before_ov_cnt = len(prs.slides)
                 _draw_shuttle_integration_overview_slides(prs, shuttle_ctx, upd_date_str)
+                ov_sids = [prs.slides[i].slide_id for i in range(before_ov_cnt, len(prs.slides))]
+                if ov_sids:
+                    pptx_section_groups.append((sh_name, ov_sids))
 
             if template_mode == "both":
                 for w_id_item in w_list_in_sh:
@@ -12097,7 +12183,12 @@ def generate_wafer_integration_or_history_pptx_bytes(
                         w_cases,
                         case_db_map=case_db_map,
                     )
+                    before_h_cnt = len(prs.slides)
                     _draw_wafer_engineering_history_slides(prs, ctx_h, upd_date_str, custom_owner=hist_owner_eff)
+                    h_sids = [prs.slides[i].slide_id for i in range(before_h_cnt, len(prs.slides))]
+                    if h_sids:
+                        sec_lbl_h = _format_shuttle_lot_section_name(sh_name, canon_wid, grp_df=w_grp)
+                        pptx_section_groups.append((sec_lbl_h, h_sids))
 
     if len(prs.slides) == 0:
         sl_empty = prs.slides.add_slide(prs.slide_layouts[6])
@@ -12106,6 +12197,8 @@ def generate_wafer_integration_or_history_pptx_bytes(
             "製程整合進度總覽 | 四大模組",
             [("目前所選條件下無符合之晶圓資料", False, (120, 120, 120))],
         )
+    else:
+        _apply_pptx_native_sections(prs, pptx_section_groups)
 
     buf = BytesIO()
     prs.save(buf)
@@ -12234,12 +12327,12 @@ def show_wafer_integration_history_ppt_dialog(
     today_d = datetime.datetime.now(tw_tz_d).date()
 
     # =========================================================================
-    # 模式 A：選到『📜 工程履歷 | 證據、版本與結案追溯』➔ 呈現右圖介面，預設挑選有 Defect Case 的 Wafer
+    # 模式 A：選到『📜 工程履歷 | 證據、版本與結案追溯』➔ 呈現右圖介面，預設挑選有 Defect Case 的 Wafer，並以 Shuttle/Lot 分節
     # =========================================================================
     if tpl_mode == "history":
         with top_intro_box:
             st.markdown(
-                "僅抓取具有 **Defect Case** 或 **SPC OOC Case** 之晶圓，**按每片 Wafer 自動獨立分頁 (By Wafer)** 產出原生可編輯 PowerPoint 簡報（不包含一般 SKIP / Hold 等過站資料）。"
+                "僅抓取具有 **Defect Case** 或 **SPC OOC Case** 之晶圓，**按每片 Wafer 自動獨立分頁 (By Wafer)** 並自動以 **`Shuttle/Lot`** 建立 PowerPoint 分節（不包含一般 SKIP / Hold 等過站資料）。"
             )
 
         if not case_wids:
@@ -12280,7 +12373,7 @@ def show_wafer_integration_history_ppt_dialog(
             default_w_list = case_wids
 
         selected_wids = st.multiselect(
-            "確認欲輸出之異常案件 Wafer ID（可自由增減，簡報將依序每片獨立分頁）：",
+            "確認欲輸出之異常案件 Wafer ID（可自由增減，簡報將依 Shuttle/Lot 自動分節並每片獨立分頁）：",
             options=case_wids,
             default=default_w_list,
             key=f"cc_hist_wafer_ppt_ms_{picked_scope}",
@@ -12325,13 +12418,13 @@ def show_wafer_integration_history_ppt_dialog(
         return
 
     # =========================================================================
-    # 模式 B：選到『📊 製程整合進度總覽』或『📑 兩者皆產生』➔ 呈現左圖介面，預設挑選有在製中 (WIP) 的型號
+    # 模式 B：選到『📊 製程整合進度總覽』或『📑 兩者皆產生』➔ 呈現左圖介面，預設挑選有在製中 (WIP) 的型號，並以 Shuttle 分節
     # =========================================================================
     with top_intro_box:
         st.markdown(
             "依指定 **『製程整合進度總覽 | 四大模組』** 格式產出原生可編輯 PowerPoint 簡報：\n"
             "- **固定負責人**：整合 Owner `漢鼎` ｜ 黃光 `[育德]`、蝕刻 `[祐名]`、薄膜 `[博任]`、封裝 `[沛伶]`\n"
-            "- **分頁配置**：依所選型號 (Shuttle) 依序產生 **第 1 頁：在製中 Wafer**、**第 2 頁：已出貨 Wafer**、**第 3 頁：Bank 中 Wafer**，以 Wafer ID 區分表格（若在量測站則於下一站「下一步 / 關聯 ID」填入 `待前站量測`）。"
+            "- **分節與分頁配置**：自動以 **`Shuttle`** 建立 PowerPoint 分節（若同時輸出工程履歷則以 **`Shuttle/Lot`** 分節），各 Shuttle 內依序產生 **第 1 頁：在製中 Wafer**、**第 2 頁：已出貨 Wafer**、**第 3 頁：Bank 中 Wafer**。"
         )
 
     def _fmt_shuttle_opt(sh_k):
