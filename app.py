@@ -416,6 +416,220 @@ def cleanup_gas_crpt_rows(case_key="", all_crpt=False):
     except Exception as exc:
         return {"ok": False, "error": f"清理請求連線失敗：{exc}"}
 
+TOOL_LOG_DRIVE_FOLDER_ID = "1xNOwE47tfvmHS3yqzSqPlMhbZsJD1v_A"
+TOOL_LOG_DRIVE_ROOT_URL = "https://drive.google.com/drive/folders/1xNOwE47tfvmHS3yqzSqPlMhbZsJD1v_A?usp=drive_link"
+
+def is_tool_history_db_key(raw_tid):
+    """判斷 case_center 儲存鍵值是否為機台紀錄 NotePad 的歷史編輯快照列 (如 TOOL_HIST::SE-037::20261220183000_A1B2)"""
+    return str(raw_tid or "").strip().upper().startswith("TOOL_HIST::")
+
+def make_tool_history_db_key(db_key, ts_str=""):
+    """產生機台紀錄歷史編輯快照在 case_center 表中的唯一儲存鍵值"""
+    clean_k = str(db_key or "").strip().upper()
+    digits_ts = re.sub(r"[^0-9]", "", str(ts_str or "")) or datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    rand_s = uuid.uuid4().hex[:4].upper()
+    return f"TOOL_HIST::{clean_k}::{digits_ts}_{rand_s}"
+
+def parse_tool_history_parent_key(raw_tid):
+    """由 TOOL_HIST::<DB_KEY>::<STAMP> 解析回傳歸屬之機台 db_key (大寫)；若非歷史快照列則回傳空字串"""
+    s = str(raw_tid or "").strip().upper()
+    if not s.startswith("TOOL_HIST::"):
+        return ""
+    parts = s.split("::")
+    return parts[1].strip() if len(parts) >= 3 else ""
+
+def _sanitize_drive_folder_segment(raw_seg, fallback="Unspecified"):
+    s = re.sub(r'[\\/:*?"<>|\r\n]+', "_", str(raw_seg or "").strip()).strip(" _")
+    return s if s else fallback
+
+def resolve_tool_log_folder_path(raw_tool_str, step_no, wafer_id):
+    """
+    依指定五層順序解析機台 Log 檔於 Google Drive 自動建立之子資料夾名稱：
+    最外層 (Lot Action - Tool Log) --> Tool --> Step(number) --> Lot ID --> Wafer ID
+    回傳 (tool_folder, step_folder, lot_folder, wafer_folder)
+    """
+    t_raw = str(raw_tool_str or "").strip()
+    first_line_tool = t_raw.splitlines()[0].strip() if t_raw else ""
+    canon_t = _match_route_tool_to_canonical(t_raw) if t_raw else ""
+    chosen_tool = canon_t if (canon_t and "\n" not in canon_t) else first_line_tool
+    tool_folder = _sanitize_drive_folder_segment(chosen_tool, fallback="Unspecified_Tool")
+    step_folder = _sanitize_drive_folder_segment(clean_step(step_no) or "0", fallback="0")
+    lot_tag = extract_lot_id_tag(wafer_id) or "Unknown_Lot"
+    lot_folder = _sanitize_drive_folder_segment(lot_tag, fallback="Unknown_Lot")
+    wafer_folder = _sanitize_drive_folder_segment(wafer_id, fallback="Unknown_Wafer")
+    return tool_folder, step_folder, lot_folder, wafer_folder
+
+def upload_tool_log_files_to_gas_drive(tool_log_payloads, raw_tool_str, step_no, wafer_id):
+    """
+    將 1~N 個機台 Log 檔 ([(orig_fname, mime_type, file_bytes), ...]) 透過 GAS 上傳至指定 Google Drive：
+    最外層(Lot Action - Tool Log, ID: 1xNOwE47tfvmHS3yqzSqPlMhbZsJD1v_A) --> Tool --> Step(number) --> Lot ID --> Wafer ID
+    """
+    tool_f, step_f, lot_f, wafer_f = resolve_tool_log_folder_path(raw_tool_str, step_no, wafer_id)
+    uploaded_items = []
+    errors = []
+    folder_url_got = ""
+    folder_path_got = f"Lot Action - Tool Log / {tool_f} / {step_f} / {lot_f} / {wafer_f}"
+
+    for orig_name, mime_t, f_bytes in (tool_log_payloads or []):
+        if not f_bytes:
+            continue
+        clean_fn = _sanitize_drive_folder_segment(orig_name, fallback="tool_log.dat")
+        pl = {
+            "action": "upload_tool_log_file",
+            "tool_folder": tool_f,
+            "step_folder": step_f,
+            "lot_folder": lot_f,
+            "wafer_folder": wafer_f,
+            "file_name": clean_fn,
+            "mime_type": str(mime_t or "").strip() or guess_closure_report_mime(clean_fn),
+            "file_b64": base64.b64encode(f_bytes).decode("ascii"),
+        }
+        try:
+            resp = requests.post(MY_ORGANIZATION_GAS_URL, json=pl, timeout=120)
+        except Exception as exc:
+            errors.append(f"{clean_fn} 連線 GAS 失敗: {exc}")
+            continue
+
+        if resp.status_code != 200:
+            errors.append(f"{clean_fn} GAS HTTP {resp.status_code}: {resp.text[:140]}")
+            continue
+
+        txt_r = (resp.text or "").strip()
+        try:
+            j = resp.json()
+            if isinstance(j, dict) and j.get("status") == "Success" and j.get("url"):
+                folder_url_got = str(j.get("folder_url") or folder_url_got).strip()
+                folder_path_got = str(j.get("folder_path") or folder_path_got).strip()
+                uploaded_items.append({
+                    "file_name": str(j.get("file_name") or clean_fn).strip(),
+                    "url": str(j["url"]).strip(),
+                    "file_id": str(j.get("file_id", "")).strip(),
+                })
+                continue
+            if isinstance(j, dict) and j.get("error"):
+                errors.append(f"{clean_fn} GAS 錯誤: {j['error']}")
+                continue
+        except Exception:
+            pass
+
+        errors.append(
+            f"{clean_fn} 尚未偵測到 GAS `upload_tool_log_file` 介面（請更新完整 Code.gs、執行一次 `authorizeDrivePermission` 並以『新版本』重新部署；回應：{txt_r[:120]}）"
+        )
+
+    return {
+        "ok": (len(errors) == 0 and len(uploaded_items) > 0),
+        "uploaded": uploaded_items,
+        "folder_url": folder_url_got,
+        "folder_path": folder_path_got,
+        "errors": errors,
+    }
+
+def pack_tool_log_action_record(folder_path, uploaded_items, folder_url=""):
+    """將已歸檔至 Google Drive 之機台 Log 檔清單封裝為 wafer_status 的 Action Record 字串"""
+    file_tags = " ".join(
+        f"[TLOG:{str(it.get('file_name', 'Log')).replace(']', '_')}]({str(it.get('url', '')).strip()})"
+        for it in (uploaded_items or [])
+        if str(it.get("url", "")).strip()
+    )
+    dir_tag = f" [TLOG_DIR]({folder_url.strip()})" if str(folder_url or "").strip() else ""
+    return f"[Tool Log] 歸檔路徑: {folder_path} ｜ {file_tags}{dir_tag}".strip()
+
+def strip_tool_log_tags_for_plain_table(raw_text):
+    """供 st.dataframe 純文字欄位顯示：將 [TLOG:檔名](網址) 轉為乾淨的 📄 檔名"""
+    s = str(raw_text or "")
+    s = re.sub(r"\[TLOG:([^\]]+)\]\((https?://[^\)\s]+)\)", r"📄 \1", s)
+    s = re.sub(r"\s*\[TLOG_DIR\]\((https?://[^\)\s]+)\)", "", s)
+    return s.strip()
+
+def format_action_record_html(raw_text):
+    """將 Action Record 安全轉為 HTML，並把 [TLOG:檔名](網址) 與 [TLOG_DIR](網址) 渲染為可點擊開啟 Google Drive 的按鈕徽章"""
+    raw_s = str(raw_text or "").strip()
+    if not raw_s:
+        return ""
+    token_pat = re.compile(r"\[TLOG:([^\]]+)\]\((https?://[^\)\s]+)\)|\[TLOG_DIR\]\((https?://[^\)\s]+)\)")
+    out_parts = []
+    last_pos = 0
+    for m in token_pat.finditer(raw_s):
+        if m.start() > last_pos:
+            out_parts.append(html_lib.escape(raw_s[last_pos : m.start()]))
+        if m.group(1) is not None and m.group(2) is not None:
+            fn_esc = html_lib.escape(m.group(1).strip())
+            url_esc = html_lib.escape(m.group(2).strip())
+            out_parts.append(
+                f"<a href='{url_esc}' target='_blank' style='display:inline-block; margin:2px 4px; padding:2px 8px; "
+                f"background:#e7f5ff; color:#0b7285; border:1px solid #74c0fc; border-radius:12px; font-size:12.5px; "
+                f"font-weight:700; text-decoration:none;' title='點擊於新分頁開啟機台 Log 檔'>📄 {fn_esc} ↗</a>"
+            )
+        elif m.group(3) is not None:
+            durl_esc = html_lib.escape(m.group(3).strip())
+            out_parts.append(
+                f"<a href='{durl_esc}' target='_blank' style='display:inline-block; margin:2px 4px; padding:2px 8px; "
+                f"background:#f1f3f5; color:#495057; border:1px solid #ced4da; border-radius:12px; font-size:12px; "
+                f"font-weight:700; text-decoration:none;' title='開啟此 Wafer 於 Google Drive 的 Log 資料夾'>📁 開啟資料夾 ↗</a>"
+            )
+        last_pos = m.end()
+    if last_pos < len(raw_s):
+        out_parts.append(html_lib.escape(raw_s[last_pos:]))
+    return "".join(out_parts)
+
+def extract_existing_step_tool_logs_html(df_logs, wafer_id, step_no):
+    """掃描 wafer_status 中該 Wafer / Step 已上傳過的機台 Log 檔並回傳可點擊徽章列 HTML（無則回傳空字串）"""
+    if df_logs is None or df_logs.empty or not str(wafer_id or "").strip():
+        return ""
+    lw_cols = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+    ls_col = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+    la_col = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
+    lt_col = next((c for c in df_logs.columns if "check out" in str(c).lower()), "Check out Time")
+    lr_col = find_log_record_col(df_logs.columns)
+    if not lw_cols or ls_col not in df_logs.columns or lr_col not in df_logs.columns:
+        return ""
+    wid_u = str(wafer_id).strip().upper()
+    st_c = clean_step(step_no)
+    sub = df_logs[
+        (df_logs[lw_cols[0]].astype(str).str.strip().str.upper() == wid_u)
+        & (df_logs[ls_col].apply(clean_step) == st_c)
+    ]
+    if sub.empty:
+        return ""
+    items_html = []
+    for _, r in sub.iterrows():
+        act_s = str(r.get(la_col, "")).strip().upper() if la_col in sub.columns else ""
+        rec_s = str(r.get(lr_col, "")).strip()
+        if act_s == "TOOL LOG" or "[TLOG:" in rec_s:
+            tm_s = html_lib.escape(str(r.get(lt_col, "")).strip())
+            items_html.append(
+                f"<div style='margin:3px 0; font-size:12.5px; color:#495057;'>"
+                f"🕒 <span style='color:#868e96;'>{tm_s}</span> ｜ {format_action_record_html(rec_s)}</div>"
+            )
+    return "".join(items_html)
+
+def _replace_optimistic_tool_log_entry(wafer_id, step_no, time_str, final_comment_str):
+    """背景上傳 Google Drive 完成後，即時將本地快取 wafer_status 內的暫存上傳中訊息替換為真實可點擊連結"""
+    df_l_cur, _ = fetch_route_data_via_csv("wafer_status")
+    if df_l_cur is None or df_l_cur.empty:
+        return
+    df_l = df_l_cur.copy()
+    lw_cols = [c for c in df_l.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+    ls_col = next((c for c in df_l.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+    la_col = next((c for c in df_l.columns if str(c).strip().lower() == "action"), "Action")
+    lt_col = next((c for c in df_l.columns if "check out" in str(c).lower()), "Check out Time")
+    lh_col = find_log_record_col(df_l.columns)
+    if not (lw_cols and ls_col in df_l.columns and la_col in df_l.columns and lh_col in df_l.columns):
+        return
+    mask = (
+        (df_l[lw_cols[0]].astype(str).str.strip().str.upper() == str(wafer_id).strip().upper())
+        & (df_l[ls_col].apply(clean_step) == clean_step(step_no))
+        & (df_l[la_col].astype(str).str.strip().str.upper() == "TOOL LOG")
+    )
+    if lt_col in df_l.columns:
+        exact_t = mask & (df_l[lt_col].astype(str).str.strip() == str(time_str).strip())
+        if exact_t.any():
+            mask = exact_t
+    if mask.any():
+        last_idx = df_l.index[mask][-1]
+        df_l.at[last_idx, lh_col] = final_comment_str
+        set_optimistic_sheet_df("wafer_status", df_l)
+
 def make_abnormal_case_db_key(case_kind, wafer_id, step_no, sub_idx=1):
     """產生 SPC OOC Case / Defect Case 在雲端 case_center 表中的唯一儲存鍵值（同站多筆 Defect 第 2 筆起自動附加 ::D2, ::D3）"""
     kind_u = str(case_kind).strip().upper()
@@ -529,7 +743,7 @@ def unpack_abnormal_case_record(raw_record, explicit_status="", explicit_others=
 def get_case_tool_db_key(tid, tname=""):
     """為共用機台編號之雙腔體設備 (如 SE-003 Sputter-Ti/Al 與 Sputter-Cu) 產生獨立雲端儲存鍵值，免改 GAS 即可分開紀錄"""
     tid_s = str(tid).strip()
-    if is_abnormal_case_db_key(tid_s):
+    if is_abnormal_case_db_key(tid_s) or is_tool_history_db_key(tid_s):
         return tid_s.upper()
     tid_u = tid_s.upper()
     tname_u = str(tname).strip().upper()
@@ -1598,7 +1812,7 @@ def build_step_action_record_map(df_logs, target_wafer_id):
     wid_u = str(target_wafer_id).strip().upper()
     sub_logs = df_logs[df_logs[lw_col].str.upper() == wid_u]
     for sv, nv in zip(sub_logs[ls_col].tolist(), sub_logs[lh_col].tolist()):
-        note_v = str(nv).strip()
+        note_v = strip_tool_log_tags_for_plain_table(str(nv).strip())
         if note_v:
             s_key = clean_step(sv)
             if s_key:
@@ -3114,6 +3328,33 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
         )
     
     st.markdown("---")
+    t_fold_og, s_fold_og, l_fold_og, w_fold_og = resolve_tool_log_folder_path(edit_tool, safe_ts_no, tw_id)
+    st.markdown(
+        f"**📂 上傳機台 Log 檔 (Machine / Tool Log — 格式不限，可一次選取或拖曳多個檔案)** "
+        f"<span style='font-size:12.5px; font-weight:normal;'>"
+        f"（<a href='{TOOL_LOG_DRIVE_ROOT_URL}' target='_blank' style='color:#0d6efd; text-decoration:none;'>開啟 Google Drive 最外層資料夾 ↗</a>）</span>",
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        f"📁 自動歸檔資料夾路徑：`Lot Action - Tool Log` ➔ `{t_fold_og}` ➔ `{s_fold_og}` ➔ `{l_fold_og}` ➔ `{w_fold_og}`"
+    )
+    existing_tlogs_og_html = extract_existing_step_tool_logs_html(df_logs_hist, tw_id, safe_ts_no)
+    if existing_tlogs_og_html:
+        st.markdown(
+            f"<div style='background:#f8f9fa; border:1px solid #e9ecef; border-radius:6px; padding:6px 10px; margin-bottom:6px;'>"
+            f"<div style='font-size:12px; font-weight:bold; color:#0b7285;'>📎 此站點已歸檔之機台 Log 檔：</div>"
+            f"{existing_tlogs_og_html}</div>",
+            unsafe_allow_html=True,
+        )
+    og_tool_log_files = st.file_uploader(
+        "Upload Machine Tool Log Files (Ongoing)",
+        type=None,
+        accept_multiple_files=True,
+        label_visibility="collapsed",
+        key=f"og_tlog_files_{tw_id}_{safe_ts_no}",
+    )
+
+    st.markdown("---")
     st.markdown("**Wafer Action**")
     
     if is_scrap:
@@ -3238,6 +3479,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
             "defect_desc": wc_def_desc_ongoing,
             "multi_defects": og_multi_defect_items,
             "imgs": result_images, 
+            "tool_logs": og_tool_log_files,
             "jump_step": jump_target, 
             "comment": comment,
             "tool": edit_tool,
@@ -3443,6 +3685,34 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         )
     
     st.markdown("---")
+    df_logs_for_h_dlg, _ = fetch_route_data_via_csv("wafer_status")
+    t_fold_h, s_fold_h, l_fold_h, w_fold_h = resolve_tool_log_folder_path(edit_tool, safe_s_no, tw_id)
+    st.markdown(
+        f"**📂 上傳機台 Log 檔 (Machine / Tool Log — 格式不限，可一次選取或拖曳多個檔案)** "
+        f"<span style='font-size:12.5px; font-weight:normal;'>"
+        f"（<a href='{TOOL_LOG_DRIVE_ROOT_URL}' target='_blank' style='color:#0d6efd; text-decoration:none;'>開啟 Google Drive 最外層資料夾 ↗</a>）</span>",
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        f"📁 自動歸檔資料夾路徑：`Lot Action - Tool Log` ➔ `{t_fold_h}` ➔ `{s_fold_h}` ➔ `{l_fold_h}` ➔ `{w_fold_h}`"
+    )
+    existing_tlogs_h_html = extract_existing_step_tool_logs_html(df_logs_for_h_dlg, tw_id, safe_s_no)
+    if existing_tlogs_h_html:
+        st.markdown(
+            f"<div style='background:#f8f9fa; border:1px solid #e9ecef; border-radius:6px; padding:6px 10px; margin-bottom:6px;'>"
+            f"<div style='font-size:12px; font-weight:bold; color:#0b7285;'>📎 此站點已歸檔之機台 Log 檔：</div>"
+            f"{existing_tlogs_h_html}</div>",
+            unsafe_allow_html=True,
+        )
+    hist_tool_log_files = st.file_uploader(
+        "Upload Machine Tool Log Files (History Edit)",
+        type=None,
+        accept_multiple_files=True,
+        label_visibility="collapsed",
+        key=f"hist_tlog_files_{tw_id}_{safe_s_no}",
+    )
+
+    st.markdown("---")
     st.markdown("**Status Management (Rework / Undo)**")
     rw_col_hist_dlg = find_rework_col(target_row_dict.keys()) or "Rework次數"
     curr_rw_hist_str = str(target_row_dict.get(rw_col_hist_dlg, "")).strip()
@@ -3509,6 +3779,7 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "defect_desc": edit_defect_desc,
             "multi_defects": hist_multi_defect_items,
             "imgs": result_images,
+            "tool_logs": hist_tool_log_files,
             "img_mode": img_mode,
             "existing_imgs": existing_img_urls,
             "tool": edit_tool,
@@ -3691,6 +3962,9 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     elif act_u_row == "HOLD":
                         bg_color = "#fff3cd"
                         text_color = "#d9534f"
+                    elif act_u_row == "TOOL LOG":
+                        bg_color = "#f0f9ff"
+                        text_color = "#0b7285"
                     else:
                         bg_color = "#ffffff"
                         text_color = "#000000"
@@ -3699,11 +3973,13 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                         if parse_rework_int(rw_log_val) > 0
                         else html_lib.escape(rw_log_val)
                     )
+                    action_rec_html = format_action_record_html(action_rec_val)
+                    act_col_color = text_color if act_u_row in ("REWORK", "TOOL LOG") else "#000"
                     html_parts.append(
                         f'<tr style="background-color: {bg_color};">'
-                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold; color: {text_color if act_u_row == "REWORK" else "#000"};">{html_lib.escape(action_val)}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; font-weight: bold; color: {act_col_color};">{html_lib.escape(action_val)}</td>'
                         f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; white-space: nowrap;">{html_lib.escape(time_val)}</td>'
-                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{html_lib.escape(action_rec_val)}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{action_rec_html}</td>'
                         f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{rw_disp_html}</td>'
                         f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{html_lib.escape(spc_val)}</td>'
                         f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{result_html}</td>'
@@ -4860,7 +5136,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         grouped_case_entries = {}
         for _, cr in df_case.iterrows():
             raw_tk = str(cr.get(tid_c, "")).strip().upper()
-            if not raw_tk or is_abnormal_case_db_key(raw_tk):
+            if not raw_tk or is_abnormal_case_db_key(raw_tk) or is_tool_history_db_key(raw_tk):
                 continue
             phys_tk = map_case_db_key_to_physical_tid(raw_tk).upper()
             tname_v = str(cr.get(tname_c_col, "")).strip()
@@ -7895,23 +8171,189 @@ def _resolve_pasted_images_before_save(raw_record_text):
 
     return re.sub(r"\[img\](.+?)\[/img\]", _repl, s, flags=re.DOTALL | re.IGNORECASE)
 
+def extract_tool_history_entries_from_case_df(df_c_in, target_db_key, curr_case_info=None):
+    """
+    從 case_center 分頁擷取指定機台 (`target_db_key`) 的所有歷史編輯快照 (`TOOL_HIST::<DB_KEY>::*`)，依時間由新到舊排序。
+    若現有線上紀錄尚未在歷史快照中（例如升級前已存在之舊紀錄），亦自動納為基準版本顯示。
+    """
+    target_u = str(target_db_key or "").strip().upper()
+    entries = []
+    if df_c_in is not None and not df_c_in.empty and target_u:
+        tid_c = next((c for c in df_c_in.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        down_c = next((c for c in df_c_in.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+        hrs_c = next((c for c in df_c_in.columns if "hours" in str(c).lower() or "時數" in str(c)), "Downtime Hours")
+        rec_c = next((c for c in df_c_in.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        upd_c = next((c for c in df_c_in.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
+        st_c = next((c for c in df_c_in.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
+        oth_c = next((c for c in df_c_in.columns if "other" in str(c).lower() or "其他" in str(c)), "")
+
+        for row_ord, (_, crow) in enumerate(df_c_in.iterrows()):
+            raw_tid = str(crow.get(tid_c, "")).strip()
+            if not is_tool_history_db_key(raw_tid):
+                continue
+            if parse_tool_history_parent_key(raw_tid) != target_u:
+                continue
+            had_d = str(crow.get(down_c, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
+            hrs_s = _format_hours_str(crow.get(hrs_c, "0"))
+            upd_s = str(crow.get(upd_c, "")).strip()
+            exp_st = str(crow.get(st_c, "")).strip() if st_c else ""
+            exp_oth = str(crow.get(oth_c, "")).strip() if oth_c else ""
+            st_p, clean_rec_p, clean_oth_p = extract_tool_state_record_and_others(
+                crow.get(rec_c, ""), explicit_status=exp_st, explicit_others=exp_oth, had_downtime=had_d
+            )
+            dt_obj = _ppt_parse_dt(upd_s)
+            entries.append({
+                "sort_ts": dt_obj.timestamp() if dt_obj is not None else 0.0,
+                "row_ord": row_ord,
+                "updated_at": upd_s or "—",
+                "tool_state": st_p,
+                "had_downtime": had_d,
+                "downtime_hours": hrs_s,
+                "tool_record": clean_rec_p,
+                "others_record": clean_oth_p,
+                "is_baseline": False,
+            })
+
+    entries.sort(key=lambda x: (x["sort_ts"], x["row_ord"]), reverse=True)
+
+    if isinstance(curr_case_info, dict) and (
+        str(curr_case_info.get("updated_at", "")).strip()
+        or str(curr_case_info.get("tool_record", "")).strip()
+        or str(curr_case_info.get("others_record", "")).strip()
+    ):
+        c_upd = str(curr_case_info.get("updated_at", "")).strip()
+        c_rec = str(curr_case_info.get("tool_record", "")).strip()
+        c_oth = str(curr_case_info.get("others_record", "")).strip()
+        c_st = str(curr_case_info.get("tool_state", "UP")).strip().upper()
+        c_hd = bool(curr_case_info.get("had_downtime", False))
+        c_hrs = _format_hours_str(curr_case_info.get("downtime_hours", "0"))
+        already_captured = any(
+            (e["updated_at"] == c_upd and e["tool_record"] == c_rec and e["others_record"] == c_oth and e["tool_state"] == c_st)
+            for e in entries
+        )
+        if not already_captured:
+            dt_c = _ppt_parse_dt(c_upd)
+            entries.append({
+                "sort_ts": dt_c.timestamp() if dt_c is not None else 0.0,
+                "row_ord": -1,
+                "updated_at": c_upd or "現有雲端版本",
+                "tool_state": c_st if c_st in ("UP", "DACT", "PM") else "UP",
+                "had_downtime": c_hd,
+                "downtime_hours": c_hrs,
+                "tool_record": c_rec,
+                "others_record": c_oth,
+                "is_baseline": True,
+            })
+            entries.sort(key=lambda x: (x["sort_ts"], x["row_ord"]), reverse=True)
+
+    return entries
+
+def _toggle_case_notepad_history_flag(flag_key):
+    st.session_state[flag_key] = not bool(st.session_state.get(flag_key, False))
+
+def _apply_tool_hist_snapshot_to_editor(db_key, snap_dict):
+    st.session_state[f"cc_notepad_txt_{db_key}"] = str(snap_dict.get("tool_record", "")).strip()
+    st.session_state[f"cc_others_txt_{db_key}"] = str(snap_dict.get("others_record", "")).strip()
+    st_v = str(snap_dict.get("tool_state", "UP")).strip().upper()
+    if st_v in ("UP", "DACT", "PM"):
+        st.session_state[f"cc_state_sel_{db_key}"] = st_v
+    hd_v = bool(snap_dict.get("had_downtime", False))
+    st.session_state[f"cc_down_chk_{db_key}"] = hd_v
+    try:
+        st.session_state[f"cc_down_hrs_{db_key}"] = float(snap_dict.get("downtime_hours", 0.0) or 0.0)
+    except Exception:
+        st.session_state[f"cc_down_hrs_{db_key}"] = 0.0
+
 @make_auto_dismiss_dialog("📝 機台紀錄 NotePad (Tool Status & Log)", width="large")
 def show_case_notepad_dialog(mod_name, tool_id, tool_name, db_key, wip_wafers_info, curr_case_info):
-    st.markdown(
-        f"<div style='font-size: 18px; font-weight: bold; color: #0d6efd; margin-bottom: 4px;'>"
-        f"🔧 [{html_lib.escape(mod_name)}] {html_lib.escape(tool_id)} — {html_lib.escape(tool_name)}"
-        f"</div>",
-        unsafe_allow_html=True,
-    )
-    upd_time = str(curr_case_info.get("updated_at", "")).strip()
-    if upd_time:
-        st.caption(f"🕒 最後更新時間：{upd_time}")
+    df_cc_hist, _ = fetch_route_data_via_csv("case_center")
+    hist_entries = extract_tool_history_entries_from_case_df(df_cc_hist, db_key, curr_case_info=curr_case_info)
+    hist_flag_key = f"cc_show_hist_{db_key}"
+    show_hist_now = bool(st.session_state.get(hist_flag_key, False))
+
+    hdr_c1, hdr_c2 = st.columns([3.05, 1.35], vertical_alignment="center")
+    with hdr_c1:
+        st.markdown(
+            f"<div style='font-size: 18px; font-weight: bold; color: #0d6efd; margin-bottom: 4px;'>"
+            f"🔧 [{html_lib.escape(mod_name)}] {html_lib.escape(tool_id)} — {html_lib.escape(tool_name)}"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+        upd_time = str(curr_case_info.get("updated_at", "")).strip()
+        if upd_time:
+            st.caption(f"🕒 最後更新時間：{upd_time}")
+    with hdr_c2:
+        hist_btn_lbl = "🔼 收合歷史編輯紀錄" if show_hist_now else f"📜 查看歷史編輯紀錄 ({len(hist_entries)})"
+        st.button(
+            hist_btn_lbl,
+            key=f"cc_toggle_hist_btn_{db_key}",
+            use_container_width=True,
+            on_click=_toggle_case_notepad_history_flag,
+            args=(hist_flag_key,),
+        )
 
     if wip_wafers_info:
         wip_tags = "、".join([f"`{w['wid']}` (Step {w['step']}: {w['desc']})" for w in wip_wafers_info])
         st.info(f"📍 **當站共用 WIP 晶圓 ({len(wip_wafers_info)} 片)：** {wip_tags}")
     else:
         st.caption("📍 目前無晶圓停留於此機台 (WIP: 0)")
+
+    if show_hist_now:
+        try:
+            hist_box = st.container(border=True)
+        except TypeError:
+            hist_box = st.container()
+        with hist_box:
+            st.markdown(
+                f"<div style='font-size:14.5px; font-weight:bold; color:#123552; margin-bottom:4px;'>"
+                f"📜 機台歷史編輯紀錄時間軸（共 {len(hist_entries)} 筆，依時間由新到舊排列）</div>",
+                unsafe_allow_html=True,
+            )
+            if not hist_entries:
+                st.caption("目前尚無此機台的歷史編輯紀錄。每次點擊下方『儲存機況至雲端後台』即會自動留存版本快照。")
+            else:
+                st_badge_style_map = {
+                    "UP": ("#d3f9d8", "#2b8a3e"),
+                    "DACT": ("#ffe3e3", "#c92a2a"),
+                    "PM": ("#fff3bf", "#e67700"),
+                }
+                for h_idx, h_ent in enumerate(hist_entries, start=1):
+                    st_c_code = h_ent["tool_state"]
+                    bg_b, fg_b = st_badge_style_map.get(st_c_code, ("#f1f3f5", "#495057"))
+                    latest_tag = " <span style='color:#0d6efd; font-size:11.5px;'>(目前最新版本)</span>" if h_idx == 1 else ""
+                    down_tag = (
+                        f" ｜ <span style='color:#c92a2a; font-weight:bold;'>本週停機: {html_lib.escape(str(h_ent['downtime_hours']))} hr</span>"
+                        if (h_ent.get("had_downtime") or float(h_ent.get("downtime_hours") or 0) > 0)
+                        else ""
+                    )
+                    hc_l, hc_r = st.columns([3.3, 1.05], vertical_alignment="center")
+                    with hc_l:
+                        st.markdown(
+                            f"<div style='font-size:13px; margin-top:4px;'>"
+                            f"<b>#{len(hist_entries) - h_idx + 1}</b> ｜ 🕒 <b>{html_lib.escape(h_ent['updated_at'])}</b> "
+                            f"<span style='background:{bg_b}; color:{fg_b}; padding:1px 8px; border-radius:10px; font-weight:bold; font-size:11.5px; margin-left:4px;'>{html_lib.escape(st_c_code)}</span>"
+                            f"{down_tag}{latest_tag}</div>",
+                            unsafe_allow_html=True,
+                        )
+                    with hc_r:
+                        st.button(
+                            "↩️ 載入至編輯框",
+                            key=f"cc_restore_hist_{db_key}_{h_idx}",
+                            use_container_width=True,
+                            on_click=_apply_tool_hist_snapshot_to_editor,
+                            args=(db_key, h_ent),
+                        )
+                    rec_rich = render_case_rich_html(h_ent.get("tool_record", ""))
+                    oth_rich = render_case_rich_html(h_ent.get("others_record", ""))
+                    st.markdown(
+                        f"<div style='display:grid; grid-template-columns: 1.85fr 1.15fr; gap:10px; margin:4px 0 10px 0;'>"
+                        f"<div style='border:1px solid #e9ecef; border-radius:6px; padding:8px 10px; background:#f8f9fa; font-size:13px; line-height:1.65; word-break:break-word;'>"
+                        f"<div style='font-size:11.5px; font-weight:bold; color:#6c757d; margin-bottom:3px;'>📝 機台紀錄</div>{rec_rich}</div>"
+                        f"<div style='border:1px solid #e9ecef; border-radius:6px; padding:8px 10px; background:#f8f9fa; font-size:13px; line-height:1.65; word-break:break-word;'>"
+                        f"<div style='font-size:11.5px; font-weight:bold; color:#6c757d; margin-bottom:3px;'>📌 Others</div>{oth_rich}</div>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
 
     st.markdown("---")
     c_st, c_dt1, c_dt2 = st.columns([1.15, 1.35, 1.5], vertical_alignment="center")
@@ -8408,6 +8850,7 @@ def _open_case_notepad_clean(mod_name, tool_id, tool_name, db_key, tool_wip_wafe
         f"cc_state_sel_{db_key}",
         f"cc_down_chk_{db_key}",
         f"cc_down_hrs_{db_key}",
+        f"cc_show_hist_{db_key}",
     ):
         st.session_state.pop(k_pop, None)
     st.session_state.case_notepad_open = True
@@ -10458,7 +10901,7 @@ def _scan_route_and_case_db_for_ppt(df_route, df_case_db=None):
 
         for _, crow in df_case_db.iterrows():
             raw_tid = str(crow.get(tid_c, "")).strip()
-            if not raw_tid or is_closure_report_chunk_db_key(raw_tid):
+            if not raw_tid or is_closure_report_chunk_db_key(raw_tid) or is_tool_history_db_key(raw_tid):
                 continue
             raw_rec = crow.get(rec_c, "")
             upd_v = str(crow.get(upd_c, "")).strip()
@@ -15552,6 +15995,20 @@ with all_tabs[0]:
                 enc_target = requests.utils.quote(gas_safe_step(target_step))
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Skip&comment={enc_comment}&time={enc_time}&target_step={enc_target}")
 
+        raw_tlog_files_og = pa.get("tool_logs") or []
+        if not isinstance(raw_tlog_files_og, list):
+            raw_tlog_files_og = [raw_tlog_files_og]
+        tool_log_payloads_og = []
+        for f_tl in raw_tlog_files_og:
+            if f_tl is not None:
+                tb = f_tl.getvalue()
+                if tb:
+                    tool_log_payloads_og.append((
+                        getattr(f_tl, "name", "tool_log.dat") or "tool_log.dat",
+                        getattr(f_tl, "type", "") or "application/octet-stream",
+                        tb,
+                    ))
+
         # 立即在本地記憶體更新畫面資料，不等待外部網路
         _apply_optimistic_route_and_log_patch(
             w_id=pa["w_id"],
@@ -15565,8 +16022,18 @@ with all_tabs[0]:
             spc_val=new_spc_val,
             rework_count_val=locals().get("expected_rw_cnt_str", ""),
         )
+        if tool_log_payloads_og:
+            tf_o, sf_o, lf_o, wf_o = resolve_tool_log_folder_path(pa["tool"], pa["s_no"], pa["w_id"])
+            names_preview_o = "、".join(x[0] for x in tool_log_payloads_og)
+            _apply_optimistic_route_and_log_patch(
+                w_id=pa["w_id"],
+                s_no=pa["s_no"],
+                action_name="Tool Log",
+                comment_str=f"[Tool Log] ⏳ 正在背景歸檔至 Lot Action - Tool Log / {tf_o} / {sf_o} / {lf_o} / {wf_o} ({names_preview_o})",
+                now_str=now_str,
+            )
 
-        if urls_to_send or img_payloads_og or mdef_bg_plan_og is not None or spc_payload_og is not None:
+        if urls_to_send or img_payloads_og or mdef_bg_plan_og is not None or spc_payload_og is not None or tool_log_payloads_og:
             def _bg_ongoing_job(
                 u_list=list(urls_to_send),
                 img_pls=list(img_payloads_og),
@@ -15575,6 +16042,11 @@ with all_tabs[0]:
                 ew=enc_w_id,
                 es=enc_s_no,
                 spc_pl=spc_payload_og,
+                tlog_pls=list(tool_log_payloads_og),
+                t_str_snap=str(pa["tool"]),
+                s_str_snap=str(pa["s_no"]),
+                w_str_snap=str(pa["w_id"]),
+                now_snap=now_str,
             ):
                 final_urls = list(u_list)
                 if mdef_plan is not None:
@@ -15593,13 +16065,30 @@ with all_tabs[0]:
                             0,
                             f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(merged_res_str)}",
                         )
-                err_out = _run_sequential_gas_urls(final_urls) if final_urls else ""
+                err_parts = []
+                if tlog_pls:
+                    tl_res = upload_tool_log_files_to_gas_drive(tlog_pls, t_str_snap, s_str_snap, w_str_snap)
+                    if tl_res.get("uploaded"):
+                        tl_comment = pack_tool_log_action_record(
+                            tl_res["folder_path"], tl_res["uploaded"], tl_res.get("folder_url", "")
+                        )
+                        _replace_optimistic_tool_log_entry(w_str_snap, s_str_snap, now_snap, tl_comment)
+                        final_urls.append(
+                            f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&action=Tool%20Log"
+                            f"&comment={requests.utils.quote(tl_comment)}&time={requests.utils.quote(now_snap)}"
+                        )
+                    if tl_res.get("errors"):
+                        err_parts.extend(tl_res["errors"])
+
+                if final_urls:
+                    u_err = _run_sequential_gas_urls(final_urls)
+                    if u_err:
+                        err_parts.append(u_err)
                 if spc_pl is not None:
                     r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
                     if not (r_spc.status_code == 200 and "Success" in r_spc.text):
-                        err_spc = f"SPC Viewer 寫入失敗 ({r_spc.status_code}): {r_spc.text[:140]}"
-                        err_out = f"{err_out} | {err_spc}".strip(" |")
-                return err_out
+                        err_parts.append(f"SPC Viewer 寫入失敗 ({r_spc.status_code}): {r_spc.text[:140]}")
+                return " | ".join(err_parts)
 
             aff_sheets_og = ("route_template", "wafer_status", "SPC Viewer") if spc_payload_og is not None else ("route_template", "wafer_status")
             enqueue_background_cloud_job(
@@ -15904,12 +16393,36 @@ with all_tabs[1]:
                 safe_val = new_v_str if new_v_str != "" else " "
                 urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&column_name={requests.utils.quote(f_name)}&new_value={requests.utils.quote(safe_val)}")
 
-        if urls_to_send or img_payloads_h or mdef_bg_plan_h is not None or spc_payload_hist is not None:
+        raw_tlog_files_h = pa.get("tool_logs") or []
+        if not isinstance(raw_tlog_files_h, list):
+            raw_tlog_files_h = [raw_tlog_files_h]
+        tool_log_payloads_h = []
+        for f_tl in raw_tlog_files_h:
+            if f_tl is not None:
+                tb = f_tl.getvalue()
+                if tb:
+                    tool_log_payloads_h.append((
+                        getattr(f_tl, "name", "tool_log.dat") or "tool_log.dat",
+                        getattr(f_tl, "type", "") or "application/octet-stream",
+                        tb,
+                    ))
+
+        if urls_to_send or img_payloads_h or mdef_bg_plan_h is not None or spc_payload_hist is not None or tool_log_payloads_h:
             if local_col_updates:
                 _apply_optimistic_route_and_log_patch(
                     w_id=pa["w_id"],
                     s_no=pa["s_no"],
                     col_updates=local_col_updates,
+                )
+            if tool_log_payloads_h:
+                tf_h, sf_h, lf_h, wf_h = resolve_tool_log_folder_path(pa["tool"], pa["s_no"], pa["w_id"])
+                names_preview_h = "、".join(x[0] for x in tool_log_payloads_h)
+                _apply_optimistic_route_and_log_patch(
+                    w_id=pa["w_id"],
+                    s_no=pa["s_no"],
+                    action_name="Tool Log",
+                    comment_str=f"[Tool Log] ⏳ 正在背景歸檔至 Lot Action - Tool Log / {tf_h} / {sf_h} / {lf_h} / {wf_h} ({names_preview_h})",
+                    now_str=now_h_str,
                 )
 
             def _bg_hist_edit_job(
@@ -15921,6 +16434,11 @@ with all_tabs[1]:
                 ew=enc_w_id,
                 es=enc_s_no,
                 spc_pl=spc_payload_hist,
+                tlog_pls=list(tool_log_payloads_h),
+                t_str_snap=str(pa["tool"]),
+                s_str_snap=str(pa["s_no"]),
+                w_str_snap=str(pa["w_id"]),
+                now_snap=now_h_str,
             ):
                 final_urls = list(u_list)
                 if mdef_plan is not None:
@@ -15942,21 +16460,42 @@ with all_tabs[1]:
                             0,
                             f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&column_name=Result&new_value={requests.utils.quote(merged_str)}",
                         )
-                err_out = _run_sequential_gas_urls(final_urls) if final_urls else ""
+                err_parts = []
+                if tlog_pls:
+                    tl_res = upload_tool_log_files_to_gas_drive(tlog_pls, t_str_snap, s_str_snap, w_str_snap)
+                    if tl_res.get("uploaded"):
+                        tl_comment = pack_tool_log_action_record(
+                            tl_res["folder_path"], tl_res["uploaded"], tl_res.get("folder_url", "")
+                        )
+                        _replace_optimistic_tool_log_entry(w_str_snap, s_str_snap, now_snap, tl_comment)
+                        final_urls.append(
+                            f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&action=Tool%20Log"
+                            f"&comment={requests.utils.quote(tl_comment)}&time={requests.utils.quote(now_snap)}"
+                        )
+                    if tl_res.get("errors"):
+                        err_parts.extend(tl_res["errors"])
+
+                if final_urls:
+                    u_err = _run_sequential_gas_urls(final_urls)
+                    if u_err:
+                        err_parts.append(u_err)
                 if spc_pl is not None:
                     r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
                     if not (r_spc.status_code == 200 and "Success" in r_spc.text):
-                        err_spc = f"SPC Viewer 補登失敗 ({r_spc.status_code}): {r_spc.text[:140]}"
-                        err_out = f"{err_out} | {err_spc}".strip(" |")
-                return err_out
+                        err_parts.append(f"SPC Viewer 補登失敗 ({r_spc.status_code}): {r_spc.text[:140]}")
+                return " | ".join(err_parts)
 
-            aff_sheets_h = ("route_template", "SPC Viewer") if spc_payload_hist is not None else ("route_template",)
+            aff_list_h = ["route_template"]
+            if spc_payload_hist is not None:
+                aff_list_h.append("SPC Viewer")
+            if tool_log_payloads_h:
+                aff_list_h.append("wafer_status")
             enqueue_background_cloud_job(
                 f"History Edit {pa['w_id']} Step {pa['s_no']}",
                 _bg_hist_edit_job,
-                affected_sheets=aff_sheets_h,
+                affected_sheets=tuple(aff_list_h),
             )
-            st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 資料（背景同步試算表中）"
+            st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 資料（背景同步雲端中）"
             st.rerun()
         else:
             st.session_state._instant_toast_msg = "未偵測到欄位變更"
@@ -17146,7 +17685,7 @@ with all_tabs[5]:
         chamber_states_per_phys = {}
         for _, cr_k in df_ksr_case.iterrows():
             raw_tid_k = str(cr_k.get(tid_kc, "")).strip()
-            if not raw_tid_k or is_abnormal_case_db_key(raw_tid_k):
+            if not raw_tid_k or is_abnormal_case_db_key(raw_tid_k) or is_tool_history_db_key(raw_tid_k):
                 continue
             db_k_u = get_case_tool_db_key(raw_tid_k, str(cr_k.get(tname_kc, ""))).upper()
             tk_u = map_case_db_key_to_physical_tid(db_k_u).upper()
@@ -17340,6 +17879,9 @@ with all_tabs[6]:
             upd_str_val = str(crow.get(upd_col_cc, "")).strip()
             exp_st = str(crow.get(st_col_cc, "")).strip() if st_col_cc else ""
             exp_oth = str(crow.get(oth_col_cc, "")).strip() if oth_col_cc else ""
+
+            if is_tool_history_db_key(raw_tid_val):
+                continue
 
             if is_closure_report_chunk_db_key(raw_tid_val):
                 parent_k, ch_idx = parse_closure_report_chunk_key(raw_tid_val)
@@ -17561,6 +18103,48 @@ with all_tabs[6]:
                     nr[oth_c_opt] = oth_v
                 return pd.concat([df_target, pd.DataFrame([nr])], ignore_index=True)
 
+        # 若此機台在雲端已有舊版紀錄且尚未建立過 TOOL_HIST:: 快照，先自動封存一筆修改前基準快照，確保首次修改前內容不遺失
+        extra_hist_snapshots = []
+        prev_tool_info = case_db_map.get(save_db_key.upper())
+        has_any_hist_rows = any(
+            parse_tool_history_parent_key(str(r.get(tid_c_opt, ""))) == save_db_key.upper()
+            for _, r in df_c_opt.iterrows()
+        )
+        if prev_tool_info and not has_any_hist_rows and (
+            str(prev_tool_info.get("tool_record", "")).strip()
+            or str(prev_tool_info.get("others_record", "")).strip()
+        ):
+            prev_ts_s = str(prev_tool_info.get("updated_at", "")).strip() or "2026-01-01 00:00:00"
+            base_hist_key = make_tool_history_db_key(save_db_key, prev_ts_s)
+            prev_st_s = str(prev_tool_info.get("tool_state", "UP")).strip().upper()
+            prev_hd_b = bool(prev_tool_info.get("had_downtime", False))
+            prev_hrs_s = _format_hours_str(prev_tool_info.get("downtime_hours", "0"))
+            prev_rec_s = str(prev_tool_info.get("tool_record", "")).strip()
+            prev_oth_s = str(prev_tool_info.get("others_record", "")).strip()
+            prev_packed = pack_tool_state_and_record(prev_st_s, prev_rec_s, prev_oth_s)
+            nr_base = {c: "" for c in df_c_opt.columns}
+            nr_base[mod_c_opt] = ca["module"]
+            nr_base[tid_c_opt] = base_hist_key
+            nr_base[tname_c_opt] = ca["tool_name"]
+            nr_base[down_c_opt] = "TRUE" if prev_hd_b else "FALSE"
+            nr_base[hrs_c_opt] = prev_hrs_s
+            nr_base[rec_c_opt] = prev_packed
+            nr_base[upd_c_opt] = prev_ts_s
+            if st_c_opt:
+                nr_base[st_c_opt] = prev_st_s
+            if oth_c_opt:
+                nr_base[oth_c_opt] = prev_oth_s
+            df_c_opt = pd.concat([df_c_opt, pd.DataFrame([nr_base])], ignore_index=True)
+            extra_hist_snapshots.append({
+                "hist_key": base_hist_key,
+                "tool_state": prev_st_s,
+                "had_downtime": prev_hd_b,
+                "downtime_hours": prev_hrs_s,
+                "tool_record": prev_rec_s,
+                "others_record": prev_oth_s,
+                "updated_at": prev_ts_s,
+            })
+
         df_c_opt = _upsert_local_case_row(
             df_c_opt,
             save_db_key,
@@ -17573,6 +18157,22 @@ with all_tabs[6]:
             raw_oth_local,
         )
 
+        # 同步新增本次儲存之歷史編輯快照 (TOOL_HIST::<DB_KEY>::<STAMP>)
+        curr_hist_key = make_tool_history_db_key(save_db_key, now_cc_str)
+        nr_hist = {c: "" for c in df_c_opt.columns}
+        nr_hist[mod_c_opt] = ca["module"]
+        nr_hist[tid_c_opt] = curr_hist_key
+        nr_hist[tname_c_opt] = ca["tool_name"]
+        nr_hist[down_c_opt] = "TRUE" if ca["had_downtime"] else "FALSE"
+        nr_hist[hrs_c_opt] = str(ca["downtime_hours"])
+        nr_hist[rec_c_opt] = packed_local
+        nr_hist[upd_c_opt] = now_cc_str
+        if st_c_opt:
+            nr_hist[st_c_opt] = chosen_state
+        if oth_c_opt:
+            nr_hist[oth_c_opt] = raw_oth_local
+        df_c_opt = pd.concat([df_c_opt, pd.DataFrame([nr_hist])], ignore_index=True)
+
         sibling_jobs = []
 
         set_optimistic_sheet_df("case_center", df_c_opt)
@@ -17580,12 +18180,38 @@ with all_tabs[6]:
         case_db_map, abnormal_case_db_map, _ = _parse_case_db_to_map(df_case_db)
 
         # 2. 將貼圖上傳圖床與 GAS POST 寫入丟到背景執行緒，本輪當下直接繼續渲染更新後的表格 (連 st.rerun 都省掉！)
-        def _bg_case_save_job(ca_snap=dict(ca), db_k=save_db_key, st_snap=chosen_state, ts_snap=now_cc_str, dts_snap=dts_to_save, sibs=list(sibling_jobs)):
+        def _bg_case_save_job(
+            ca_snap=dict(ca),
+            db_k=save_db_key,
+            st_snap=chosen_state,
+            ts_snap=now_cc_str,
+            dts_snap=dts_to_save,
+            sibs=list(sibling_jobs),
+            hist_k_curr=curr_hist_key,
+            pre_hists=list(extra_hist_snapshots),
+        ):
             res_rec = _resolve_pasted_images_before_save(ca_snap.get("tool_record", ""))
             res_oth = _resolve_pasted_images_before_save(ca_snap.get("others_record", ""))
             pk_main = pack_tool_state_and_record(st_snap, res_rec, res_oth, downtime_ts=dts_snap)
 
-            payloads = [{
+            payloads = []
+            for ph in pre_hists:
+                ph_rec = _resolve_pasted_images_before_save(ph["tool_record"])
+                ph_oth = _resolve_pasted_images_before_save(ph["others_record"])
+                payloads.append({
+                    "action": "update_tool_case",
+                    "module": ca_snap["module"],
+                    "tool_id": ph["hist_key"],
+                    "tool_name": ca_snap["tool_name"],
+                    "tool_status": ph["tool_state"],
+                    "had_downtime": ph["had_downtime"],
+                    "downtime_hours": ph["downtime_hours"],
+                    "tool_record": pack_tool_state_and_record(ph["tool_state"], ph_rec, ph_oth),
+                    "others": ph_oth,
+                    "updated_at": ph["updated_at"],
+                })
+
+            payloads.append({
                 "action": "update_tool_case",
                 "module": ca_snap["module"],
                 "tool_id": db_k,
@@ -17596,7 +18222,19 @@ with all_tabs[6]:
                 "tool_record": pk_main,
                 "others": res_oth,
                 "updated_at": ts_snap,
-            }]
+            })
+            payloads.append({
+                "action": "update_tool_case",
+                "module": ca_snap["module"],
+                "tool_id": hist_k_curr,
+                "tool_name": ca_snap["tool_name"],
+                "tool_status": st_snap,
+                "had_downtime": ca_snap["had_downtime"],
+                "downtime_hours": ca_snap["downtime_hours"],
+                "tool_record": pk_main,
+                "others": res_oth,
+                "updated_at": ts_snap,
+            })
             for s_mod, s_dbk, s_tname, s_rec, s_oth in sibs:
                 s_rec_res = _resolve_pasted_images_before_save(s_rec)
                 s_oth_res = _resolve_pasted_images_before_save(s_oth)
