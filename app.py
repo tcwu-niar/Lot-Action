@@ -4365,90 +4365,6 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
     safe_s_no = clean_step(ts_no)
     st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_s_no}`")
     st.info("Note: Modifications here will overwrite the Route Template records.")
-
-    # 方案 A 既有已重工資料一鍵修復卡：若此站目前已重工過 (Rework次數 >= 1) 或目前殘留 Defect / OOC 與舊照片，提供一鍵封存至 Case Center 並重置本站為 Pass
-    rw_col_top_h = find_rework_col(target_row_dict.keys()) or "Rework次數"
-    curr_rw_top_int = parse_rework_int(target_row_dict.get(rw_col_top_h, ""))
-    spc_res_top_k = next((k for k in target_row_dict.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
-    curr_res_top_u = str(target_row_dict.get(spc_res_top_k, "")).strip().upper()
-    curr_imgs_top = parse_result_image_urls(target_row_dict.get("Result", ""))
-    auto_ev_top = evaluate_spc_result_value(
-        target_row_dict.get("SPC data", ""),
-        extract_row_spc_group(target_row_dict),
-        target_row_dict.get("Target", ""),
-        target_row_dict.get("UCL", ""),
-        target_row_dict.get("LCL", ""),
-    ).upper()
-    has_residual_abn = (curr_res_top_u in ("DEFECT", "OOC")) or (auto_ev_top == "OOC")
-
-    if has_residual_abn or (curr_rw_top_int >= 1 and curr_imgs_top):
-        curr_rec_now = str(target_row_dict.get("Recipe", "")).strip()
-        df_r_for_dlg_guess, _ = fetch_route_data_via_csv("route_template")
-        df_l_for_dlg_guess, _ = fetch_route_data_via_csv("wafer_status")
-        ord_steps_dlg = []
-        if df_r_for_dlg_guess is not None and not df_r_for_dlg_guess.empty:
-            wc_dg = next((c for c in df_r_for_dlg_guess.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-            sc_dg = next((c for c in df_r_for_dlg_guess.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-            if wc_dg in df_r_for_dlg_guess.columns and sc_dg in df_r_for_dlg_guess.columns:
-                ord_steps_dlg = [
-                    clean_step(x) for x in df_r_for_dlg_guess[
-                        df_r_for_dlg_guess[wc_dg].astype(str).str.strip().str.upper() == str(tw_id).strip().upper()
-                    ][sc_dg].tolist()
-                ]
-        rw_h_dlg = analyze_wafer_rework_log_history(tw_id, ord_steps_dlg, df_l_for_dlg_guess)
-        pre_cos_dlg = rw_h_dlg["pre_rw_checkouts"].get(safe_s_no, [])
-        pre_log_rec_dlg = next((c["recipe"] for c in pre_cos_dlg if c.get("recipe")), "")
-        tpl_def_rec = pre_log_rec_dlg or lookup_lot_or_builtin_default_recipe(
-            df_r_for_dlg_guess,
-            tw_id,
-            safe_s_no,
-            step_desc=str(target_row_dict.get("Step description", "")),
-            tool_str=str(target_row_dict.get("Process Tool", "")),
-        )
-        guess_prev_rec = tpl_def_rec if tpl_def_rec else curr_rec_now
-        with st.container(border=True):
-            st.markdown(
-                "📦 **Rework 歷史異常封存與現況重置（方案 A — 保留 Case Center 案件與第一次照片，將重工後現況改為 Pass）**"
-            )
-            st.caption(
-                "適用於已跑完 Rework 但母表仍殘留第一次過站之 `Defect / OOC` 與舊照片的站點：點擊下方按鈕會將目前照片、異常描述與第一次 Recipe 永久封存進 `case_center` 與歷史 log，並將母表當站改為乾淨的 `Pass`（不再重複貼圖或於報表誤判異常）。"
-            )
-            ar_c1, ar_c2, ar_c3 = st.columns([1.45, 0.85, 1.45], vertical_alignment="bottom")
-            with ar_c1:
-                arch_prev_rec_in = st.text_input(
-                    "🧪 異常發生當下之舊 Recipe (第 1 次過站 Recipe)",
-                    value=guess_prev_rec,
-                    placeholder="例如：AZ4620 6um no EBR",
-                    key=f"arch_prev_rec_{tw_id}_{safe_s_no}",
-                )
-            with ar_c2:
-                def_arch_run = max(0, curr_rw_top_int - 1) if curr_rw_top_int >= 1 else 0
-                arch_run_in = st.number_input(
-                    "🔢 封存至第幾輪過站",
-                    min_value=0,
-                    max_value=20,
-                    value=int(def_arch_run),
-                    step=1,
-                    help="0 代表第 1 次過站 (Rework 前)；1 代表 Rework #1 後過站",
-                    key=f"arch_run_idx_{tw_id}_{safe_s_no}",
-                )
-            with ar_c3:
-                if st.button(
-                    "📦 封存舊異常至 Case Center 並改為 Pass",
-                    type="primary",
-                    use_container_width=True,
-                    key=f"btn_arch_reset_{tw_id}_{safe_s_no}",
-                ):
-                    st.session_state.history_archive_reset_action = {
-                        "w_id": tw_id,
-                        "s_no": safe_s_no,
-                        "prev_recipe": arch_prev_rec_in.strip(),
-                        "curr_recipe": curr_rec_now,
-                        "curr_tool": str(target_row_dict.get("Process Tool", "")).strip(),
-                        "archive_run": int(arch_run_in),
-                        "orig_row": target_row_dict,
-                    }
-                    st.rerun()
     
     st.markdown("**Process Parameters**")
     c1, c2, c3 = st.columns(3)
@@ -10153,7 +10069,7 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
         rec_meta_part = f"**Recipe：** `{iss_rec_dlg}` ｜ "
     else:
         rec_meta_part = ""
-    arch_meta_part = f"📦 **已封存歷史案件 (Run #{int(case_item.get('rework_run', 0))})** ｜ " if case_item.get("archived") else ""
+    arch_meta_part = f"🔄 **Rework前異常案件 (Run #{int(case_item.get('rework_run', 0))})** ｜ " if case_item.get("archived") else ""
     proc_meta_line = (
         arch_meta_part
         + (f"**製程 Section：** `{p_sec_s}` ｜ **製程步驟：** `Step {p_stp_s} ({p_dsc_s})` ｜ " if p_sec_s else "")
@@ -16032,7 +15948,7 @@ def render_case_center_fragment(
                 iss_rec_o = str(oc.get("issue_recipe") or "").strip()
                 cur_rec_o = str(oc.get("current_recipe") or "").strip()
                 arch_badge_o = (
-                    f"<div style='margin-top:3px;'><span style='background:#fff4e6; color:#d9480f; border:1px solid #ffd8a8; border-radius:4px; padding:0px 5px; font-size:10.5px; font-weight:700;'>📦 Rework前歷史封存 (Run #{int(oc.get('rework_run', 0))})</span></div>"
+                    f"<div style='margin-top:3px;'><span style='background:#fff4e6; color:#d9480f; border:1px solid #ffd8a8; border-radius:4px; padding:0px 5px; font-size:10.5px; font-weight:700;'>🔄 Rework前異常紀錄 (Run #{int(oc.get('rework_run', 0))})</span></div>"
                     if (oc.get("archived") or oc.get("is_prerework_issue")) else ""
                 )
                 if iss_rec_o and cur_rec_o and iss_rec_o != cur_rec_o:
@@ -16255,7 +16171,7 @@ def render_case_center_fragment(
                 iss_rec_d = str(dc.get("issue_recipe") or "").strip()
                 cur_rec_d = str(dc.get("current_recipe") or "").strip()
                 arch_badge_d = (
-                    f"<div style='margin-top:3px;'><span style='background:#fff4e6; color:#d9480f; border:1px solid #ffd8a8; border-radius:4px; padding:0px 5px; font-size:10.5px; font-weight:700;'>📦 Rework前歷史封存 (Run #{int(dc.get('rework_run', 0))})</span></div>"
+                    f"<div style='margin-top:3px;'><span style='background:#fff4e6; color:#d9480f; border:1px solid #ffd8a8; border-radius:4px; padding:0px 5px; font-size:10.5px; font-weight:700;'>🔄 Rework前異常紀錄 (Run #{int(dc.get('rework_run', 0))})</span></div>"
                     if (dc.get("archived") or dc.get("is_prerework_issue")) else ""
                 )
                 if iss_rec_d and cur_rec_d and iss_rec_d != cur_rec_d:
@@ -18675,166 +18591,6 @@ with all_tabs[0]:
 with all_tabs[1]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Wafer History</div>", unsafe_allow_html=True)
     
-    if "history_batch_archive_reset_action" in st.session_state:
-        b_pa = st.session_state.history_batch_archive_reset_action
-        del st.session_state["history_batch_archive_reset_action"]
-
-        tw_tz_ba = datetime.timezone(datetime.timedelta(hours=8))
-        now_ba_str = datetime.datetime.now(tw_tz_ba).strftime("%Y-%m-%d %H:%M:%S")
-        w_ba = str(b_pa["w_id"]).strip()
-        steps_ba = [clean_step(s) for s in (b_pa.get("steps") or []) if clean_step(s)]
-        spcr_c_ba = str(b_pa.get("spc_res_col") or "SPC Result")
-        dd_c_ba = str(b_pa.get("dd_col") or "Defect Description")
-
-        df_r_ba, _ = fetch_route_data_via_csv("route_template")
-        df_l_ba, _ = fetch_route_data_via_csv("wafer_status")
-        arch_post_pls_ba = []
-        if df_r_ba is not None and not df_r_ba.empty and steps_ba:
-            wc_ba = next((c for c in df_r_ba.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-            sc_ba = next((c for c in df_r_ba.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-            dc_ba = next((c for c in df_r_ba.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
-            tc_ba = next((c for c in df_r_ba.columns if "tool" in str(c).lower()), "Process Tool")
-            w_sub_ba = df_r_ba[df_r_ba[wc_ba].astype(str).str.strip().str.upper() == w_ba.upper()].copy()
-            if not w_sub_ba.empty:
-                w_rows_ba = w_sub_ba.reset_index(drop=True).to_dict("records")
-                ord_steps_ba = [clean_step(r.get(sc_ba, "")) for r in w_rows_ba]
-                rw_h_ba = analyze_wafer_rework_log_history(w_ba, ord_steps_ba, df_l_ba)
-
-                rec_ov_ba = {}
-                run_ov_ba = {}
-                for r_it_ba in w_rows_ba:
-                    st_k_ba = clean_step(r_it_ba.get(sc_ba, ""))
-                    if st_k_ba in steps_ba:
-                        pre_cos_k = rw_h_ba["pre_rw_checkouts"].get(st_k_ba, [])
-                        pre_rec_k = next((c["recipe"] for c in pre_cos_k if c.get("recipe")), "")
-                        if not pre_rec_k:
-                            pre_rec_k = lookup_lot_or_builtin_default_recipe(
-                                df_r_ba,
-                                w_ba,
-                                st_k_ba,
-                                step_desc=str(r_it_ba.get(dc_ba, "")),
-                                tool_str=str(r_it_ba.get(tc_ba, "")),
-                            )
-                        if pre_rec_k:
-                            rec_ov_ba[st_k_ba] = pre_rec_k
-                        run_ov_ba[st_k_ba] = 0
-
-                arch_post_pls_ba = build_and_apply_archived_station_cases(
-                    wafer_id=w_ba,
-                    w_rows_list=w_rows_ba,
-                    target_step_set=set(steps_ba),
-                    now_str=now_ba_str,
-                    override_recipe_by_step=rec_ov_ba,
-                    override_rework_run_by_step=run_ov_ba,
-                )
-
-        ew_ba = requests.utils.quote(w_ba)
-        reset_urls_ba = []
-        for s_ba in steps_ba:
-            _apply_optimistic_route_and_log_patch(
-                w_id=w_ba,
-                s_no=s_ba,
-                col_updates={"Result": "", dd_c_ba: "", spcr_c_ba: "Pass"},
-            )
-            es_ba = requests.utils.quote(gas_safe_step(s_ba))
-            reset_urls_ba.extend([
-                f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew_ba}&step_no={es_ba}&column_name=Result&new_value=%20",
-                f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew_ba}&step_no={es_ba}&column_name={requests.utils.quote(dd_c_ba)}&new_value=%20",
-                f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew_ba}&step_no={es_ba}&column_name={requests.utils.quote(spcr_c_ba)}&new_value=Pass",
-            ])
-
-        def _bg_batch_arch_job(pls=list(arch_post_pls_ba), u_list=list(reset_urls_ba)):
-            errs = []
-            for pl_item in pls:
-                r_p = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_item, timeout=30)
-                if not (r_p.status_code == 200 and "Success" in r_p.text):
-                    errs.append(f"封存 Case 失敗 ({r_p.status_code}): {r_p.text[:120]}")
-            u_err = _run_sequential_gas_urls(u_list)
-            if u_err:
-                errs.append(u_err)
-            return " | ".join(errs)
-
-        enqueue_background_cloud_job(
-            f"Batch Archive & Reset {w_ba} ({len(steps_ba)} steps)",
-            _bg_batch_arch_job,
-            affected_sheets=("route_template", "case_center"),
-        )
-        st.session_state._instant_toast_msg = (
-            f"📦 已一鍵將 {w_ba} 共 {len(steps_ba)} 個重工前舊異常站點封存至 Case Center 並重置母表為 Pass！"
-        )
-        st.rerun()
-
-    if "history_archive_reset_action" in st.session_state:
-        ar_pa = st.session_state.history_archive_reset_action
-        del st.session_state["history_archive_reset_action"]
-
-        tw_tz_ar = datetime.timezone(datetime.timedelta(hours=8))
-        now_ar_str = datetime.datetime.now(tw_tz_ar).strftime("%Y-%m-%d %H:%M:%S")
-        w_ar = str(ar_pa["w_id"]).strip()
-        s_ar = clean_step(ar_pa["s_no"])
-        prev_rec_ar = str(ar_pa.get("prev_recipe") or "").strip()
-        arch_run_ar = int(ar_pa.get("archive_run", 0) or 0)
-
-        df_r_ar, _ = fetch_route_data_via_csv("route_template")
-        arch_post_pls = []
-        if df_r_ar is not None and not df_r_ar.empty:
-            wc_ar = next((c for c in df_r_ar.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-            w_sub_ar = df_r_ar[df_r_ar[wc_ar].astype(str).str.strip().str.upper() == w_ar.upper()].copy()
-            if not w_sub_ar.empty:
-                arch_post_pls = build_and_apply_archived_station_cases(
-                    wafer_id=w_ar,
-                    w_rows_list=w_sub_ar.reset_index(drop=True).to_dict("records"),
-                    target_step_set={s_ar},
-                    now_str=now_ar_str,
-                    override_recipe_by_step=({s_ar: prev_rec_ar} if prev_rec_ar else None),
-                    override_rework_run_by_step={s_ar: arch_run_ar},
-                )
-
-        orig_r_ar = ar_pa.get("orig_row") or {}
-        spcr_c_ar = next((k for k in orig_r_ar.keys() if str(k).strip().lower() in ("spc result", "spc_result")), "SPC Result")
-        dd_c_ar = find_defect_desc_col(orig_r_ar.keys()) or "Defect Description"
-        new_spcr_val = "Pass"
-
-        reset_updates_ar = {
-            "Result": "",
-            dd_c_ar: "",
-            spcr_c_ar: new_spcr_val,
-        }
-        _apply_optimistic_route_and_log_patch(
-            w_id=w_ar,
-            s_no=s_ar,
-            col_updates=reset_updates_ar,
-        )
-
-        ew_ar = requests.utils.quote(w_ar)
-        es_ar = requests.utils.quote(gas_safe_step(s_ar))
-        reset_urls_ar = [
-            f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew_ar}&step_no={es_ar}&column_name=Result&new_value=%20",
-            f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew_ar}&step_no={es_ar}&column_name={requests.utils.quote(dd_c_ar)}&new_value=%20",
-            f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew_ar}&step_no={es_ar}&column_name={requests.utils.quote(spcr_c_ar)}&new_value={requests.utils.quote(new_spcr_val if new_spcr_val else ' ')}",
-        ]
-
-        def _bg_arch_reset_job(pls=list(arch_post_pls), u_list=list(reset_urls_ar)):
-            errs = []
-            for pl_item in pls:
-                r_p = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_item, timeout=30)
-                if not (r_p.status_code == 200 and "Success" in r_p.text):
-                    errs.append(f"封存 Case 失敗 ({r_p.status_code}): {r_p.text[:120]}")
-            u_err = _run_sequential_gas_urls(u_list)
-            if u_err:
-                errs.append(u_err)
-            return " | ".join(errs)
-
-        enqueue_background_cloud_job(
-            f"Archive & Reset {w_ar} Step {s_ar}",
-            _bg_arch_reset_job,
-            affected_sheets=("route_template", "case_center"),
-        )
-        st.session_state._instant_toast_msg = (
-            f"📦 已將 {w_ar} Step {s_ar} 舊異常（含照片與原 Recipe）封存至 Case Center，並將母表現況重置為 {new_spcr_val or '正常'}！"
-        )
-        st.rerun()
-
     if "history_edit_action" in st.session_state:
         pa = st.session_state.history_edit_action
         del st.session_state["history_edit_action"]
@@ -19225,47 +18981,12 @@ with all_tabs[1]:
                     else f"單站最高 Rework次數: {max_mother_rw}"
                 )
                 st.markdown(
-                    f"<div style='background-color:#fff4e6; border-left:4px solid #fd7e14; padding:10px 15px; border-radius:5px; margin-bottom:8px;'>"
+                    f"<div style='background-color:#fff4e6; border-left:4px solid #fd7e14; padding:10px 15px; border-radius:5px; margin-bottom:10px;'>"
                     f"<div style='font-weight:bold; color:#d9480f; font-size:14.5px; margin-bottom:3px;'>🔄 Wafer Rework 歷史總覽 ({html_lib.escape(hdr_stat)})</div>"
                     f"{''.join(rw_events_banner)}"
                     f"</div>",
                     unsafe_allow_html=True,
                 )
-
-                ord_steps_bn = [clean_step(x) for x in original_display_route[step_col_hist].tolist()] if step_col_hist in original_display_route.columns else []
-                rw_hist_bn = analyze_wafer_rework_log_history(search_id, ord_steps_bn, df_logs)
-                spc_res_c_bn = next((c for c in original_display_route.columns if str(c).strip().lower() in ("spc result", "spc_result")), "SPC Result")
-                dd_c_bn = find_defect_desc_col(original_display_route.columns) or "Defect Description"
-                residual_steps_bn = []
-                for _, rr_bn in original_display_route.iterrows():
-                    st_bn_s = clean_step(rr_bn.get(step_col_hist, ""))
-                    rw_bn_n = parse_rework_int(rr_bn.get(rw_col_hist_main, "")) if (rw_col_hist_main and rw_col_hist_main in original_display_route.columns) else 0
-                    res_bn_u = str(rr_bn.get(spc_res_c_bn, "")).strip().upper() if spc_res_c_bn in original_display_route.columns else ""
-                    if st_bn_s and res_bn_u in ("DEFECT", "OOC") and (rw_bn_n >= 1 or st_bn_s in rw_hist_bn["covering_reworks"]):
-                        residual_steps_bn.append(st_bn_s)
-
-                if residual_steps_bn:
-                    steps_join_lbl = ", ".join(f"Step {s}" for s in residual_steps_bn)
-                    bn_c1, bn_c2 = st.columns([2.7, 1.3], vertical_alignment="center")
-                    with bn_c1:
-                        st.caption(
-                            f"💡 偵測到重工區間內有 **{len(residual_steps_bn)}** 個站點（`{steps_join_lbl}`）母表仍帶有重工前的 `{spc_res_c_bn}` 標記與舊照片；"
-                            f"點擊右側按鈕可一次將所有舊異常封存至 Case Center 並將重工後現況改為 `Pass`。"
-                        )
-                    with bn_c2:
-                        if st.button(
-                            f"📦 一鍵封存重工前舊異常並改為 Pass ({len(residual_steps_bn)} 站)",
-                            type="primary",
-                            use_container_width=True,
-                            key=f"batch_arch_rw_btn_{str(search_id).strip().upper()}",
-                        ):
-                            st.session_state.history_batch_archive_reset_action = {
-                                "w_id": str(search_id).strip(),
-                                "steps": residual_steps_bn,
-                                "spc_res_col": spc_res_c_bn,
-                                "dd_col": dd_c_bn,
-                            }
-                            st.rerun()
 
             tech_col_hist = find_tech_col(display_route.columns)
             if tech_col_hist and tech_col_hist not in final_cols:
