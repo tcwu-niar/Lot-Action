@@ -12825,6 +12825,9 @@ def _parse_tool_dact_windows_from_case_df(df_case_db, case_db_map=None):
             if sn["state"] == "DACT":
                 cand_start = sn["dts_dt"] or sn["dt"]
                 rec_u = _extract_first_url_from_text(sn["tool_record"]) or _extract_first_url_from_text(sn["others_record"])
+                dact_note_ln = extract_case_last_line(sn["tool_record"])
+                if dact_note_ln == "[附圖]":
+                    dact_note_ln = ""
                 if cur_win is None:
                     cur_win = {
                         "start_dt": cand_start,
@@ -12835,12 +12838,15 @@ def _parse_tool_dact_windows_from_case_df(df_case_db, case_db_map=None):
                         "tool_id": get_case_tool_badge_label(canon_tid, ""),
                         "db_key": dbk_u,
                         "owner": t_owner,
+                        "dact_reason": dact_note_ln,
                         "recovery_url": rec_u,
                         "recovery_text": "",
                     }
                 else:
                     if cur_win["start_dt"] is None and cand_start is not None:
                         cur_win["start_dt"] = cand_start
+                    if dact_note_ln:
+                        cur_win["dact_reason"] = dact_note_ln
                     if rec_u:
                         cur_win["recovery_url"] = rec_u
             else:
@@ -12889,6 +12895,81 @@ def _fmt_hist_datetime_col(dt_obj, raw_fallback="", filed_fallback=""):
     if ft_r:
         return ft_r
     return "—"
+
+FIXED_SECTION_GATE_NUMBER_MAP = {
+    "Frontside Process": 1,
+    "W2W Bonding & Grinding": 2,
+    "TSV Etch Process": 3,
+    "TSV Cu ECP Process": 4,
+    "T-Pad Process": 5,
+    "Bump Process": 6,
+    "Dicing Process": 7,
+}
+
+def _ppt_get_section_gate_number(section_name):
+    """回傳製程 Section 對應之固定 Gate 編號（Frontside Process = 1 依序編號至 Dicing Process = 7）"""
+    sec_s = str(section_name or "").strip()
+    if sec_s in FIXED_SECTION_GATE_NUMBER_MAP:
+        return FIXED_SECTION_GATE_NUMBER_MAP[sec_s]
+    sec_l = sec_s.lower()
+    for k_sec, g_no in FIXED_SECTION_GATE_NUMBER_MAP.items():
+        if k_sec.lower() == sec_l:
+            return g_no
+    return 1
+
+def _ppt_summarize_issue_brief_line(c_it):
+    """產生有事件 (Defect / SPC OOC) 資料之第二行簡述事件說明"""
+    kind_u = str(c_it.get("case_kind", "")).strip().upper()
+    st_lbl = clean_step(c_it.get("step", ""))
+    st_prefix = f"Step{st_lbl} " if st_lbl else ""
+
+    if kind_u == "OOC":
+        grp_s = str(c_it.get("spc_group", "")).strip()
+        val_s = str(c_it.get("spc_val", "")).strip()
+        lcl_s = str(c_it.get("lcl_str", "")).strip()
+        ucl_s = str(c_it.get("ucl_str", "")).strip()
+        dd_s = re.sub(r"\s+", " ", str(c_it.get("defect_desc", "")).strip())
+        spec_part = f" (Spec:{lcl_s}~{ucl_s})" if (lcl_s != "" or ucl_s != "") else ""
+        if grp_s and val_s:
+            core_s = f"{st_prefix}SPC OOC: {grp_s}={val_s}{spec_part}"
+        elif val_s:
+            core_s = f"{st_prefix}SPC OOC: {val_s}{spec_part}"
+        else:
+            core_s = f"{st_prefix}SPC OOC{spec_part}".strip()
+        if dd_s:
+            core_s = f"{core_s} | {dd_s}"
+        return core_s[:72] + ("…" if len(core_s) > 72 else "")
+
+    dt_raw = re.sub(r"\s+", " ", str(c_it.get("Defect Type", "")).strip())
+    if dt_raw in ("待分類", "—"):
+        dt_raw = ""
+    dd_raw = str(c_it.get("defect_desc", "")).strip()
+    dd_clean = re.sub(r"^\s*\[\d+\]\s*(?:\[[^\]]*\]\s*)?", "", dd_raw).strip()
+    dd_clean = re.sub(r"\s+", " ", dd_clean)
+    fb_last = extract_case_last_line(c_it.get("_raw_feedback", ""))
+    if fb_last == "[附圖]":
+        fb_last = ""
+
+    if dt_raw and dd_clean:
+        if dt_raw.lower() in dd_clean.lower():
+            desc_body = dd_clean
+        else:
+            desc_body = f"[{dt_raw}] {dd_clean}"
+    elif dd_clean:
+        desc_body = dd_clean
+    elif dt_raw and fb_last:
+        desc_body = f"[{dt_raw}] {fb_last}"
+    elif dt_raw:
+        s_desc = re.sub(r"\s+", " ", str(c_it.get("step_desc", "")).strip())
+        desc_body = f"{dt_raw}" + (f" ({s_desc})" if s_desc and dt_raw.lower() not in s_desc.lower() else " Defect")
+    elif fb_last:
+        desc_body = fb_last
+    else:
+        s_desc = re.sub(r"\s+", " ", str(c_it.get("step_desc", "")).strip())
+        desc_body = f"{s_desc} Defect".strip()
+
+    out_s = f"{st_prefix}{desc_body}".strip()
+    return out_s[:72] + ("…" if len(out_s) > 72 else "")
 
 def _build_single_wafer_ppt_context(
     wid_s,
@@ -13117,13 +13198,10 @@ def _build_single_wafer_ppt_context(
 
     def _format_stage_owner_line(mod_zh_str, stage_owner_val, fallback_owner=""):
         eff_own = str(stage_owner_val or "").strip() or str(fallback_owner or "").strip()
-        if eff_own:
-            return f"{mod_zh_str} Owner: {eff_own}" if mod_zh_str else f"Stage Owner: {eff_own}"
-        return f"{mod_zh_str} Owner" if mod_zh_str else "Stage Owner"
+        return eff_own if eff_own else "—"
 
-    # 找出「進入下一 Section 前之最後一個 Wafer Check」站點集合
-    # （對每一個後面還有下一個 Section 的區間，取該區間內最後一個非 SKIP 的 Wafer Check 站點）
-    boundary_wafer_check_steps = set()
+    # 找出各 Section 過關前之最後一個 Wafer Check 站點（Gate 1: Frontside Process ~ Gate 7: Dicing Process）
+    boundary_wafer_check_steps = {}
     sec_runs = []
     for sr in non_skip_rows_meta:
         if not sec_runs or sec_runs[-1][0] != sr["section"]:
@@ -13131,12 +13209,13 @@ def _build_single_wafer_ppt_context(
         else:
             sec_runs[-1][1].append(sr)
     for run_i, (sec_nm, sr_list_sec) in enumerate(sec_runs):
-        has_next_section = (run_i < len(sec_runs) - 1)
-        if not has_next_section:
-            continue
         wc_in_sec = [s for s in sr_list_sec if s["is_wafer_check"]]
         if wc_in_sec:
-            boundary_wafer_check_steps.add(wc_in_sec[-1]["step"])
+            last_wc_sr = wc_in_sec[-1]
+            boundary_wafer_check_steps[last_wc_sr["step"]] = (
+                _ppt_get_section_gate_number(sec_nm),
+                sec_nm,
+            )
 
     # 1. 上方 4 個流程方塊（保持原表示方式與抓資料邏輯不變）
     open_cases_all = [c for c in (wafer_cases or []) if normalize_case_track_status(c.get("Status", "Open")) == "Open"]
@@ -13235,14 +13314,32 @@ def _build_single_wafer_ppt_context(
         owner_ln = _format_stage_owner_line(m_zh_me, sr["owner"], fallback_owner=lot_owner)
         appr_ln = "[量測 Pass]" if pf_label == "Pass" else "[量測異常]"
 
+        if is_pre_next_sec_wc:
+            gate_no, gate_sec_nm = boundary_wafer_check_steps[st_s]
+            id_mode_m = "two_line"
+            id_l1_m = f"Gate {gate_no}"
+            id_l2_m = f"Step{st_s} | {gate_sec_nm}"
+            col_id_m = f"{id_l1_m}\n{id_l2_m}"
+        else:
+            id_mode_m = "single"
+            id_l1_m = f"Step{st_s} Measurement"
+            id_l2_m = ""
+            col_id_m = id_l1_m
+
         history_events.append({
             "kind": "MEAS",
             "type_order": 1,
             "sort_ts": (me_dt.timestamp() if me_dt is not None else 0.0),
             "step_num": _ppt_step_to_int(st_s),
             "col_time": _fmt_hist_datetime_col(me_dt, raw_fallback=sr["fco_raw"]),
-            "col_id": f"Step{st_s} Measurement",
+            "col_id": col_id_m,
+            "id_mode": id_mode_m,
+            "id_line1": id_l1_m,
+            "id_line2": id_l2_m,
             "col_event": f"{m_zh_me}/{pf_label}",
+            "event_mode": "single",
+            "event_line1": f"{m_zh_me}/{pf_label}",
+            "event_line2": "",
             "is_fail_event": (pf_label == "Fail"),
             "evd_mode": "two_line",
             "evd_line1": line1_data_str,
@@ -13256,10 +13353,11 @@ def _build_single_wafer_ppt_context(
     # =====================================================================
     # 2B. 有 Issue 發生站點 — 【SPC OOC Issue & Defect Issue】
     #     - 關聯 ID: `issue ID & 對應 action ID`
-    #     - 事件 / 原值 → 新值: `模組 | 發生日 --> 結案日`
+    #     - 事件 / 原值 → 新值: 第 1 行 `模組 | 發生日 --> 結案日`，第 2 行 `簡述事件說明`
     #     - 證據 ID / 版本 / 原始資料連結: 第 1 行 `EVD ID`，第 2 行 `檔案連結`
     #     - 記錄 / 核准: 統一標示該站點之 Stage Owner
     # =====================================================================
+    parsed_cases_for_rw_match = []
     for c_it in (wafer_cases or []):
         c_iss = str(c_it.get("issue_id", "")).strip()
         c_act = str(c_it.get("act_id", "")).strip()
@@ -13294,6 +13392,7 @@ def _build_single_wafer_ppt_context(
 
         occur_d_str = (
             _fmt_hist_date_short(c_it.get("filed_time", ""))
+            or _fmt_hist_date_short(raw_det_for_c)
             or _fmt_hist_date_short(c_it.get("detect_time_raw", ""))
             or (sort_dt.strftime("%Y/%m/%d") if sort_dt is not None else "待確認")
         )
@@ -13306,7 +13405,8 @@ def _build_single_wafer_ppt_context(
         else:
             close_d_str = "Open"
 
-        event_issue_txt = f"{m_zh_c} | {occur_d_str} --> {close_d_str}"
+        event_l1_c = f"{m_zh_c} | {occur_d_str} --> {close_d_str}"
+        event_l2_c = _ppt_summarize_issue_brief_line(c_it)
 
         cr_meta = c_it.get("closure_meta") or {}
         has_cr = has_valid_closure_report(cr_meta)
@@ -13338,6 +13438,21 @@ def _build_single_wafer_ppt_context(
         owner_line_s = _format_stage_owner_line(m_zh_c, stage_owner_c, fallback_owner=lot_owner)
         app_line2 = "[已結案核准]" if c_st == "Close" else "[Open 立案追蹤中]"
 
+        parsed_cases_for_rw_match.append({
+            "case": c_it,
+            "step": det_st_clean,
+            "proc_step": prc_st_clean,
+            "rework_run": int(c_it.get("rework_run", 0) or 0),
+            "sort_dt": sort_dt,
+            "iss_id": c_iss,
+            "act_id": c_act,
+            "evd_id": c_evd,
+            "has_cr": has_cr,
+            "defect_type": str(c_it.get("Defect Type", "")).strip(),
+            "case_kind": str(c_it.get("case_kind", "")).strip().upper(),
+            "spc_group": str(c_it.get("spc_group", "")).strip(),
+        })
+
         history_events.append({
             "kind": "ISSUE",
             "type_order": 2,
@@ -13349,7 +13464,13 @@ def _build_single_wafer_ppt_context(
                 filed_fallback=c_it.get("filed_time", ""),
             ),
             "col_id": f"{c_iss} & {c_act}" if (c_iss and c_act) else (c_iss or c_act),
-            "col_event": event_issue_txt,
+            "id_mode": "single",
+            "id_line1": f"{c_iss} & {c_act}" if (c_iss and c_act) else (c_iss or c_act),
+            "id_line2": "",
+            "col_event": f"{event_l1_c}\n{event_l2_c}" if event_l2_c else event_l1_c,
+            "event_mode": ("two_line" if event_l2_c else "single"),
+            "event_line1": event_l1_c,
+            "event_line2": event_l2_c,
             "is_fail_event": (c_st != "Close"),
             "evd_mode": evd_mode_c,
             "evd_line1": evd_l1_c,
@@ -13364,7 +13485,7 @@ def _build_single_wafer_ppt_context(
     # =====================================================================
     # 2C. 有 Issue 發生站點 — 【EQP ALM / Wafer 到站時機台 DACT】
     #     - 關聯 ID: `停機ID`（如 `DACT-ET-01`）
-    #     - 事件 / 原值 → 新值: `模組 | 發生日 --> 結案日`
+    #     - 事件 / 原值 → 新值: 第 1 行 `模組 | 發生日 --> 結案日`，第 2 行 `簡述停機事件說明`
     #     - 證據 ID / 版本 / 原始資料連結: `復機驗證檔`（若無則留空）
     #     - 記錄 / 核准: 該到站製程站點之 Stage Owner
     # =====================================================================
@@ -13437,6 +13558,18 @@ def _build_single_wafer_ppt_context(
         else:
             cls_d = "停機中"
 
+        dact_tool_lbl = str(matched_win.get("tool_id") or sr["tool"] or phys_tid_u).strip()
+        dact_note_s = re.sub(r"\s+", " ", str(matched_win.get("dact_reason") or "").strip())
+        if dact_note_s and dact_note_s.startswith(("http://", "https://")):
+            dact_note_s = ""
+        dact_ev_l1 = f"{m_zh_d} | {occ_d} --> {cls_d}"
+        if dact_note_s:
+            dact_ev_l2 = f"Step{sr['step']} {dact_tool_lbl}: {dact_note_s}"
+        else:
+            dact_ev_l2 = f"Step{sr['step']} {dact_tool_lbl} 機台停機 ({sr['desc']})".strip()
+        if len(dact_ev_l2) > 72:
+            dact_ev_l2 = dact_ev_l2[:72] + "…"
+
         rec_file_txt = str(matched_win.get("recovery_text", "")).strip()
         rec_file_url = str(matched_win.get("recovery_url", "")).strip()
 
@@ -13451,7 +13584,13 @@ def _build_single_wafer_ppt_context(
             "step_num": _ppt_step_to_int(sr["step"]),
             "col_time": _fmt_hist_datetime_col(ev_dt_d),
             "col_id": dact_id_str,
-            "col_event": f"{m_zh_d} | {occ_d} --> {cls_d}",
+            "id_mode": "single",
+            "id_line1": dact_id_str,
+            "id_line2": "",
+            "col_event": f"{dact_ev_l1}\n{dact_ev_l2}",
+            "event_mode": "two_line",
+            "event_line1": dact_ev_l1,
+            "event_line2": dact_ev_l2,
             "is_fail_event": bool(matched_win.get("is_open")),
             "evd_mode": ("prefix_link" if rec_file_url else "single"),
             "evd_prefix": "",
@@ -13464,10 +13603,64 @@ def _build_single_wafer_ppt_context(
 
     # =====================================================================
     # 2D. 【Rework 重工回報】
-    #     - 優先從 wafer_status 歷史紀錄擷取每一筆 `Action == 'Rework'` 事件
-    #     - 若母表站點填有 `Rework次數 > 0` 但 wafer_status 無對應紀錄（例如事後於 Edit Data 補登），亦自動補列回報
+    #     - 證據 ID / 版本 / 原始資料連結:
+    #         * 第 1 行: `Rework #? | ?? defect`
+    #         * 第 2 行: `關聯 ISS / ACT / EVD ID`
     #     - 記錄 / 核准: 該觸發/重工站點之 Stage Owner
     # =====================================================================
+    all_non_skip_steps = [s["step"] for s in non_skip_rows_meta]
+
+    def _match_related_cases_for_rework(span_steps_set, rw_dt_val, rw_num_val):
+        """找出觸發或落於此 Rework 區間之關聯異常案件 (ISS / ACT / EVD ID)"""
+        target_run = max(0, int(rw_num_val or 1) - 1)
+        exact_hits = []
+        span_hits = []
+        for pc in parsed_cases_for_rw_match:
+            in_span = (pc["step"] in span_steps_set) or (pc["proc_step"] in span_steps_set)
+            if not in_span:
+                continue
+            c_dt = pc["sort_dt"]
+            before_ok = True
+            if rw_dt_val is not None and c_dt is not None:
+                before_ok = (c_dt <= rw_dt_val + datetime.timedelta(minutes=5))
+            if before_ok and pc["rework_run"] == target_run:
+                exact_hits.append(pc)
+            elif before_ok:
+                span_hits.append(pc)
+        chosen = exact_hits if exact_hits else span_hits
+        if not chosen and parsed_cases_for_rw_match and rw_dt_val is not None:
+            chosen = [
+                pc for pc in parsed_cases_for_rw_match
+                if pc["sort_dt"] is not None and pc["sort_dt"] <= rw_dt_val + datetime.timedelta(minutes=5)
+            ]
+        return chosen
+
+    def _format_rework_linked_ids_line(matched_pcs):
+        if not matched_pcs:
+            return "關聯 ID: —"
+        triplets = []
+        seen_iss = set()
+        for pc in matched_pcs:
+            iss_s = pc["iss_id"]
+            if not iss_s or iss_s in seen_iss:
+                continue
+            seen_iss.add(iss_s)
+            parts_id = [x for x in (pc["iss_id"], pc["act_id"], pc["evd_id"]) if x]
+            triplets.append(" / ".join(parts_id))
+        return ("；".join(triplets)) if triplets else "關聯 ID: —"
+
+    def _infer_rework_defect_reason(clean_reason_str, matched_pcs):
+        rs = str(clean_reason_str or "").strip()
+        if rs:
+            return rs
+        for pc in matched_pcs:
+            if pc["case_kind"] == "OOC":
+                return f"{pc['spc_group']} OOC defect".strip() if pc["spc_group"] else "SPC OOC defect"
+            dt_s = pc["defect_type"]
+            if dt_s and dt_s not in ("待分類", "—"):
+                return dt_s if ("defect" in dt_s.lower()) else f"{dt_s} defect"
+        return "Process defect"
+
     covered_rw_steps = set()
     for rw_idx, rw_ev in enumerate(rework_log_events, start=1):
         st_from = rw_ev["step"] or ""
@@ -13490,7 +13683,6 @@ def _build_single_wafer_ppt_context(
             if st_a:
                 covered_rw_steps.add(st_a)
 
-        # 剝除開頭的 `[Rework #1 | Step X ➔ Step Y]` 標籤以取出乾淨的重工原因
         clean_reason = re.sub(r"^\s*\[Rework[^\]]*\]\s*", "", rec_raw, flags=re.IGNORECASE).strip()
 
         sr_from = step_lookup_by_clean.get(st_a) or step_lookup_by_clean.get(st_b)
@@ -13503,44 +13695,16 @@ def _build_single_wafer_ppt_context(
         is_rw_done = bool(sr_tgt and (sr_tgt["idx"] < wip_idx or sr_tgt["fco_dt"] is not None))
         appr_ln_rw = f"[Rework #{rw_num} 已完成]" if is_rw_done else f"[Rework #{rw_num} 執行中]"
 
-        # 比對重工區間 [st_b .. st_a] 內各站重工前後的 Recipe 是否不同（優先讀取 Rework 快照 -> 已封存 Case 快照 -> 過站 Log -> 內建範本預設值）
-        rec_diff_tokens = []
-        all_non_skip_steps = [s["step"] for s in non_skip_rows_meta]
         if st_a in all_non_skip_steps and st_b in all_non_skip_steps:
             ia_rw, ib_rw = all_non_skip_steps.index(st_a), all_non_skip_steps.index(st_b)
-            rw_span_steps = all_non_skip_steps[min(ia_rw, ib_rw) : max(ia_rw, ib_rw) + 1]
+            rw_span_steps = set(all_non_skip_steps[min(ia_rw, ib_rw) : max(ia_rw, ib_rw) + 1])
         else:
-            rw_span_steps = [x for x in (st_b, st_a) if x]
+            rw_span_steps = {x for x in (st_b, st_a) if x}
 
-        prev_rec_snap_map = rw_ev.get("prev_rec_map") or {}
-        seen_sp = set()
-        for sp_chk in rw_span_steps:
-            if sp_chk in seen_sp:
-                continue
-            seen_sp.add(sp_chk)
-            sr_chk = step_lookup_by_clean.get(sp_chk)
-            if not sr_chk:
-                continue
-            curr_rec_sp = str(sr_chk.get("recipe", "")).strip()
-            if not curr_rec_sp:
-                continue
-            pre_cos_sp = rw_hist_ctx["pre_rw_checkouts"].get(sp_chk, [])
-            pre_co_rec_sp = next((c["recipe"] for c in pre_cos_sp if c.get("recipe")), "")
-            old_rec_sp = (
-                str(prev_rec_snap_map.get(sp_chk) or "").strip()
-                or str(archived_recipe_by_step.get(sp_chk) or "").strip()
-                or pre_co_rec_sp
-                or (step_run_recipes_log[sp_chk][0] if step_run_recipes_log.get(sp_chk) else "")
-                or lookup_lot_or_builtin_default_recipe(df_route_all, wid_s, sp_chk, sr_chk.get("desc", ""), sr_chk.get("tool", ""))
-            )
-            if old_rec_sp and old_rec_sp != curr_rec_sp:
-                rec_diff_tokens.append(f"Step{sp_chk} Recipe: {old_rec_sp} → {curr_rec_sp}")
-
-        evd_l1_rw = f"Rework #{rw_num}" + (f" | {clean_reason}" if clean_reason else "")
-        if rec_diff_tokens:
-            evd_l2_rw = "；".join(rec_diff_tokens)
-        else:
-            evd_l2_rw = f"{sr_tgt['desc']} ({sr_tgt['tool']})".strip() if (sr_tgt and sr_tgt.get("desc")) else ""
+        matched_rw_cases = _match_related_cases_for_rework(rw_span_steps, rw_ev["dt"], rw_num)
+        eff_rw_reason = _infer_rework_defect_reason(clean_reason, matched_rw_cases)
+        evd_l1_rw = f"Rework #{rw_num} | {eff_rw_reason}"
+        evd_l2_rw = _format_rework_linked_ids_line(matched_rw_cases)
 
         history_events.append({
             "kind": "REWORK",
@@ -13549,9 +13713,15 @@ def _build_single_wafer_ppt_context(
             "step_num": _ppt_step_to_int(st_a or "1"),
             "col_time": _fmt_hist_datetime_col(rw_ev["dt"], raw_fallback=rw_ev["raw_time"]),
             "col_id": f"Step{st_a} Rework" if st_a else f"Rework #{rw_num}",
+            "id_mode": "single",
+            "id_line1": f"Step{st_a} Rework" if st_a else f"Rework #{rw_num}",
+            "id_line2": "",
             "col_event": f"{m_zh_rw} | {jump_desc}",
+            "event_mode": "single",
+            "event_line1": f"{m_zh_rw} | {jump_desc}",
+            "event_line2": "",
             "is_fail_event": (not is_rw_done),
-            "evd_mode": ("two_line" if evd_l2_rw else "single"),
+            "evd_mode": "two_line",
             "evd_line1": evd_l1_rw,
             "evd_line2": evd_l2_rw,
             "evd_text": evd_l1_rw,
@@ -13582,6 +13752,9 @@ def _build_single_wafer_ppt_context(
             )
             dt_mrw = sr_last["fco_dt"] or sr_first["fco_dt"]
             is_mrw_done = (sr_last["idx"] < wip_idx) or (sr_last["fco_dt"] is not None)
+            m_span_set = {s["step"] for s in m_run}
+            matched_mrw_cases = _match_related_cases_for_rework(m_span_set, dt_mrw, rw_c_val)
+            eff_mrw_reason = _infer_rework_defect_reason("", matched_mrw_cases)
             history_events.append({
                 "kind": "REWORK",
                 "type_order": 3,
@@ -13589,12 +13762,18 @@ def _build_single_wafer_ppt_context(
                 "step_num": _ppt_step_to_int(sr_last["step"]),
                 "col_time": _fmt_hist_datetime_col(dt_mrw, raw_fallback=sr_last["fco_raw"]),
                 "col_id": f"Step{sr_last['step']} Rework",
+                "id_mode": "single",
+                "id_line1": f"Step{sr_last['step']} Rework",
+                "id_line2": "",
                 "col_event": f"{m_zh_mrw} | {jump_mrw}",
+                "event_mode": "single",
+                "event_line1": f"{m_zh_mrw} | {jump_mrw}",
+                "event_line2": "",
                 "is_fail_event": (not is_mrw_done),
                 "evd_mode": "two_line",
-                "evd_line1": f"Rework次數: {rw_c_val}",
-                "evd_line2": f"{sr_first['desc']} ({sr_first['tool']})".strip(),
-                "evd_text": f"Rework次數: {rw_c_val}",
+                "evd_line1": f"Rework #{rw_c_val} | {eff_mrw_reason}",
+                "evd_line2": _format_rework_linked_ids_line(matched_mrw_cases),
+                "evd_text": f"Rework #{rw_c_val} | {eff_mrw_reason}",
                 "evd_url": "",
                 "evd_is_muted": False,
                 "owner_line": _format_stage_owner_line(m_zh_mrw, sr_last["owner"] or sr_first["owner"], fallback_owner=lot_owner),
@@ -14081,7 +14260,8 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
     cur_h_sum = 0.0
     for ev in events:
         evd_total_len = len(str(ev.get("evd_line1", "")) + str(ev.get("evd_line2", "")) + str(ev.get("evd_text", "")))
-        est_rh = 0.66 if evd_total_len > 56 else 0.56
+        evt_total_len = len(str(ev.get("event_line1", "")) + str(ev.get("event_line2", "")))
+        est_rh = 0.66 if (evd_total_len > 56 or evt_total_len > 42) else 0.56
         if cur_chunk and (len(cur_chunk) >= 7 or (cur_h_sum + est_rh > AVAIL_TBL_H)):
             ev_chunks.append(cur_chunk)
             cur_chunk = [ev]
@@ -14242,42 +14422,67 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                 _ppt_set_cell_text(tbl1.cell(r_idx, 0), ev["col_time"], font_size=f_cell, bold=True, color=NAVY, align=PP_ALIGN.LEFT)
                 tbl1.cell(r_idx, 0).margin_left = Inches(0.08)
 
-                # Col 1: 關聯 ID (`Step__ Measurement` / `ISS & ACT` / `DACT-XX-01` / `Step__ Rework`)
-                if ev_kind in ("ISSUE", "DACT"):
-                    id_col_rgb = RED_ACC
-                    id_bold = True
-                elif ev_kind == "REWORK":
-                    id_col_rgb = ORANGE_RW
-                    id_bold = True
+                # Col 1: 關聯 ID（Gate N + Step | Section 雙行 / Step__ Measurement / ISS & ACT / DACT-XX-01 / Step__ Rework）
+                if ev.get("id_mode") == "two_line":
+                    _set_two_line_styled_cell(
+                        tbl1.cell(r_idx, 1),
+                        line1_txt=ev.get("id_line1", ""),
+                        line1_rgb=NAVY,
+                        line1_bold=True,
+                        line2_txt=ev.get("id_line2", ""),
+                        line2_rgb=SLATE_SUB,
+                        line2_bold=False,
+                        font_size=f_cell,
+                    )
                 else:
-                    id_col_rgb = DARK
-                    id_bold = False
-                _ppt_set_cell_text(
-                    tbl1.cell(r_idx, 1),
-                    ev["col_id"],
-                    font_size=f_cell,
-                    bold=id_bold,
-                    color=id_col_rgb,
-                    align=PP_ALIGN.LEFT,
-                )
-                tbl1.cell(r_idx, 1).margin_left = Inches(0.08)
+                    if ev_kind in ("ISSUE", "DACT"):
+                        id_col_rgb = RED_ACC
+                        id_bold = True
+                    elif ev_kind == "REWORK":
+                        id_col_rgb = ORANGE_RW
+                        id_bold = True
+                    else:
+                        id_col_rgb = DARK
+                        id_bold = False
+                    _ppt_set_cell_text(
+                        tbl1.cell(r_idx, 1),
+                        ev["col_id"],
+                        font_size=f_cell,
+                        bold=id_bold,
+                        color=id_col_rgb,
+                        align=PP_ALIGN.LEFT,
+                    )
+                    tbl1.cell(r_idx, 1).margin_left = Inches(0.08)
 
-                # Col 2: 事件 / 原值 → 新值
+                # Col 2: 事件 / 原值 → 新值（Issue / DACT 支援雙行：第 1 行『模組 | 發生日 --> 結案日』，第 2 行『簡述事件說明』）
                 if ev.get("is_fail_event"):
                     ev_col_rgb = RED_ACC if ev_kind != "REWORK" else ORANGE_RW
                 elif ev_kind == "REWORK":
                     ev_col_rgb = ORANGE_RW
                 else:
                     ev_col_rgb = DARK
-                _ppt_set_cell_text(
-                    tbl1.cell(r_idx, 2),
-                    ev["col_event"],
-                    font_size=f_cell,
-                    bold=(bool(ev.get("is_fail_event")) or ev_kind == "REWORK"),
-                    color=ev_col_rgb,
-                    align=PP_ALIGN.LEFT,
-                )
-                tbl1.cell(r_idx, 2).margin_left = Inches(0.08)
+
+                if ev.get("event_mode") == "two_line":
+                    _set_two_line_styled_cell(
+                        tbl1.cell(r_idx, 2),
+                        line1_txt=ev.get("event_line1", ""),
+                        line1_rgb=ev_col_rgb,
+                        line1_bold=(bool(ev.get("is_fail_event")) or ev_kind in ("ISSUE", "DACT", "REWORK")),
+                        line2_txt=ev.get("event_line2", ""),
+                        line2_rgb=SLATE_SUB,
+                        line2_bold=False,
+                        font_size=max(8.8, f_cell - 0.1),
+                    )
+                else:
+                    _ppt_set_cell_text(
+                        tbl1.cell(r_idx, 2),
+                        ev["col_event"],
+                        font_size=f_cell,
+                        bold=(bool(ev.get("is_fail_event")) or ev_kind == "REWORK"),
+                        color=ev_col_rgb,
+                        align=PP_ALIGN.LEFT,
+                    )
+                    tbl1.cell(r_idx, 2).margin_left = Inches(0.08)
 
                 # Col 3: 證據 ID / 版本 / 原始資料連結（支援雙行：第 1 行數據或 EVD ID、第 2 行量測項目&Criteria 或連結）
                 if ev.get("evd_mode") == "two_line":
