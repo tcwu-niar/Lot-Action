@@ -11075,6 +11075,7 @@ def _scan_route_and_case_db_for_ppt(df_route, df_case_db=None):
                     "detect_time_raw": fco_raw,
                     "defect_desc": def_desc_val,
                     "closure_meta": c_cr_meta,
+                    "updated_at": str(saved_abn.get("updated_at", "")).strip(),
                     "_raw_feedback": str(saved_abn.get("feedback", "")).strip(),
                 })
             else:
@@ -11116,6 +11117,7 @@ def _scan_route_and_case_db_for_ppt(df_route, df_case_db=None):
                         "detect_time_raw": fco_raw,
                         "defect_desc": str(d_entry.get("defect_desc", "")).strip(),
                         "closure_meta": c_cr_meta,
+                        "updated_at": str(saved_abn.get("updated_at", "")).strip(),
                         "_raw_feedback": str(saved_abn.get("feedback", "")).strip(),
                     })
 
@@ -11508,10 +11510,197 @@ def _build_wafer_process_units_overview_entry(wid_s, w_grp, wafer_cases):
         "rows": table_rows,
     }
 
-def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases, case_db_map=None):
+def _extract_first_url_from_text(raw_text):
+    """從文字（如機台紀錄或 Others）擷取第一個有效網址（自動略過 [img]...[/img] 貼圖連結）"""
+    s = re.sub(r"\[img\].*?\[/img\]", " ", str(raw_text or ""), flags=re.DOTALL | re.IGNORECASE)
+    m = re.search(r"https?://[^\s<>\"'\)\]]+", s)
+    return m.group(0).strip() if m else ""
+
+def _parse_tool_dact_windows_from_case_df(df_case_db, case_db_map=None):
+    """
+    從 case_center 分頁（包含 TOOL_HIST:: 歷史編輯快照與現有機台狀態）解析各機台的 DACT 停機區間清單：
+    回傳 dict: { phys_tid_upper: [ { "start_dt": dt_or_None, "end_dt": dt_or_None, "is_open": bool,
+                                      "mod_code": "LI"|"ET"|"TF"|"PK", "mod_zh": ..., "tool_id": ...,
+                                      "owner": ..., "recovery_text": ..., "recovery_url": ... }, ... ] }
+    """
+    snaps_by_dbk = {}
+    tool_mod_lookup = {}
+    for mod_k, tid_k, tname_k in CASE_CENTER_TOOLS:
+        dbk_u = get_case_tool_db_key(tid_k, tname_k).upper()
+        tool_mod_lookup[dbk_u] = (mod_k, tid_k, tname_k)
+        tool_mod_lookup[tid_k.upper()] = (mod_k, tid_k, tname_k)
+
+    if df_case_db is not None and not df_case_db.empty:
+        mod_c = next((c for c in df_case_db.columns if "module" in str(c).lower()), "Module")
+        tid_c = next((c for c in df_case_db.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        tname_c = next((c for c in df_case_db.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
+        down_c = next((c for c in df_case_db.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+        rec_c = next((c for c in df_case_db.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        upd_c = next((c for c in df_case_db.columns if "updated" in str(c).lower() or "時間" in str(c)), "Updated At")
+        st_c = next((c for c in df_case_db.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
+        oth_c = next((c for c in df_case_db.columns if "other" in str(c).lower() or "其他" in str(c)), "")
+
+        for row_ord, (_, crow) in enumerate(df_case_db.iterrows()):
+            raw_tid = str(crow.get(tid_c, "")).strip()
+            if not raw_tid or is_abnormal_case_db_key(raw_tid) or is_closure_report_chunk_db_key(raw_tid):
+                continue
+            if is_tool_history_db_key(raw_tid):
+                parent_dbk = parse_tool_history_parent_key(raw_tid)
+            else:
+                parent_dbk = get_case_tool_db_key(raw_tid, str(crow.get(tname_c, "")).strip()).upper()
+            if not parent_dbk:
+                continue
+
+            had_d = str(crow.get(down_c, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
+            raw_rec = crow.get(rec_c, "")
+            upd_s = str(crow.get(upd_c, "")).strip()
+            dts_s = extract_downtime_ts_tag(raw_rec)
+            exp_st = str(crow.get(st_c, "")).strip() if st_c else ""
+            exp_oth = str(crow.get(oth_c, "")).strip() if oth_c else ""
+            st_p, clean_rec_p, clean_oth_p = extract_tool_state_record_and_others(
+                raw_rec, explicit_status=exp_st, explicit_others=exp_oth, had_downtime=had_d
+            )
+            dt_ev = _ppt_parse_dt(upd_s) or _ppt_parse_dt(dts_s)
+            snaps_by_dbk.setdefault(parent_dbk, []).append({
+                "dt": dt_ev,
+                "sort_ts": dt_ev.timestamp() if dt_ev is not None else 0.0,
+                "row_ord": row_ord,
+                "state": st_p,
+                "had_downtime": had_d,
+                "module_raw": str(crow.get(mod_c, "")).strip(),
+                "tool_record": clean_rec_p,
+                "others_record": clean_oth_p,
+                "dts_dt": _ppt_parse_dt(dts_s),
+            })
+
+    # 若 case_db_map 內有尚未在 df_case_db 出現的即時機台狀態，一併補入
+    for dbk_u, inf in (case_db_map or {}).items():
+        if is_abnormal_case_db_key(dbk_u) or is_tool_history_db_key(dbk_u):
+            continue
+        st_p = str(inf.get("tool_state", "UP")).strip().upper()
+        upd_s = str(inf.get("updated_at", "")).strip()
+        dts_s = str(inf.get("downtime_ts", "")).strip()
+        dt_ev = _ppt_parse_dt(upd_s) or _ppt_parse_dt(dts_s)
+        existing_snaps = snaps_by_dbk.get(dbk_u.upper(), [])
+        if not any((s["state"] == st_p and s["dt"] == dt_ev) for s in existing_snaps):
+            snaps_by_dbk.setdefault(dbk_u.upper(), []).append({
+                "dt": dt_ev,
+                "sort_ts": dt_ev.timestamp() if dt_ev is not None else 0.0,
+                "row_ord": 999999,
+                "state": st_p,
+                "had_downtime": bool(inf.get("had_downtime", False)),
+                "module_raw": "",
+                "tool_record": str(inf.get("tool_record", "")).strip(),
+                "others_record": str(inf.get("others_record", "")).strip(),
+                "dts_dt": _ppt_parse_dt(dts_s),
+            })
+
+    windows_by_phys_tid = {}
+    for dbk_u, s_list in snaps_by_dbk.items():
+        s_list.sort(key=lambda x: (0 if x["sort_ts"] > 0 else 1, x["sort_ts"], x["row_ord"]))
+        phys_tid = map_case_db_key_to_physical_tid(dbk_u).upper()
+        if phys_tid in ME_TOOLS_UPPER_SET:
+            continue
+        mod_hint, canon_tid, _ = tool_mod_lookup.get(dbk_u, tool_mod_lookup.get(phys_tid, ("", phys_tid, "")))
+        mc = map_module_to_issue_code(mod_hint or (s_list[-1]["module_raw"] if s_list else ""))
+        m_zh = MAJOR_CODE_TO_ZH.get(mc, mod_hint or mc)
+        t_owner = DEFAULT_TOOL_MOD_OWNER_MAP.get(dbk_u) or DEFAULT_TOOL_MOD_OWNER_MAP.get(phys_tid) or ""
+
+        cur_win = None
+        for sn in s_list:
+            if sn["state"] == "DACT":
+                cand_start = sn["dts_dt"] or sn["dt"]
+                rec_u = _extract_first_url_from_text(sn["tool_record"]) or _extract_first_url_from_text(sn["others_record"])
+                if cur_win is None:
+                    cur_win = {
+                        "start_dt": cand_start,
+                        "end_dt": None,
+                        "is_open": True,
+                        "mod_code": mc,
+                        "mod_zh": m_zh,
+                        "tool_id": get_case_tool_badge_label(canon_tid, ""),
+                        "db_key": dbk_u,
+                        "owner": t_owner,
+                        "recovery_url": rec_u,
+                        "recovery_text": "",
+                    }
+                else:
+                    if cur_win["start_dt"] is None and cand_start is not None:
+                        cur_win["start_dt"] = cand_start
+                    if rec_u:
+                        cur_win["recovery_url"] = rec_u
+            else:
+                if cur_win is not None:
+                    cur_win["end_dt"] = sn["dt"]
+                    cur_win["is_open"] = False
+                    rec_u = _extract_first_url_from_text(sn["tool_record"]) or _extract_first_url_from_text(sn["others_record"])
+                    if rec_u:
+                        cur_win["recovery_url"] = rec_u
+                        cur_win["recovery_text"] = rec_u
+                    windows_by_phys_tid.setdefault(phys_tid, []).append(cur_win)
+                    cur_win = None
+
+        if cur_win is not None:
+            if cur_win["recovery_url"]:
+                cur_win["recovery_text"] = cur_win["recovery_url"]
+            windows_by_phys_tid.setdefault(phys_tid, []).append(cur_win)
+
+    return windows_by_phys_tid
+
+def _fmt_hist_date_short(raw_val, fallback_filed=""):
+    """格式化日期為 YYYY/MM/DD（供『發生日 --> 結案日』與時間欄使用）"""
+    dt = _ppt_parse_dt(raw_val)
+    if dt is not None:
+        return dt.strftime("%Y/%m/%d")
+    d_f, _ = parse_filed_date_ampm(fallback_filed or raw_val)
+    if d_f is not None:
+        return d_f.strftime("%Y/%m/%d")
+    return ""
+
+def _fmt_hist_datetime_col(dt_obj, raw_fallback="", filed_fallback=""):
+    """格式化 History & Evidence 第一欄『日期 / 時間』"""
+    if dt_obj is not None:
+        if dt_obj.hour == 0 and dt_obj.minute == 0 and dt_obj.second == 0:
+            return dt_obj.strftime("%Y/%m/%d")
+        return dt_obj.strftime("%Y/%m/%d %H:%M")
+    ft_s = format_filed_date_ampm_str(filed_fallback)
+    if ft_s:
+        return ft_s
+    dt2 = _ppt_parse_dt(raw_fallback)
+    if dt2 is not None:
+        if dt2.hour == 0 and dt2.minute == 0 and dt2.second == 0:
+            return dt2.strftime("%Y/%m/%d")
+        return dt2.strftime("%Y/%m/%d %H:%M")
+    ft_r = format_filed_date_ampm_str(raw_fallback)
+    if ft_r:
+        return ft_r
+    return "—"
+
+def _build_single_wafer_ppt_context(
+    wid_s,
+    w_grp,
+    wafer_cases,
+    case_db_map=None,
+    df_logs=None,
+    df_case_db=None,
+    tool_dact_windows=None,
+):
     """
     彙整單片 Wafer 之『工程履歷 | 證據、版本與結案追溯』上下文資料：
-    包含上方 4 個流程方塊、『History & Evidence』異常履歷清單與『本週曾停機』設備紀錄。
+    1. History & Evidence 以上部分（標題、副標題、4 個流程方塊 Lot/Wafer -> Issue/EQP/Risk -> Action -> Evidence/Closure）維持原表示方式與抓資料邏輯不變。
+    2. History & Evidence 綜合時間軸（由上往下依時間先後順序排列，一頁放不完自動分頁）：
+       (A) 黃光 / 蝕刻 / 薄膜後量測：
+           - 關聯 ID：`Step{step} Measurement`
+           - 事件 / 原值 → 新值：`{模組}/{Pass or Fail}`（如 `黃光/Pass`、`蝕刻/Fail`）
+           - 證據 ID / 版本 / 原始資料連結：`{量測值} | {量測Item & Criteria}`；若有 SPC OOC 則一併寫出 `Issue ID`
+       (B) 該 Wafer 發生過的 SPC OOC issue & Defect issue：
+           - 關聯 ID：`{Issue ID}` & `{對應 Action ID}`
+           - 事件 / 原值 → 新值：`{模組} | {發生日} --> {結案日}`（未結案顯示 `Open`）
+           - 證據 ID / 版本 / 原始資料連結：`{EVD ID} | {檔案連結}`
+       (C) Wafer 到站時機台是否 DACT：
+           - 關聯 ID：`{停機ID}`（如 `DACT-ET-01`）
+           - 事件 / 原值 → 新值：`{模組} | {發生日} --> {結案日}`（未復機顯示 `停機中`）
+           - 證據 ID / 版本 / 原始資料連結：`復機驗證檔`（若無則留空）
     """
     step_col = next((c for c in w_grp.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
     mod_col = next((c for c in w_grp.columns if "module" in str(c).lower()), "Module")
@@ -11521,9 +11710,17 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases, case_db_map=None)
     own_col = next((c for c in w_grp.columns if "owner" in str(c).lower()), "Stage Owner")
     fco_col = next((c for c in w_grp.columns if "check out" in str(c).lower()), "Check out Time")
     sh_col = next((c for c in w_grp.columns if "shuttle" in str(c).lower()), "Shuttle Name")
+    spc_d_col = next((c for c in w_grp.columns if str(c).strip().lower() == "spc data"), None)
+    spc_g_col = next((c for c in w_grp.columns if str(c).strip().lower() in ("spc group", "spc_group")), None)
+    tgt_col = next((c for c in w_grp.columns if str(c).strip().lower() == "target"), None)
+    ucl_col = next((c for c in w_grp.columns if str(c).strip().lower() == "ucl"), None)
+    lcl_col = next((c for c in w_grp.columns if str(c).strip().lower() == "lcl"), None)
+    spc_r_col = next((c for c in w_grp.columns if str(c).strip().lower() in ("spc result", "spc_result")), None)
+    dd_col = find_defect_desc_col(w_grp.columns)
     tech_col = find_tech_col(w_grp.columns)
 
     w_grp = w_grp.reset_index(drop=True)
+    total_rows = len(w_grp)
     shuttle_s = extract_first_non_empty(w_grp, sh_col) or extract_lot_id_tag(wid_s) or "—"
     lot_tag_s = extract_lot_id_tag(wid_s) or shuttle_s
     tech_s = extract_wafer_tech(w_grp, tech_col)
@@ -11539,44 +11736,220 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases, case_db_map=None)
     if not lot_owner:
         lot_owner = extract_first_non_empty(w_grp, own_col) or "—"
 
+    # 判定晶圓目前 WIP 停留列 wip_idx
+    has_scrap = False
+    wip_idx = total_rows
+    for idx_r, r in w_grp.iterrows():
+        if str(r.get(fco_col, "")).strip().upper() == "SCRP":
+            has_scrap = True
+            wip_idx = idx_r
+            break
+    if not has_scrap:
+        for idx_r, r in w_grp.iterrows():
+            if str(r.get(fco_col, "")).strip().upper() in ("", "NAN", "INPR", "HOLD", "BANK"):
+                wip_idx = idx_r
+                break
+
+    # 從 wafer_status 建立各站點歷史最早進/過站時間與最新時間查表（供回推到站時間與量測時間）
+    step_log_times = {}
+    if df_logs is not None and not df_logs.empty:
+        lw_cols = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+        ls_col = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+        lt_col = next((c for c in df_logs.columns if "check out" in str(c).lower() or "time" in str(c).lower() or "時間" in str(c)), "Check out Time")
+        if lw_cols and ls_col in df_logs.columns and lt_col in df_logs.columns:
+            sub_l = df_logs[df_logs[lw_cols[0]].astype(str).str.strip().str.upper() == str(wid_s).strip().upper()]
+            for _, lr in sub_l.iterrows():
+                sc_l = clean_step(lr.get(ls_col, ""))
+                dt_l = _ppt_parse_dt(lr.get(lt_col, ""))
+                if sc_l and dt_l is not None:
+                    step_log_times.setdefault(sc_l, []).append(dt_l)
+            for sc_k in step_log_times:
+                step_log_times[sc_k].sort()
+
+    # 建立該片 Wafer 各站點與異常案件對應查表
+    ooc_case_by_step = {}
+    def_cases_by_step = {}
+    for c_it in (wafer_cases or []):
+        st_c = clean_step(c_it.get("step", ""))
+        if not st_c:
+            continue
+        if str(c_it.get("case_kind", "")).upper() == "OOC":
+            ooc_case_by_step[st_c] = c_it
+        else:
+            def_cases_by_step.setdefault(st_c, []).append(c_it)
+
+    if tool_dact_windows is None:
+        tool_dact_windows = _parse_tool_dact_windows_from_case_df(df_case_db, case_db_map=case_db_map)
+
     step_lookup_by_clean = {}
     tool_owner_hint_map = {}
-    last_major_code = "LI"
+    non_skip_rows_meta = []
+    last_major_code = ""  # 尚未經過任何非 ME 製程站點前維持空字串，避免進貨檢驗 Step 1 誤歸入黃光後量測
+
     for idx_r, r in w_grp.iterrows():
         st_s = clean_step(r.get(step_col, "")) or str(idx_r + 1)
+        fco_raw = str(r.get(fco_col, "")).strip()
+        fco_u = fco_raw.upper()
         raw_m = str(r.get(mod_col, "")).strip()
         raw_t = str(r.get(tool_col, "")).strip()
         canon_t = _match_route_tool_to_canonical(raw_t)
         own_s = str(r.get(own_col, "")).strip()
         if canon_t and own_s and canon_t.upper() not in tool_owner_hint_map:
             tool_owner_hint_map[canon_t.upper()] = own_s
-        if not is_me_measurement_step(raw_m, canon_t):
-            mc = map_module_to_issue_code(raw_m)
-            if mc in MAJOR_CODE_TO_ZH:
-                last_major_code = mc
-            eff_major = last_major_code
-            is_me_flag = False
+
+        is_me_flag = is_me_measurement_step(raw_m, canon_t)
+        if not is_me_flag:
+            if fco_u != "SKIP":
+                mc = map_module_to_issue_code(raw_m)
+                if mc in MAJOR_CODE_TO_ZH:
+                    last_major_code = mc
+            eff_major = last_major_code or map_module_to_issue_code(raw_m)
         else:
             eff_major = last_major_code
-            is_me_flag = True
-        step_lookup_by_clean[st_s] = {
+
+        sr_meta = {
             "idx": idx_r,
             "step": st_s,
-            "major_code": eff_major,
+            "major_code": eff_major or "LI",
+            "after_proc_major": last_major_code,  # 緊接在哪一個大模組製程後面 ('LI' / 'ET' / 'TF' / 'PK' / '')
+            "raw_mod": raw_m,
             "is_me": is_me_flag,
             "section": _ppt_get_section_name(st_s, is_15_eff),
             "desc": re.sub(r"\s+", " ", str(r.get(desc_col, "")).strip()),
             "tool": canon_t or re.sub(r"\s+", " ", raw_t),
+            "canon_tool": canon_t,
             "cp": re.sub(r"\s+", " ", str(r.get(cp_col, "")).strip()),
             "owner": own_s,
+            "fco_raw": fco_raw,
+            "fco_u": fco_u,
+            "fco_dt": _ppt_parse_dt(fco_raw),
+            "spc_data": str(r.get(spc_d_col, "") if spc_d_col else "").strip(),
+            "spc_group": str(r.get(spc_g_col, "") if spc_g_col else "").strip(),
+            "target": str(r.get(tgt_col, "") if tgt_col else "").strip(),
+            "ucl": str(r.get(ucl_col, "") if ucl_col else "").strip(),
+            "lcl": str(r.get(lcl_col, "") if lcl_col else "").strip(),
+            "spc_result_raw": str(r.get(spc_r_col, "") if spc_r_col else "").strip(),
+            "defect_desc": str(r.get(dd_col, "") if dd_col else "").strip(),
         }
+        step_lookup_by_clean[st_s] = sr_meta
+        if fco_u != "SKIP" or idx_r == wip_idx:
+            non_skip_rows_meta.append(sr_meta)
 
+    # 1. 上方 4 個流程方塊（嚴格保持與舊版 100% 相同的表示方式與抓資料邏輯）
     open_cases_all = [c for c in (wafer_cases or []) if normalize_case_track_status(c.get("Status", "Open")) == "Open"]
     closed_cases_all = [c for c in (wafer_cases or []) if normalize_case_track_status(c.get("Status", "Open")) == "Close"]
+    iss_ids = [c["issue_id"] for c in (wafer_cases or [])]
+    iss_box_sub = ("、".join(iss_ids[:2]) + (f" 等 {len(iss_ids)} 件" if len(iss_ids) > 2 else "")) if iss_ids else "—"
+    act_ids = [c["act_id"] for c in (wafer_cases or [])]
+    act_box_sub = ("、".join(act_ids[:2]) + (f" 等 {len(act_ids)} 件" if len(act_ids) > 2 else "")) if act_ids else "—"
+    evd_box_sub = f"Open {len(open_cases_all)} / Close {len(closed_cases_all)}｜驗證核准"
 
     history_events = []
+
+    # =====================================================================
+    # 2. 抓取【黃光 / 蝕刻 / 薄膜後量測】站點 (after_proc_major in ('LI', 'ET', 'TF'))
+    #    - 關聯 ID: `Step{step} Measurement`
+    #    - 事件 / 原值 → 新值: `{模組}/{Pass or Fail}`
+    #    - 證據 ID / 版本 / 原始資料連結: `{量測值} | {量測Item & Criteria}`，若有 SPC OOC 則寫 `issue ID`
+    # =====================================================================
+    for pos_m, sr in enumerate(non_skip_rows_meta):
+        if not sr["is_me"]:
+            continue
+        if sr["after_proc_major"] not in ("LI", "ET", "TF"):
+            continue
+
+        st_s = sr["step"]
+        ooc_hit = ooc_case_by_step.get(st_s)
+        def_hits = def_cases_by_step.get(st_s, [])
+
+        has_checked_out = (sr["idx"] < wip_idx) or (sr["fco_dt"] is not None)
+        has_meas_input = bool(sr["spc_data"] or sr["spc_result_raw"] or ooc_hit or def_hits)
+        if not (has_checked_out or has_meas_input):
+            # 尚未走到也尚未填寫任何量測數據之未來站點不列入歷史紀錄
+            continue
+
+        auto_spc_ev = evaluate_spc_result_value(
+            sr["spc_data"], sr["spc_group"], sr["target"], sr["ucl"], sr["lcl"]
+        )
+        saved_res_u = sr["spc_result_raw"].upper()
+        eff_res_u = auto_spc_ev.upper() if auto_spc_ev else saved_res_u
+
+        if ooc_hit or def_hits or eff_res_u in ("OOC", "DEFECT", "FAIL", "NG"):
+            pf_label = "Fail"
+        else:
+            pf_label = "Pass"
+
+        mc_me = sr["after_proc_major"]
+        m_zh_me = MAJOR_CODE_TO_ZH.get(mc_me, mc_me)
+
+        # 組裝量測值
+        if sr["spc_data"]:
+            meas_val_disp = sr["spc_data"]
+        elif pf_label == "Fail" and def_hits:
+            first_dt = str(def_hits[0].get("Defect Type", "")).strip()
+            first_dd = str(def_hits[0].get("defect_desc", "")).strip()
+            meas_val_disp = first_dd or (first_dt if first_dt != "待分類" else "Defect")
+        else:
+            meas_val_disp = pf_label
+
+        # 組裝量測 Item & Criteria
+        item_parts = []
+        if sr["desc"]:
+            item_parts.append(sr["desc"])
+        if sr["cp"] and sr["cp"].lower() not in sr["desc"].lower():
+            item_parts.append(sr["cp"])
+        has_criteria_in_cp = ("criteria" in sr["cp"].lower()) or ("±" in sr["cp"]) or ("<" in sr["cp"]) or (">" in sr["cp"])
+        if not has_criteria_in_cp and (sr["lcl"] or sr["ucl"] or sr["target"]):
+            spec_segs = []
+            if sr["target"]:
+                spec_segs.append(f"Target:{sr['target']}")
+            if sr["lcl"] != "" or sr["ucl"] != "":
+                spec_segs.append(f"Spec:{sr['lcl']}~{sr['ucl']}")
+            if spec_segs:
+                item_parts.append(f"({', '.join(spec_segs)})")
+        item_crit_disp = " ".join(item_parts).strip() or "Measurement"
+
+        evd_col_txt = f"{meas_val_disp} | {item_crit_disp}"
+        if ooc_hit and ooc_hit.get("issue_id"):
+            evd_col_txt = f"{evd_col_txt} | {ooc_hit['issue_id']}"
+
+        me_dt = sr["fco_dt"]
+        if me_dt is None and st_s in step_log_times:
+            me_dt = step_log_times[st_s][-1]
+        if me_dt is None:
+            for back_k in range(pos_m - 1, -1, -1):
+                if non_skip_rows_meta[back_k]["fco_dt"] is not None:
+                    me_dt = non_skip_rows_meta[back_k]["fco_dt"]
+                    break
+
+        fixed_own = FIXED_MAJOR_MOD_OWNER_MAP.get(mc_me, "")
+        rec_owner = sr["owner"] or fixed_own or lot_owner
+        owner_ln = f"{m_zh_me} Owner: {rec_owner}" if rec_owner else f"{m_zh_me} Owner"
+        appr_ln = "[量測 Pass]" if pf_label == "Pass" else "[量測異常]"
+
+        history_events.append({
+            "kind": "MEAS",
+            "type_order": 1,
+            "sort_ts": (me_dt.timestamp() if me_dt is not None else 0.0),
+            "step_num": _ppt_step_to_int(st_s),
+            "col_time": _fmt_hist_datetime_col(me_dt, raw_fallback=sr["fco_raw"]),
+            "col_id": f"Step{st_s} Measurement",
+            "col_event": f"{m_zh_me}/{pf_label}",
+            "is_fail_event": (pf_label == "Fail"),
+            "evd_mode": "single",
+            "evd_text": evd_col_txt,
+            "evd_is_muted": False,
+            "owner_line": owner_ln,
+            "appr_line": appr_ln,
+        })
+
+    # =====================================================================
+    # 3. 抓取該 Wafer 發生過的【SPC OOC issue & Defect issue】
+    #    - 關聯 ID: `issue ID & 對應 action ID`
+    #    - 事件 / 原值 → 新值: `模組 | 發生日 --> 結案日`
+    #    - 證據 ID / 版本 / 原始資料連結: `EVD ID | 檔案連結`
+    # =====================================================================
     for c_it in (wafer_cases or []):
-        c_kind = str(c_it.get("case_kind", "DEF")).upper()
         c_iss = str(c_it.get("issue_id", "")).strip()
         c_act = str(c_it.get("act_id", "")).strip()
         c_evd = derive_evd_id_from_issue_id(c_iss, c_it.get("Module", ""))
@@ -11584,30 +11957,31 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases, case_db_map=None)
         mc_c = map_module_to_issue_code(c_it.get("Module", ""))
         m_zh_c = MAJOR_CODE_TO_ZH.get(mc_c, str(c_it.get("Module", "")))
 
-        dt_str = _fmt_full_date_time_or_ampm(c_it.get("detect_time_raw", ""), fallback_filed=c_it.get("filed_time", ""))
         sort_dt = _ppt_parse_dt(c_it.get("detect_time_raw", ""))
         if sort_dt is None:
             d_f, ap_f = parse_filed_date_ampm(c_it.get("filed_time", ""))
             if d_f is not None:
                 sort_dt = datetime.datetime.combine(d_f, datetime.time(9 if ap_f != "PM" else 14, 0))
+        if sort_dt is None:
+            st_c_clean = clean_step(c_it.get("step", ""))
+            if st_c_clean in step_log_times:
+                sort_dt = step_log_times[st_c_clean][-1]
 
-        fb_plain = strip_case_rich_tags(c_it.get("_raw_feedback", "")).strip()
-        if fb_plain:
-            event_cell_txt = fb_plain
-            event_is_placeholder = False
+        occur_d_str = (
+            _fmt_hist_date_short(c_it.get("filed_time", ""))
+            or _fmt_hist_date_short(c_it.get("detect_time_raw", ""))
+            or (sort_dt.strftime("%Y/%m/%d") if sort_dt is not None else "待確認")
+        )
+        if c_st == "Close":
+            close_d_str = (
+                _fmt_hist_date_short(c_it.get("updated_at", ""))
+                or _fmt_hist_date_short(c_it.get("reentry_time_raw", ""))
+                or occur_d_str
+            )
         else:
-            if c_kind == "OOC":
-                g_nm = str(c_it.get("spc_group", "")).strip()
-                v_nm = str(c_it.get("spc_val", "")).strip()
-                u_nm = str(c_it.get("ucl_str", "")).strip()
-                l_nm = str(c_it.get("lcl_str", "")).strip()
-                fallback_ev = f"[{g_nm}] Spec {l_nm}~{u_nm} → 實測 {v_nm} (待填寫 Feedback)".strip()
-            else:
-                dt_nm = str(c_it.get("Defect Type", "")).strip()
-                dd_nm = str(c_it.get("defect_desc", "")).strip()
-                fallback_ev = f"{dt_nm}: {dd_nm}".strip(": ") if (dt_nm and dt_nm != "待分類") else dd_nm
-            event_cell_txt = fallback_ev if fallback_ev else "自行填寫"
-            event_is_placeholder = not bool(fallback_ev)
+            close_d_str = "Open"
+
+        event_issue_txt = f"{m_zh_c} | {occur_d_str} --> {close_d_str}"
 
         cr_meta = c_it.get("closure_meta") or {}
         has_cr = has_valid_closure_report(cr_meta)
@@ -11615,14 +11989,16 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases, case_db_map=None)
         if has_cr:
             if str(cr_meta.get("mode", "")).lower() == "url" and str(cr_meta.get("url", "")).strip():
                 cr_url_link = str(cr_meta["url"]).strip()
-                evd_line1 = c_evd
-                evd_line2 = cr_url_link
+                link_disp = cr_url_link
             else:
-                evd_line1 = c_evd
-                evd_line2 = f"已上傳結案報告 ({cr_meta.get('name', 'Closure_Report')})"
+                link_disp = str(cr_meta.get("name") or "已上傳結案報告").strip()
+            evd_mode_c = "prefix_link"
+            evd_prefix_c = f"{c_evd} | "
+            evd_link_txt_c = link_disp
         else:
-            evd_line1 = ""
-            evd_line2 = ""
+            evd_mode_c = "single"
+            evd_prefix_c = ""
+            evd_link_txt_c = f"{c_evd} | 尚無檔案連結"
 
         fixed_mod_owner = FIXED_MAJOR_MOD_OWNER_MAP.get(mc_c, "")
         p_st_clean = clean_step(c_it.get("proc_step") or c_it.get("step") or "")
@@ -11637,28 +12013,143 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases, case_db_map=None)
         app_line2 = "[已結案核准]" if c_st == "Close" else "[Open 立案追蹤中]"
 
         history_events.append({
-            "sort_ts": (sort_dt.timestamp() if sort_dt else 0.0),
+            "kind": "ISSUE",
+            "type_order": 2,
+            "sort_ts": (sort_dt.timestamp() if sort_dt is not None else 0.0),
             "step_num": _ppt_step_to_int(c_it.get("step", "1")),
-            "col_time": dt_str,
-            "col_id": f"{c_iss}\n{c_act}".strip(),
-            "col_event": event_cell_txt,
-            "event_is_placeholder": event_is_placeholder,
-            "has_cr": has_cr,
-            "evd_id": evd_line1,
-            "evd_link_text": evd_line2,
+            "col_time": _fmt_hist_datetime_col(
+                sort_dt,
+                raw_fallback=c_it.get("detect_time_raw", ""),
+                filed_fallback=c_it.get("filed_time", ""),
+            ),
+            "col_id": f"{c_iss} & {c_act}" if (c_iss and c_act) else (c_iss or c_act),
+            "col_event": event_issue_txt,
+            "is_fail_event": (c_st != "Close"),
+            "evd_mode": evd_mode_c,
+            "evd_prefix": evd_prefix_c,
+            "evd_text": evd_link_txt_c,
             "evd_url": cr_url_link,
+            "evd_is_muted": (not has_cr),
             "owner_line": owner_line_s,
             "appr_line": app_line2,
         })
 
-    history_events.sort(key=lambda e: (0 if e["sort_ts"] > 0 else 1, e["sort_ts"], e["step_num"]))
-    downtime_rows = _build_weekly_downtime_ppt_rows(case_db_map, tool_owner_hint_map=tool_owner_hint_map)
+    # =====================================================================
+    # 4. 抓取【Wafer 到站時機台是否 DACT】
+    #    - 關聯 ID: `停機ID`（如 `DACT-ET-01`）
+    #    - 事件 / 原值 → 新值: `模組 | 發生日 --> 結案日`
+    #    - 證據 ID / 版本 / 原始資料連結: `復機驗證檔`（若沒有則留空）
+    # =====================================================================
+    dact_mod_seq = {}
+    recorded_dact_sigs = set()
+    tw_tz_now = datetime.timezone(datetime.timedelta(hours=8))
+    now_naive_tw = datetime.datetime.now(tw_tz_now).replace(tzinfo=None)
 
-    iss_ids = [c["issue_id"] for c in (wafer_cases or [])]
-    iss_box_sub = ("、".join(iss_ids[:2]) + (f" 等 {len(iss_ids)} 件" if len(iss_ids) > 2 else "")) if iss_ids else "—"
-    act_ids = [c["act_id"] for c in (wafer_cases or [])]
-    act_box_sub = ("、".join(act_ids[:2]) + (f" 等 {len(act_ids)} 件" if len(act_ids) > 2 else "")) if act_ids else "—"
-    evd_box_sub = f"Open {len(open_cases_all)} / Close {len(closed_cases_all)}｜驗證核准"
+    for pos_d, sr in enumerate(non_skip_rows_meta):
+        if sr["is_me"] or sr["idx"] > wip_idx:
+            continue
+        if sr["idx"] == wip_idx and sr["fco_u"] in ("BANK", "SCRP"):
+            # Bank 未開工或已報廢不計入當站到站遇機台停機
+            continue
+        phys_tid_u = map_case_db_key_to_physical_tid(sr["canon_tool"] or sr["tool"]).upper()
+        if not phys_tid_u or phys_tid_u in ME_TOOLS_UPPER_SET:
+            continue
+        cand_wins = tool_dact_windows.get(phys_tid_u, [])
+        if not cand_wins:
+            continue
+
+        # 推算該片 Wafer 到達此站的時間區間 [arr_dt, dep_dt]
+        prev_co_dt = None
+        for back_k in range(pos_d - 1, -1, -1):
+            if non_skip_rows_meta[back_k]["fco_dt"] is not None:
+                prev_co_dt = non_skip_rows_meta[back_k]["fco_dt"]
+                break
+        log_dts_here = step_log_times.get(sr["step"], [])
+        arr_dt = prev_co_dt or (log_dts_here[0] if log_dts_here else None) or sr["fco_dt"]
+        if sr["idx"] == wip_idx:
+            dep_dt = now_naive_tw
+            if arr_dt is None:
+                arr_dt = now_naive_tw
+        else:
+            dep_dt = sr["fco_dt"] or (log_dts_here[-1] if log_dts_here else arr_dt)
+
+        matched_win = None
+        for w_dact in cand_wins:
+            w_s = w_dact.get("start_dt")
+            w_e = w_dact.get("end_dt")
+            if sr["idx"] == wip_idx and w_dact.get("is_open"):
+                matched_win = w_dact
+                break
+            if arr_dt is not None and dep_dt is not None and w_s is not None:
+                eff_we = w_e if w_e is not None else now_naive_tw
+                lo_a, hi_d = min(arr_dt, dep_dt), max(arr_dt, dep_dt)
+                if w_s <= hi_d and eff_we >= lo_a:
+                    matched_win = w_dact
+                    break
+
+        if matched_win is None:
+            continue
+
+        win_sig = (sr["step"], phys_tid_u, matched_win.get("start_dt"))
+        if win_sig in recorded_dact_sigs:
+            continue
+        recorded_dact_sigs.add(win_sig)
+
+        mc_d = matched_win.get("mod_code") or sr["major_code"] or "ET"
+        m_zh_d = MAJOR_CODE_TO_ZH.get(mc_d, matched_win.get("mod_zh") or mc_d)
+        dact_mod_seq[mc_d] = dact_mod_seq.get(mc_d, 0) + 1
+        dact_id_str = f"DACT-{mc_d}-{dact_mod_seq[mc_d]:02d}"
+
+        ev_dt_d = arr_dt or matched_win.get("start_dt")
+        occ_d = (
+            matched_win["start_dt"].strftime("%Y/%m/%d")
+            if matched_win.get("start_dt") is not None
+            else (ev_dt_d.strftime("%Y/%m/%d") if ev_dt_d is not None else "—")
+        )
+        if matched_win.get("end_dt") is not None and not matched_win.get("is_open"):
+            cls_d = matched_win["end_dt"].strftime("%Y/%m/%d")
+        else:
+            cls_d = "停機中"
+
+        rec_file_txt = str(matched_win.get("recovery_text", "")).strip()
+        rec_file_url = str(matched_win.get("recovery_url", "")).strip()
+
+        t_own_d = (
+            sr["owner"]
+            or matched_win.get("owner")
+            or FIXED_MAJOR_MOD_OWNER_MAP.get(mc_d, "")
+            or lot_owner
+        )
+        owner_ln_d = f"{m_zh_d} Owner: {t_own_d}" if t_own_d else f"{m_zh_d} Owner"
+        appr_ln_d = "[停機處理中]" if matched_win.get("is_open") else "[已復機核准]"
+
+        history_events.append({
+            "kind": "DACT",
+            "type_order": 0,
+            "sort_ts": (ev_dt_d.timestamp() if ev_dt_d is not None else 0.0),
+            "step_num": _ppt_step_to_int(sr["step"]),
+            "col_time": _fmt_hist_datetime_col(ev_dt_d),
+            "col_id": dact_id_str,
+            "col_event": f"{m_zh_d} | {occ_d} --> {cls_d}",
+            "is_fail_event": bool(matched_win.get("is_open")),
+            "evd_mode": ("prefix_link" if rec_file_url else "single"),
+            "evd_prefix": "",
+            "evd_text": rec_file_txt,  # 若沒有復機驗證檔則為空字串 "" (留空)
+            "evd_url": rec_file_url,
+            "evd_is_muted": False,
+            "owner_line": owner_ln_d,
+            "appr_line": appr_ln_d,
+        })
+
+    # 由上往下以時間先後順序排列（無時間戳記者排至後段並按站點順序排列）
+    history_events.sort(
+        key=lambda e: (
+            0 if e["sort_ts"] > 0 else 1,
+            e["sort_ts"],
+            e["step_num"],
+            e.get("type_order", 1),
+        )
+    )
 
     return {
         "wid": wid_s,
@@ -11674,7 +12165,6 @@ def _build_single_wafer_ppt_context(wid_s, w_grp, wafer_cases, case_db_map=None)
             ("Evidence / Closure", evd_box_sub),
         ],
         "history_events": history_events,
-        "downtime_rows": downtime_rows,
     }
 
 def _set_plan_est_runs_cell(cell, base_mmdd, font_size=9.5, navy_rgb=(21, 58, 85), gray_rgb=(150, 150, 150)):
@@ -12066,29 +12556,81 @@ def _set_two_line_styled_cell(cell, line1_txt, line1_rgb, line1_bold, line2_txt,
             except Exception:
                 pass
 
+def _set_prefix_and_link_cell(cell, prefix_txt, main_txt, prefix_rgb, main_rgb, prefix_bold=True, font_size=9.2, hyperlink_url=""):
+    """設定單段或多段『EVD ID | 檔案連結』或純文字儲存格（支援超連結與留空）"""
+    cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+    cell.margin_left = Inches(0.08)
+    cell.margin_right = Inches(0.06)
+    cell.margin_top = Inches(0.03)
+    cell.margin_bottom = Inches(0.03)
+    tf = cell.text_frame
+    tf.word_wrap = True
+    tf.clear()
+    p = tf.paragraphs[0]
+    p.alignment = PP_ALIGN.LEFT
+
+    if not str(prefix_txt or "").strip() and not str(main_txt or "").strip():
+        r_empty = p.add_run()
+        r_empty.text = ""
+        _ppt_set_run_font(r_empty, font_size=font_size, bold=False, color=main_rgb)
+        return
+
+    if str(prefix_txt or ""):
+        r_pre = p.add_run()
+        r_pre.text = str(prefix_txt)
+        _ppt_set_run_font(r_pre, font_size=font_size, bold=prefix_bold, color=prefix_rgb)
+
+    if str(main_txt or ""):
+        r_m = p.add_run()
+        r_m.text = str(main_txt)
+        _ppt_set_run_font(r_m, font_size=font_size, bold=False, color=main_rgb)
+        if hyperlink_url:
+            try:
+                r_m.hyperlink.address = hyperlink_url
+            except Exception:
+                pass
+
 def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=""):
     """
-    依『工程履歷 | 證據、版本與結案追溯』範本繪製投影片：
-    - 整合 Owner 預設固定為『明道』（可於介面自訂覆寫）
-    - 上表『History & Evidence』(5 欄黑框格線)：日期/時間、關聯 ID (ISS+ACT)、事件 (Feedback)、證據 ID (若有結案報告標示 EVD-模組-編號 + 連結)、記錄/核准
-    - 下表『本週曾停機』(7 欄黑框格線)：日期/時間、Tool ID、停機時長(hr)、停機原因(自行填寫)、Impact wafer(自行填寫)、證據 ID(機台紀錄最後一行)、記錄/核准
+    依最新指定『工程履歷 | 證據、版本與結案追溯』格式繪製投影片：
+    1. History & Evidence 以上部分（主標題、副標題、4 個流程方塊）維持原表示方式與抓資料邏輯不變。
+    2. History & Evidence 表格（5 欄：日期/時間、關聯 ID、事件/原值→新值、證據 ID/版本/原始資料連結、記錄/核准）：
+       整合【黃光/蝕刻/薄膜後量測】、【SPC OOC & Defect Issue】、【到站機台 DACT】並依時間由上往下排序；
+       若單頁放不完自動分頁延續（每頁最多 7 列，版面清晰不擁擠）。
     """
     NAVY = (21, 58, 85)
     TEAL = (0, 125, 131)
     GOLD = (196, 154, 55)
     BOX_BG = (241, 245, 247)
     BOX_BD = (214, 222, 229)
+    ZEBRA_BG = (244, 247, 249)
     SLATE_SUB = (82, 100, 117)
     DARK = (33, 37, 41)
+    RED_ACC = (184, 64, 57)
     GRAY_HINT = (150, 150, 150)
     LINK_BLUE = (13, 110, 253)
 
     owner_show = custom_owner.strip() if str(custom_owner or "").strip() else "明道"
     events = ctx.get("history_events") or []
-    dt_rows_all = ctx.get("downtime_rows") or []
 
-    ev_page_size = 3 if len(dt_rows_all) <= 2 else 2
-    ev_chunks = [events[i : i + ev_page_size] for i in range(0, len(events), ev_page_size)] or [[]]
+    # 計算每筆紀錄預估列數以自動分頁（確保長網址或雙行文字絕不超出頁面底部 y=7.25"）
+    AVAIL_TBL_H = 4.05  # y: 2.78 ~ 6.83 (+ header 0.38 = 7.21)
+    ev_chunks = []
+    cur_chunk = []
+    cur_h_sum = 0.0
+    for ev in events:
+        evd_len = len(str(ev.get("evd_prefix", "")) + str(ev.get("evd_text", "")))
+        est_rh = 0.62 if (evd_len > 52 or "\n" in str(ev.get("col_id", ""))) else 0.52
+        if cur_chunk and (len(cur_chunk) >= 7 or (cur_h_sum + est_rh > AVAIL_TBL_H)):
+            ev_chunks.append(cur_chunk)
+            cur_chunk = [ev]
+            cur_h_sum = est_rh
+        else:
+            cur_chunk.append(ev)
+            cur_h_sum += est_rh
+    if cur_chunk or not ev_chunks:
+        ev_chunks.append(cur_chunk)
+
     tot_pages = len(ev_chunks)
 
     for pg_idx, ev_chunk in enumerate(ev_chunks, start=1):
@@ -12111,6 +12653,7 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
             navy_rgb=NAVY,
         )
 
+        # History & Evidence 以上 4 個流程方塊：維持原樣不變
         bw = 2.85
         bh = 0.72
         bgap = 0.323
@@ -12155,7 +12698,7 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                 arr_sh.fill.fore_color.rgb = RGBColor(*TEAL)
                 arr_sh.line.fill.background()
 
-        # Section 1: History & Evidence (5 欄黑框表格)
+        # Section: History & Evidence
         sec1_y = 2.44
         sec1_bar = slide.shapes.add_shape(
             MSO_SHAPE.RECTANGLE, Inches(0.48), Inches(sec1_y), Inches(0.055), Inches(0.26)
@@ -12164,21 +12707,24 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
         sec1_bar.fill.fore_color.rgb = RGBColor(*TEAL)
         sec1_bar.line.fill.background()
 
-        tb_sec1 = slide.shapes.add_textbox(Inches(0.60), Inches(sec1_y - 0.04), Inches(5.20), Inches(0.32))
+        tb_sec1 = slide.shapes.add_textbox(Inches(0.60), Inches(sec1_y - 0.04), Inches(7.50), Inches(0.32))
         tb_sec1.text_frame.margin_left = tb_sec1.text_frame.margin_top = 0
         r_sec1 = tb_sec1.text_frame.paragraphs[0].add_run()
         r_sec1.text = "History & Evidence"
         _ppt_set_run_font(r_sec1, font_size=15.0, bold=True, color=NAVY)
 
-        col_ws_1 = [1.49, 1.51, 3.52, 3.75, 2.10]
+        col_ws_1 = [1.50, 2.05, 2.75, 4.02, 2.05]  # 總寬 12.37 吋，對齊上方金色分隔線 (0.48 ~ 12.85)
         n_ev = max(1, len(ev_chunk))
-        hdr_h_1 = 0.38
-        if n_ev == 1:
-            row_h_1 = 0.86
-        elif n_ev == 2:
+        hdr_h_1 = 0.40
+        if n_ev <= 3:
             row_h_1 = 0.68
+            f_cell = 9.5
+        elif n_ev <= 5:
+            row_h_1 = 0.60
+            f_cell = 9.2
         else:
-            row_h_1 = 0.56
+            row_h_1 = min(0.56, max(0.46, AVAIL_TBL_H / float(n_ev)))
+            f_cell = 8.9
         tbl1_y = 2.78
 
         t_sh1 = slide.shapes.add_table(
@@ -12195,12 +12741,14 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
         tbl1.rows[0].height = Inches(hdr_h_1)
 
         hdr_txts_1 = ["日期 / 時間", "關聯 ID", "事件 / 原值 → 新值", "證據 ID / 版本 / 原始資料連結", "記錄 / 核准"]
+        hdr_aligns_1 = [PP_ALIGN.LEFT, PP_ALIGN.LEFT, PP_ALIGN.LEFT, PP_ALIGN.LEFT, PP_ALIGN.LEFT]
         for ci, h_txt in enumerate(hdr_txts_1):
             hc = tbl1.cell(0, ci)
             hc.fill.solid()
             hc.fill.fore_color.rgb = RGBColor(*NAVY)
-            _ppt_set_cell_border(hc, border_color="000000", border_width="9525")
-            _ppt_set_cell_text(hc, h_txt, font_size=10.5, bold=True, color=(255, 255, 255), align=PP_ALIGN.CENTER)
+            _ppt_set_custom_borders(hc, top_c="FFFFFF", bottom_c="FFFFFF", left_c="FFFFFF", right_c="FFFFFF", width_emu="12700")
+            _ppt_set_cell_text(hc, h_txt, font_size=10.3, bold=True, color=(255, 255, 255), align=hdr_aligns_1[ci])
+            hc.margin_left = Inches(0.08)
 
         if not ev_chunk:
             tbl1.rows[1].height = Inches(row_h_1)
@@ -12208,142 +12756,91 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                 ec1 = tbl1.cell(1, ci)
                 ec1.fill.solid()
                 ec1.fill.fore_color.rgb = RGBColor(255, 255, 255)
-                _ppt_set_cell_border(ec1, border_color="000000", border_width="9525")
+                _ppt_set_custom_borders(ec1, top_c="FFFFFF", bottom_c="E9ECEF", left_c="FFFFFF", right_c="FFFFFF", width_emu="12700")
             tbl1.cell(1, 0).merge(tbl1.cell(1, 4))
-            _ppt_set_cell_text(tbl1.cell(1, 0), "此晶圓目前尚無異常立案紀錄 (NA)", font_size=9.5, bold=False, color=GRAY_HINT, align=PP_ALIGN.CENTER)
+            _ppt_set_cell_text(
+                tbl1.cell(1, 0),
+                "此晶圓目前尚無已執行之黃光/蝕刻/薄膜後量測、Issue 或到站停機紀錄",
+                font_size=9.5,
+                bold=False,
+                color=GRAY_HINT,
+                align=PP_ALIGN.CENTER,
+            )
         else:
             for r_idx, ev in enumerate(ev_chunk, start=1):
                 tbl1.rows[r_idx].height = Inches(row_h_1)
+                row_bg = (255, 255, 255) if (r_idx % 2 == 1) else ZEBRA_BG
                 for ci in range(5):
                     dc_b = tbl1.cell(r_idx, ci)
                     dc_b.fill.solid()
-                    dc_b.fill.fore_color.rgb = RGBColor(255, 255, 255)
-                    _ppt_set_cell_border(dc_b, border_color="000000", border_width="9525")
+                    dc_b.fill.fore_color.rgb = RGBColor(*row_bg)
+                    _ppt_set_custom_borders(
+                        dc_b, top_c="FFFFFF", bottom_c="E5E9EE", left_c="FFFFFF", right_c="FFFFFF", width_emu="12700"
+                    )
 
-                _ppt_set_cell_text(tbl1.cell(r_idx, 0), ev["col_time"], font_size=9.5, bold=False, color=DARK, align=PP_ALIGN.CENTER)
-                _ppt_set_cell_text(tbl1.cell(r_idx, 1), ev["col_id"], font_size=9.5, bold=False, color=DARK, align=PP_ALIGN.LEFT)
-                ev_col_rgb = GRAY_HINT if ev.get("event_is_placeholder") else DARK
-                _ppt_set_cell_text(tbl1.cell(r_idx, 2), ev["col_event"], font_size=9.3, bold=False, color=ev_col_rgb, align=PP_ALIGN.LEFT)
-                if ev.get("has_cr"):
-                    _set_two_line_styled_cell(
+                # Col 0: 日期 / 時間
+                _ppt_set_cell_text(tbl1.cell(r_idx, 0), ev["col_time"], font_size=f_cell, bold=True, color=NAVY, align=PP_ALIGN.LEFT)
+                tbl1.cell(r_idx, 0).margin_left = Inches(0.08)
+
+                # Col 1: 關聯 ID (`Step__ Measurement` / `ISS & ACT` / `DACT-XX-01`)
+                id_col_rgb = RED_ACC if ev.get("kind") in ("ISSUE", "DACT") else DARK
+                _ppt_set_cell_text(
+                    tbl1.cell(r_idx, 1),
+                    ev["col_id"],
+                    font_size=f_cell,
+                    bold=(ev.get("kind") in ("ISSUE", "DACT")),
+                    color=id_col_rgb,
+                    align=PP_ALIGN.LEFT,
+                )
+                tbl1.cell(r_idx, 1).margin_left = Inches(0.08)
+
+                # Col 2: 事件 / 原值 → 新值
+                ev_col_rgb = RED_ACC if ev.get("is_fail_event") else DARK
+                _ppt_set_cell_text(
+                    tbl1.cell(r_idx, 2),
+                    ev["col_event"],
+                    font_size=f_cell,
+                    bold=bool(ev.get("is_fail_event")),
+                    color=ev_col_rgb,
+                    align=PP_ALIGN.LEFT,
+                )
+                tbl1.cell(r_idx, 2).margin_left = Inches(0.08)
+
+                # Col 3: 證據 ID / 版本 / 原始資料連結
+                if ev.get("evd_mode") == "prefix_link":
+                    _set_prefix_and_link_cell(
                         tbl1.cell(r_idx, 3),
-                        line1_txt=ev["evd_id"],
-                        line1_rgb=NAVY,
-                        line1_bold=True,
-                        line2_txt=ev["evd_link_text"],
-                        line2_rgb=(LINK_BLUE if ev.get("evd_url") else DARK),
-                        line2_bold=False,
-                        font_size=9.3,
-                        hyperlink_line2=ev.get("evd_url", ""),
+                        prefix_txt=ev.get("evd_prefix", ""),
+                        main_txt=ev.get("evd_text", ""),
+                        prefix_rgb=NAVY,
+                        main_rgb=(LINK_BLUE if ev.get("evd_url") else DARK),
+                        prefix_bold=True,
+                        font_size=max(8.7, f_cell - 0.2),
+                        hyperlink_url=ev.get("evd_url", ""),
                     )
                 else:
-                    _ppt_set_cell_text(tbl1.cell(r_idx, 3), "尚無結案報告", font_size=9.2, bold=False, color=GRAY_HINT, align=PP_ALIGN.LEFT)
+                    evd_fg = GRAY_HINT if ev.get("evd_is_muted") else DARK
+                    _set_prefix_and_link_cell(
+                        tbl1.cell(r_idx, 3),
+                        prefix_txt="",
+                        main_txt=ev.get("evd_text", ""),
+                        prefix_rgb=NAVY,
+                        main_rgb=evd_fg,
+                        prefix_bold=False,
+                        font_size=max(8.7, f_cell - 0.2),
+                        hyperlink_url="",
+                    )
+
+                # Col 4: 記錄 / 核准
                 _set_two_line_styled_cell(
                     tbl1.cell(r_idx, 4),
                     line1_txt=ev["owner_line"],
-                    line1_rgb=SLATE_SUB,
+                    line1_rgb=DARK,
                     line1_bold=False,
                     line2_txt=ev["appr_line"],
-                    line2_rgb=DARK,
+                    line2_rgb=(RED_ACC if ev.get("is_fail_event") else SLATE_SUB),
                     line2_bold=False,
-                    font_size=9.3,
-                )
-
-        # Section 2: 本週曾停機 (7 欄黑框表格)
-        tbl1_bottom = tbl1_y + hdr_h_1 + n_ev * row_h_1
-        sec2_y = tbl1_bottom + 0.24
-        sec2_bar = slide.shapes.add_shape(
-            MSO_SHAPE.RECTANGLE, Inches(0.48), Inches(sec2_y), Inches(0.055), Inches(0.26)
-        )
-        sec2_bar.fill.solid()
-        sec2_bar.fill.fore_color.rgb = RGBColor(*TEAL)
-        sec2_bar.line.fill.background()
-
-        tb_sec2 = slide.shapes.add_textbox(Inches(0.60), Inches(sec2_y - 0.04), Inches(5.20), Inches(0.32))
-        tb_sec2.text_frame.margin_left = tb_sec2.text_frame.margin_top = 0
-        r_sec2 = tb_sec2.text_frame.paragraphs[0].add_run()
-        r_sec2.text = "本週曾停機"
-        _ppt_set_run_font(r_sec2, font_size=15.0, bold=True, color=NAVY)
-
-        tbl2_y = sec2_y + 0.34
-        col_ws_2 = [1.28, 1.30, 1.04, 2.39, 1.13, 3.15, 2.08]
-        dt_show = dt_rows_all[:4]
-        n_dt = max(1, len(dt_show))
-        hdr_h_2 = 0.38
-        avail_h_2 = max(0.55, 7.28 - tbl2_y - hdr_h_2)
-        row_h_2 = min(0.76, max(0.38, avail_h_2 / float(n_dt)))
-
-        t_sh2 = slide.shapes.add_table(
-            1 + n_dt, 7, Inches(0.48), Inches(tbl2_y), Inches(sum(col_ws_2)), Inches(hdr_h_2 + n_dt * row_h_2)
-        )
-        tbl2 = t_sh2.table
-        t_pr2 = tbl2._tbl.tblPr
-        st_el2 = t_pr2.find(qn("a:tableStyleId"))
-        if st_el2 is not None:
-            t_pr2.remove(st_el2)
-
-        for ci, cw in enumerate(col_ws_2):
-            tbl2.columns[ci].width = Inches(cw)
-        tbl2.rows[0].height = Inches(hdr_h_2)
-
-        hdr_txts_2 = [
-            "日期 / 時間",
-            "Tool ID",
-            "停機時長(hr)",
-            "停機原因",
-            "Impact wafer",
-            "證據 ID / 版本 / 原始資料連結",
-            "記錄 / 核准",
-        ]
-        for ci, h_txt in enumerate(hdr_txts_2):
-            hc2 = tbl2.cell(0, ci)
-            hc2.fill.solid()
-            hc2.fill.fore_color.rgb = RGBColor(*NAVY)
-            _ppt_set_cell_border(hc2, border_color="000000", border_width="9525")
-            _ppt_set_cell_text(hc2, h_txt, font_size=10.3, bold=True, color=(255, 255, 255), align=PP_ALIGN.CENTER)
-
-        if not dt_show:
-            tbl2.rows[1].height = Inches(row_h_2)
-            for ci in range(7):
-                ec2 = tbl2.cell(1, ci)
-                ec2.fill.solid()
-                ec2.fill.fore_color.rgb = RGBColor(255, 255, 255)
-                _ppt_set_cell_border(ec2, border_color="000000", border_width="9525")
-            empty_dt_vals = [
-                ("—", GRAY_HINT, PP_ALIGN.CENTER),
-                ("本週無停機", GRAY_HINT, PP_ALIGN.CENTER),
-                ("0", GRAY_HINT, PP_ALIGN.CENTER),
-                ("自行填寫", GRAY_HINT, PP_ALIGN.LEFT),
-                ("自行填寫", GRAY_HINT, PP_ALIGN.LEFT),
-                ("—", GRAY_HINT, PP_ALIGN.LEFT),
-                ("—", GRAY_HINT, PP_ALIGN.LEFT),
-            ]
-            for ci, (tv, tc, taln) in enumerate(empty_dt_vals):
-                _ppt_set_cell_text(tbl2.cell(1, ci), tv, font_size=9.3, bold=False, color=tc, align=taln)
-        else:
-            for r_idx, dr in enumerate(dt_show, start=1):
-                tbl2.rows[r_idx].height = Inches(row_h_2)
-                for ci in range(7):
-                    dc2 = tbl2.cell(r_idx, ci)
-                    dc2.fill.solid()
-                    dc2.fill.fore_color.rgb = RGBColor(255, 255, 255)
-                    _ppt_set_cell_border(dc2, border_color="000000", border_width="9525")
-
-                _ppt_set_cell_text(tbl2.cell(r_idx, 0), dr["col_time"], font_size=9.2, bold=False, color=DARK, align=PP_ALIGN.CENTER)
-                _ppt_set_cell_text(tbl2.cell(r_idx, 1), dr["col_tid"], font_size=9.5, bold=True, color=DARK, align=PP_ALIGN.CENTER)
-                _ppt_set_cell_text(tbl2.cell(r_idx, 2), dr["col_hrs"], font_size=9.5, bold=False, color=DARK, align=PP_ALIGN.CENTER)
-                _ppt_set_cell_text(tbl2.cell(r_idx, 3), dr["col_reason"], font_size=9.3, bold=False, color=GRAY_HINT, align=PP_ALIGN.LEFT)
-                _ppt_set_cell_text(tbl2.cell(r_idx, 4), dr["col_impact"], font_size=9.3, bold=False, color=GRAY_HINT, align=PP_ALIGN.LEFT)
-                _ppt_set_cell_text(tbl2.cell(r_idx, 5), dr["col_evidence"], font_size=9.2, bold=False, color=DARK, align=PP_ALIGN.LEFT)
-                _set_two_line_styled_cell(
-                    tbl2.cell(r_idx, 6),
-                    line1_txt=dr["owner_line"],
-                    line1_rgb=SLATE_SUB,
-                    line1_bold=False,
-                    line2_txt=dr["appr_line"],
-                    line2_rgb=DARK,
-                    line2_bold=False,
-                    font_size=9.2,
+                    font_size=max(8.7, f_cell - 0.2),
                 )
 
 def _classify_wafer_state_cat_fast(grp_df, fco_col):
@@ -12428,6 +12925,7 @@ def _apply_pptx_native_sections(prs, raw_section_groups):
 def generate_wafer_integration_or_history_pptx_bytes(
     df_route,
     df_logs=None,
+    df_case_db=None,
     ooc_cases_list=None,
     defect_cases_list=None,
     case_db_map=None,
@@ -12442,11 +12940,10 @@ def generate_wafer_integration_or_history_pptx_bytes(
     產出可編輯 PowerPoint (.pptx) 並自動建立 PowerPoint 原生分節 (Section)：
     - template_mode == 'overview' : 『製程整合進度總覽 | 四大模組』
       依所選團隊 (Shuttle) 匯總並以【Shuttle】名稱建立 PowerPoint 分節（如 `T18-C14A`），
-      固定分頁：第 1 頁在製中、第 2 頁已出貨、第 3 頁 Bank 中 Wafer；
-      整合 Owner 固定為『漢鼎』，四大模組負責人固定為 黃光[育德] / 蝕刻[祐名] / 薄膜[博任] / 封裝[沛伶]。
+      固定分頁：第 1 頁在製中、第 2 頁已出貨、第 3 頁 Bank 中 Wafer。
     - template_mode == 'history'  : 『工程履歷 | 證據、版本與結案追溯』
-      依所選異常案件 Wafer ID 清單逐片獨立分頁，並以【Shuttle/Lot】建立 PowerPoint 分節（如 `T18-C14B/Lot7`），
-      整合 Owner 預設為『明道』。
+      預設涵蓋在製品 (WIP) & 已出貨 (SHIPPED) 之晶圓，依【Shuttle/Lot】建立 PowerPoint 分節（如 `T18-C14B/Lot7`），
+      匯出黃光/蝕刻/薄膜後量測、SPC OOC & Defect Issue、以及到站機台 DACT 時間軸，一頁放不完自動分頁。
     - template_mode == 'both'     : 每個團隊先建立【Shuttle】分節產出『製程整合進度總覽』，再建立【Shuttle/Lot】分節產出『工程履歷』。
     """
     prs = Presentation()
@@ -12458,9 +12955,13 @@ def generate_wafer_integration_or_history_pptx_bytes(
         tw_tz_p = datetime.timezone(datetime.timedelta(hours=8))
         upd_date_str = datetime.datetime.now(tw_tz_p).strftime("%Y/%m/%d")
 
+    if df_logs is None:
+        df_logs, _ = fetch_route_data_via_csv("wafer_status")
+    if df_case_db is None:
+        df_case_db, _ = fetch_route_data_via_csv("case_center")
+
     if ooc_cases_list is None or defect_cases_list is None or case_db_map is None:
-        df_c_fallback, _ = fetch_route_data_via_csv("case_center")
-        sc_ooc, sc_def, sc_tmap = _scan_route_and_case_db_for_ppt(df_route, df_c_fallback)
+        sc_ooc, sc_def, sc_tmap = _scan_route_and_case_db_for_ppt(df_route, df_case_db)
         if ooc_cases_list is None:
             ooc_cases_list = sc_ooc
         if defect_cases_list is None:
@@ -12468,8 +12969,11 @@ def generate_wafer_integration_or_history_pptx_bytes(
         if case_db_map is None:
             case_db_map = sc_tmap
 
+    tool_dact_windows = _parse_tool_dact_windows_from_case_df(df_case_db, case_db_map=case_db_map)
+
     wafer_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
     sh_col = next((c for c in df_route.columns if "shuttle" in str(c).lower()), "Shuttle Name")
+    fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
 
     cases_by_wid = {}
     for c_it in list(defect_cases_list or []) + list(ooc_cases_list or []):
@@ -12480,6 +12984,7 @@ def generate_wafer_integration_or_history_pptx_bytes(
         cases_by_wid[w_u].sort(key=lambda c: _ppt_step_to_int(c.get("step", "1")))
 
     groups_by_wid = {}
+    state_cat_by_wid = {}
     wid_to_shuttle_map = {}
     wafers_by_shuttle = {}
     shuttle_order = []
@@ -12488,9 +12993,11 @@ def generate_wafer_integration_or_history_pptx_bytes(
             ws = str(wid_v).strip()
             if not ws:
                 continue
-            groups_by_wid[ws.upper()] = (ws, grp_df)
+            wu = ws.upper()
+            groups_by_wid[wu] = (ws, grp_df)
+            state_cat_by_wid[wu] = _classify_wafer_state_cat_fast(grp_df, fco_col)
             sh_s = extract_first_non_empty(grp_df, sh_col) or extract_lot_id_tag(ws) or "未命名Shuttle"
-            wid_to_shuttle_map[ws.upper()] = sh_s
+            wid_to_shuttle_map[wu] = sh_s
             if sh_s not in wafers_by_shuttle:
                 wafers_by_shuttle[sh_s] = []
                 shuttle_order.append(sh_s)
@@ -12505,14 +13012,16 @@ def generate_wafer_integration_or_history_pptx_bytes(
 
     pptx_section_groups = []
 
-    # 1. 工程履歷單獨模式 (依 Shuttle/Lot 排序並以 `Shuttle/Lot` 建立 PowerPoint 分節)
+    # 1. 工程履歷單獨模式 (預設輸出所有『在製品 WIP & 已出貨 SHIPPED』晶圓，並以 `Shuttle/Lot` 建立 PowerPoint 分節)
     if template_mode == "history":
         if selected_wafers is not None:
             raw_hist_targets = [w for w in selected_wafers if str(w).strip().upper() in groups_by_wid]
         else:
-            def_w_u = {str(c.get("wafer_id", "")).strip().upper() for c in (defect_cases_list or [])}
-            base_u = def_w_u if def_w_u else set(cases_by_wid.keys())
-            raw_hist_targets = [groups_by_wid[wu][0] for wu in base_u if wu in groups_by_wid]
+            raw_hist_targets = [
+                groups_by_wid[wu][0]
+                for wu, st_cat in state_cat_by_wid.items()
+                if st_cat in ("WIP", "SHIPPED")
+            ]
 
         hist_targets = sorted(
             raw_hist_targets,
@@ -12534,6 +13043,9 @@ def generate_wafer_integration_or_history_pptx_bytes(
                 w_grp,
                 w_cases,
                 case_db_map=case_db_map,
+                df_logs=df_logs,
+                df_case_db=df_case_db,
+                tool_dact_windows=tool_dact_windows,
             )
             before_cnt = len(prs.slides)
             _draw_wafer_engineering_history_slides(prs, ctx_h, upd_date_str, custom_owner=hist_owner_eff)
@@ -12612,19 +13124,24 @@ def generate_wafer_integration_or_history_pptx_bytes(
             if template_mode == "both":
                 for w_id_item in w_list_in_sh:
                     wu = w_id_item.upper()
-                    if hist_filter_set is not None and wu not in hist_filter_set:
-                        continue
-                    w_cases = cases_by_wid.get(wu, [])
-                    if hist_filter_set is None and not w_cases:
-                        continue
+                    if hist_filter_set is not None:
+                        if wu not in hist_filter_set:
+                            continue
+                    else:
+                        if state_cat_by_wid.get(wu) not in ("WIP", "SHIPPED"):
+                            continue
                     if wu not in groups_by_wid:
                         continue
                     canon_wid, w_grp = groups_by_wid[wu]
+                    w_cases = cases_by_wid.get(wu, [])
                     ctx_h = _build_single_wafer_ppt_context(
                         canon_wid,
                         w_grp,
                         w_cases,
                         case_db_map=case_db_map,
+                        df_logs=df_logs,
+                        df_case_db=df_case_db,
+                        tool_dact_windows=tool_dact_windows,
                     )
                     before_h_cnt = len(prs.slides)
                     _draw_wafer_engineering_history_slides(prs, ctx_h, upd_date_str, custom_owner=hist_owner_eff)
@@ -12663,8 +13180,10 @@ def show_wafer_integration_history_ppt_dialog(
         st.error("目前無法讀取雲端母表資料，請稍後再試。")
         return
 
+    df_l_dlg, _ = fetch_route_data_via_csv("wafer_status")
+    df_c_dlg, _ = fetch_route_data_via_csv("case_center")
+
     if ooc_cases_list is None or defect_cases_list is None or case_db_map is None:
-        df_c_dlg, _ = fetch_route_data_via_csv("case_center")
         sc_ooc, sc_def, sc_tmap = _scan_route_and_case_db_for_ppt(df_r_dlg, df_c_dlg)
         if ooc_cases_list is None:
             ooc_cases_list = sc_ooc
@@ -12681,15 +13200,18 @@ def show_wafer_integration_history_ppt_dialog(
     canon_wid_lookup = {}
     shuttle_meta_map = {}
     wid_to_shuttle = {}
+    wid_to_state_cat = {}
     for wid_raw, grp_df in df_r_dlg.groupby(w_col, sort=False):
         ws = str(wid_raw).strip()
         if not ws:
             continue
-        canon_wid_lookup[ws.upper()] = ws
+        wu = ws.upper()
+        canon_wid_lookup[wu] = ws
         sh_s = extract_first_non_empty(grp_df, sh_col) or extract_lot_id_tag(ws) or "未命名Shuttle"
         tm_s = extract_first_non_empty(grp_df, team_col)
         lt_s = extract_lot_id_tag(ws)
         st_cat_w = _classify_wafer_state_cat_fast(grp_df, fco_col)
+        wid_to_state_cat[wu] = st_cat_w
 
         info = shuttle_meta_map.setdefault(
             sh_s,
@@ -12708,7 +13230,7 @@ def show_wafer_integration_history_ppt_dialog(
             info["bank_cnt"] += 1
         elif st_cat_w == "SCRAPPED":
             info["scrap_cnt"] += 1
-        wid_to_shuttle[ws.upper()] = sh_s
+        wid_to_shuttle[wu] = sh_s
 
     if not shuttle_meta_map:
         st.info("目前雲端母表尚無任何晶圓資料可供匯出。")
@@ -12720,29 +13242,42 @@ def show_wafer_integration_history_ppt_dialog(
         shuttle_meta_map.keys(),
         key=lambda sh: min((_wafer_lot_sort_tuple(w) for w in shuttle_meta_map[sh]["wafers"]), default=(999999, 999999, sh)),
     )
+    sh_rank_dlg = {sh: idx for idx, sh in enumerate(sorted_shuttles)}
 
-    # 彙整異常案件晶圓清單 (供『工程履歷』模式使用，預設挑選有 Defect Case 之晶圓)
-    def_wid_set = set()
-    ooc_wid_set = set()
-    open_case_wid_set = set()
-    for c_d in (defect_cases_list or []):
-        wu = str(c_d.get("wafer_id", "")).strip().upper()
-        if wu in canon_wid_lookup:
-            def_wid_set.add(wu)
-            if normalize_case_track_status(c_d.get("Status", "Open")) == "Open":
-                open_case_wid_set.add(wu)
-    for c_o in (ooc_cases_list or []):
-        wu = str(c_o.get("wafer_id", "")).strip().upper()
-        if wu in canon_wid_lookup:
-            ooc_wid_set.add(wu)
-            if normalize_case_track_status(c_o.get("Status", "Open")) == "Open":
-                open_case_wid_set.add(wu)
+    def _shuttle_lot_wafer_sort_key(w_name):
+        wu = str(w_name).strip().upper()
+        return (sh_rank_dlg.get(wid_to_shuttle.get(wu, ""), 9999), _wafer_lot_sort_tuple(w_name))
 
+    # 彙整在製品 (WIP) & 已出貨 (SHIPPED) 及異常案件晶圓清單
+    wip_only_wids = sorted(
+        [canon_wid_lookup[wu] for wu, sc in wid_to_state_cat.items() if sc == "WIP"],
+        key=_shuttle_lot_wafer_sort_key,
+    )
+    shipped_only_wids = sorted(
+        [canon_wid_lookup[wu] for wu, sc in wid_to_state_cat.items() if sc == "SHIPPED"],
+        key=_shuttle_lot_wafer_sort_key,
+    )
+    wip_and_shipped_wids = sorted(
+        [canon_wid_lookup[wu] for wu, sc in wid_to_state_cat.items() if sc in ("WIP", "SHIPPED")],
+        key=_shuttle_lot_wafer_sort_key,
+    )
+
+    def_wid_set = {
+        str(c_d.get("wafer_id", "")).strip().upper()
+        for c_d in (defect_cases_list or [])
+        if str(c_d.get("wafer_id", "")).strip().upper() in canon_wid_lookup
+    }
+    ooc_wid_set = {
+        str(c_o.get("wafer_id", "")).strip().upper()
+        for c_o in (ooc_cases_list or [])
+        if str(c_o.get("wafer_id", "")).strip().upper() in canon_wid_lookup
+    }
     all_case_u_set = def_wid_set | ooc_wid_set
-    case_wids = sorted([canon_wid_lookup[wu] for wu in all_case_u_set], key=_wafer_lot_sort_tuple)
-    def_only_wids = sorted([canon_wid_lookup[wu] for wu in def_wid_set], key=_wafer_lot_sort_tuple)
-    ooc_only_wids = sorted([canon_wid_lookup[wu] for wu in ooc_wid_set], key=_wafer_lot_sort_tuple)
-    open_case_wids = sorted([canon_wid_lookup[wu] for wu in open_case_wid_set], key=_wafer_lot_sort_tuple)
+    case_wids = sorted(
+        [canon_wid_lookup[wu] for wu in all_case_u_set if wid_to_state_cat.get(wu) in ("WIP", "SHIPPED")]
+        or [canon_wid_lookup[wu] for wu in all_case_u_set],
+        key=_shuttle_lot_wafer_sort_key,
+    )
 
     top_intro_box = st.container()
 
@@ -12751,7 +13286,7 @@ def show_wafer_integration_history_ppt_dialog(
         options=[
             "📊 製程整合進度總覽 | 四大模組",
             "📜 工程履歷 | 證據、版本與結案追溯",
-            "📑 兩者皆產生（團隊製程整合總覽 + 異常晶圓工程履歷）",
+            "📑 兩者皆產生（團隊製程整合總覽 + 在製&已出貨工程履歷）",
         ],
         index=0,
         key="cc_wafer_ppt_tpl_radio",
@@ -12770,55 +13305,65 @@ def show_wafer_integration_history_ppt_dialog(
     today_d = datetime.datetime.now(tw_tz_d).date()
 
     # =========================================================================
-    # 模式 A：選到『📜 工程履歷 | 證據、版本與結案追溯』➔ 呈現右圖介面，預設挑選有 Defect Case 的 Wafer，並以 Shuttle/Lot 分節
+    # 模式 A：選到『📜 工程履歷 | 證據、版本與結案追溯』
+    #         ➔ 預設挑選所有【在製品 (WIP) & 已出貨 (SHIPPED)】晶圓，並以 Shuttle/Lot 分章節
     # =========================================================================
     if tpl_mode == "history":
         with top_intro_box:
             st.markdown(
-                "僅抓取具有 **Defect Case** 或 **SPC OOC Case** 之晶圓，**按每片 Wafer 自動獨立分頁 (By Wafer)** 並自動以 **`Shuttle/Lot`** 建立 PowerPoint 分節（不包含一般 SKIP / Hold 等過站資料）。"
+                "依 **`Shuttle/Lot`** 自動建立 PowerPoint 分節，輸出 **在製品 (WIP) & 已出貨 (Shipped)** 晶圓之工程履歷（單片內容超過一頁時自動分頁）：\n"
+                "- **History & Evidence 綜合時間軸**（由上往下依時間先後順序排列）：自動整合 **① 黃光/蝕刻/薄膜後量測**、**② SPC OOC & Defect Issue**、**③ Wafer 到站機台 DACT 紀錄**。"
             )
 
-        if not case_wids:
-            st.info("🎉 目前系統內尚無任何包含 Defect Case 或 SPC OOC Case 的晶圓可供匯出。")
+        avail_hist_pool = wip_and_shipped_wids if wip_and_shipped_wids else sorted(canon_wid_lookup.values(), key=_shuttle_lot_wafer_sort_key)
+        if not avail_hist_pool:
+            st.info("目前系統內尚無任何在製中或已出貨晶圓可供匯出。")
             return
 
         srch_u = str(default_search_wid or "").strip().upper()
-        srch_matched = [w for w in case_wids if srch_u and srch_u in w.upper()]
+        srch_matched = [w for w in avail_hist_pool if srch_u and srch_u in w.upper()]
 
-        scope_opts = []
-        if def_only_wids:
-            scope_opts.append(f"🔍 僅 Defect Case 晶圓 ({len(def_only_wids)} 片)")
-        scope_opts.append(f"⚠️ 全部異常案件晶圓 ({len(case_wids)} 片)")
-        if open_case_wids and len(open_case_wids) < len(case_wids):
-            scope_opts.append(f"🔴 僅含未結案 (Open) 案件晶圓 ({len(open_case_wids)} 片)")
-        if ooc_only_wids:
-            scope_opts.append(f"📉 僅 SPC OOC Case 晶圓 ({len(ooc_only_wids)} 片)")
+        scope_opts = [f"📦 全部在製品 & 已出貨 ({len(wip_and_shipped_wids)} 片)"]
+        if wip_only_wids:
+            scope_opts.append(f"🟢 僅在製品 WIP ({len(wip_only_wids)} 片)")
+        if shipped_only_wids:
+            scope_opts.append(f"🚚 僅已出貨 Shipped ({len(shipped_only_wids)} 片)")
+        if case_wids:
+            scope_opts.append(f"⚠️ 僅含異常案件晶圓 ({len(case_wids)} 片)")
         if srch_matched:
-            scope_opts.append(f"🔎 目前搜尋符合之異常案件晶圓 ({len(srch_matched)} 片)")
+            scope_opts.append(f"🔎 目前搜尋符合晶圓 ({len(srch_matched)} 片)")
 
         picked_scope = st.radio(
-            "2️⃣ 快速篩選異常案件晶圓範圍",
+            "2️⃣ 快速篩選工程履歷晶圓範圍",
             options=scope_opts,
             index=0,
             horizontal=True,
             key="cc_wafer_ppt_scope_radio",
         )
 
-        if picked_scope.startswith("🔍"):
-            default_w_list = def_only_wids
-        elif picked_scope.startswith("🔴"):
-            default_w_list = open_case_wids
-        elif picked_scope.startswith("📉"):
-            default_w_list = ooc_only_wids
+        if picked_scope.startswith("🟢"):
+            default_w_list = wip_only_wids
+        elif picked_scope.startswith("🚚"):
+            default_w_list = shipped_only_wids
+        elif picked_scope.startswith("⚠️"):
+            default_w_list = [w for w in case_wids if w in avail_hist_pool] or case_wids
         elif picked_scope.startswith("🔎"):
             default_w_list = srch_matched
         else:
-            default_w_list = case_wids
+            default_w_list = avail_hist_pool
 
+        def _fmt_hist_wid_opt(w_nm):
+            wu = w_nm.upper()
+            sh_lbl = wid_to_shuttle.get(wu, "")
+            sc_lbl = "在製中" if wid_to_state_cat.get(wu) == "WIP" else ("已出貨" if wid_to_state_cat.get(wu) == "SHIPPED" else "其他")
+            return f"{w_nm} ({sh_lbl}｜{sc_lbl})" if sh_lbl else f"{w_nm} ({sc_lbl})"
+
+        ms_pool = list(dict.fromkeys(avail_hist_pool + default_w_list))
         selected_wids = st.multiselect(
-            "確認欲輸出之異常案件 Wafer ID（可自由增減，簡報將依 Shuttle/Lot 自動分節並每片獨立分頁）：",
-            options=case_wids,
+            "確認欲輸出工程履歷之 Wafer ID（可自由增減，簡報將依 Shuttle/Lot 自動分節，超出一頁自動分頁）：",
+            options=ms_pool,
             default=default_w_list,
+            format_func=_fmt_hist_wid_opt,
             key=f"cc_hist_wafer_ppt_ms_{picked_scope}",
         )
 
@@ -12834,11 +13379,13 @@ def show_wafer_integration_history_ppt_dialog(
             )
 
         if not selected_wids:
-            st.warning("請至少選擇 1 片異常案件 Wafer ID 以產生簡報。")
+            st.warning("請至少選擇 1 片 Wafer ID 以產生工程履歷簡報。")
             return
 
         pptx_out_bytes = generate_wafer_integration_or_history_pptx_bytes(
             df_r_dlg,
+            df_logs=df_l_dlg,
+            df_case_db=df_c_dlg,
             ooc_cases_list=ooc_cases_list,
             defect_cases_list=defect_cases_list,
             case_db_map=case_db_map,
@@ -12850,7 +13397,7 @@ def show_wafer_integration_history_ppt_dialog(
 
         dl_dt_str = picked_upd_date.strftime("%Y%m%d")
         st.download_button(
-            label=f"⬇️ 下載 {file_prefix} ({len(selected_wids)} 片 Wafer 分頁 .pptx)",
+            label=f"⬇️ 下載 {file_prefix} ({len(selected_wids)} 片在製/已出貨 Wafer .pptx)",
             data=pptx_out_bytes,
             file_name=f"{file_prefix}_{dl_dt_str}.pptx",
             mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -12925,13 +13472,12 @@ def show_wafer_integration_history_ppt_dialog(
     hist_owner_for_both = "明道"
     if tpl_mode == "both":
         picked_u_set = {w.upper() for w in selected_wids}
-        def_in_picked = [w for w in def_only_wids if w.upper() in picked_u_set]
-        case_in_picked = [w for w in case_wids if w.upper() in picked_u_set]
-        if case_in_picked:
+        wip_ship_in_picked = [w for w in wip_and_shipped_wids if w.upper() in picked_u_set]
+        if wip_ship_in_picked:
             hist_wids_for_both = st.multiselect(
-                "📜 工程履歷輸出之異常案件 Wafer ID（預設挑選所選團隊內有 Defect Case 之晶圓）：",
-                options=case_in_picked,
-                default=(def_in_picked if def_in_picked else case_in_picked),
+                "📜 工程履歷輸出之在製品 & 已出貨 Wafer ID（依 Shuttle/Lot 分節）：",
+                options=wip_ship_in_picked,
+                default=wip_ship_in_picked,
                 key=f"cc_both_hist_wids_{'_'.join(picked_shuttles)[:40]}",
             )
         c_opt1, c_opt2, c_opt3 = st.columns(3)
@@ -12955,6 +13501,8 @@ def show_wafer_integration_history_ppt_dialog(
 
     pptx_out_bytes = generate_wafer_integration_or_history_pptx_bytes(
         df_r_dlg,
+        df_logs=df_l_dlg,
+        df_case_db=df_c_dlg,
         ooc_cases_list=ooc_cases_list,
         defect_cases_list=defect_cases_list,
         case_db_map=case_db_map,
@@ -18839,6 +19387,7 @@ with all_tabs[6]:
                                     "next_stage_owner": nxt_stage_owner_s,
                                     "defect_desc": def_desc_val,
                                     "closure_meta": c_cr_meta,
+                                    "updated_at": str(saved_abn.get("updated_at", "")).strip(),
                                     "_raw_feedback": c_fb,
                                     "_chart_svg": svg_chart,
                                     "_spc_series_pts": merged_pts,
@@ -18916,6 +19465,7 @@ with all_tabs[6]:
                                         "defect_desc": entry_dd_s,
                                         "defect_img_url": entry_img_str,
                                         "closure_meta": c_cr_meta,
+                                        "updated_at": str(saved_abn.get("updated_at", "")).strip(),
                                         "_raw_feedback": c_fb,
                                     })
 
