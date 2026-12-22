@@ -94,7 +94,7 @@ BASE_TSV15_STEPS = [
     ('47', 'ETC', 'Surface Oxide Dry Etch', 'SE-037', 'SiO2 Etch-TSVET1-SoG', 'Etch Time Record', '東璟', '', '', '', ''),
     ('48', 'ME', 'Surface Oxide AEI', 'TSV OM', 'Check_Surface Oxide_TSVET1', 'Oxide Remain\n(Criteria: < 10nm)', '東璟', '', '0', '10', '-1'),
     ('49', 'ME', 'Wafer Check', 'OM', '', 'Surface Defect Record', '東璟', '', '', '', ''),
-    ('50', 'ETC', 'Bosch Si etch ', 'SE-036', 'SOG_EPD LOW', 'Loop Record', '祐名', '', '125', '135', '115'),
+    ('50', 'ETC', 'Bosch Si etch ', 'SE-036', 'SOG_EPD LOW', 'Loop Record', '祐名', '', '120', '135', '105'),
     ('51', 'ME', 'Si Etch check', 'OM', '', 'Clear/See through', '祐名', '', '', '', ''),
     ('52', 'ETC', 'tsmc Bottom Oxide Etch', 'SE-037', 'SiO2 Etch-TSVET2-SoG', '', '東璟', '', '', '', ''),
     ('53', 'ME', 'Bottom Oxide AEI', 'TSV OM', 'Check_Bottom Oxide_TSVET2', 'Bottom Oxide Remain\n(Criteria: < 10nm)', '東璟', '', '0', '10', '-1'),
@@ -142,12 +142,12 @@ BASE_TSV15_STEPS = [
     ('95', 'LIT', 'Litho. JSR thickness75μm+/-5μm', 'SE-009-01', 'JSR_80um_8inch_126N_No EBR', 'CD Width\n(Criteria: 75±5μm)', '博任/冠臻', 'Q-Time', '', '', ''),
     ('96', 'LIT', 'Litho. Dose:', 'SE-035\nC4 Mask', 'Lot 7-C4 bump-proximity B.B 126N', '', '博任/冠臻', 'Q-Time', '', '', ''),
     ('97', 'LIT', 'Litho. JSR Develop', 'SE-009-02', 'No.29', '', '博任/冠臻', 'Q-Time', '', '', ''),
-    ('98', 'ME', 'Depth Measurement', 'SE-023', '', 'JSR thickness\n75um+/-5um', '博任/冠臻', 'Q-Time', '', '', ''),
+    ('98', 'ME', 'Depth Measurement', 'SE-023', '', 'JSR thickness\n75um+/-5um', '博任/冠臻', 'Q-Time', '75', '80', '70'),
     ('99', 'ETC', 'O2 Descum 2min', 'SE-037', 'O2 Descum-20C-SoG', '', '東璟', 'Q-Time', '', '', ''),
     ('100', 'ECP', 'Cu Stud ECP (Height: 7+/-2μm)', 'SE-047', 'Cu Stud 0.45A 10min', 'Plating Time Record', '淵富', 'Q-Time', '', '', ''),
-    ('101', 'ME', 'Height Measurement', 'SE-023', '', 'Height Record', '淵富', 'Q-Time', '', '', ''),
+    ('101', 'ME', 'Height Measurement', 'SE-023', '', 'Height Record', '淵富', 'Q-Time', '7', '9', '5'),
     ('102', 'ECP', 'Sn ECP (bump height 75+/-5μm)', 'SE-047', 'SnAg 0.15A/130min', 'Plating time record', '淵富', 'Q-Time', '', '', ''),
-    ('103', 'ME', 'Height Measurement', 'SE-023', '', 'Height Record', '淵富', '', '', '', ''),
+    ('103', 'ME', 'Height Measurement', 'SE-023', '', 'Height Record', '淵富', '', '75', '80', '70'),
     ('104', 'LIT', 'JSR remove', 'SE-014', 'JSR Remover (30min)', '', '博任/冠臻', '', '', '', ''),
     ('105', 'ME', 'Wafer Check', 'OM', '', 'Residue Check', '博任/冠臻', '', '', '', ''),
     ('106', 'ETC', 'O2 Descum', 'SE-037', 'O2 Descum-20C-SoG', 'Descum Time', '東璟', '', '', '', ''),
@@ -163,6 +163,18 @@ BASE_TSV15_STEPS = [
     ('116', 'Package', 'Dicing ', 'SE-038', '', '', '來福', '', '', '', ''),
 ]
 
+BUILTIN_STEP_SPC_SPECS = {
+    "38": ("BSTSV_CVD1", "12000", "16000", "8000"),
+    "45": ("BSTSV_TSVCD", "40", "44", "36"),
+    "46": ("BSTSV_TSVTHK", "6", "6.5", "5.5"),
+    "50": ("BSTSV_DRIE", "120", "135", "105"),
+    "59": ("BSTSV_CVD2", "22000", "26000", "18000"),
+    "63": ("BSTSV_ET3AEI", "13000", "16000", "10000"),
+    "98": ("BSTSV_JSRTHK", "75", "80", "70"),
+    "101": ("BSTSV_CUSTUD", "7", "9", "5"),
+    "103": ("BSTSV_SNBUMP", "75", "80", "70"),
+}
+
 def load_builtin_template_df(tpl_key):
     skip_steps = set() if tpl_key == "with_fs" else {str(i) for i in range(4, 19)}
     rows = []
@@ -170,6 +182,9 @@ def load_builtin_template_df(tpl_key):
         if stp in skip_steps:
             continue
         st_owner = "東璟" if (tpl_key != "with_fs" and stp == "1") else owner
+        spc_grp = ""
+        if stp in BUILTIN_STEP_SPC_SPECS:
+            spc_grp, tgt, ucl, lcl = BUILTIN_STEP_SPC_SPECS[stp]
         rows.append({
             "Wafer ID": "",
             "Step": stp,
@@ -187,6 +202,7 @@ def load_builtin_template_df(tpl_key):
             "Hold Note": "",
             "SPC data": "",
             "Result": "",
+            "SPC Group": spc_grp,
             "Target": tgt,
             "UCL": ucl,
             "LCL": lcl,
@@ -15794,7 +15810,17 @@ def _renumber_upload_route_df(df_in, auto_renumber=True):
     return df
 
 def render_inline_upload_route_editor(base_df):
-    """直接在 Upload New Wafer 頁面渲染左圖風格之拖曳排序、插入/複製/刪除與一鍵上傳互動表格"""
+    """直接在 Upload New Wafer 頁面渲染左圖風格之拖曳排序、插入/複製/刪除與一鍵上傳互動表格（支援修改 SPC Group / Target / UCL / LCL）"""
+    base_df = base_df.copy()
+    if not any(str(c).strip().lower() in ("spc group", "spc_group") for c in base_df.columns):
+        if "Target" in base_df.columns:
+            t_pos = list(base_df.columns).index("Target")
+            base_df.insert(t_pos, "SPC Group", "")
+        else:
+            base_df["SPC Group"] = ""
+    for req_spec_c in ("Target", "UCL", "LCL"):
+        if not any(str(c).strip().lower() == req_spec_c.lower() for c in base_df.columns):
+            base_df[req_spec_c] = ""
     cols_all = list(base_df.columns)
     records_json = json.dumps(base_df.fillna("").to_dict(orient="records"), ensure_ascii=False)
     cols_json = json.dumps(cols_all, ensure_ascii=False)
@@ -15934,7 +15960,7 @@ def render_inline_upload_route_editor(base_df):
                 </label>
                 <label style="font-size:12.5px; display:flex; align-items:center; gap:4px; margin-left:6px; cursor:pointer; color:#495057;">
                     <input type="checkbox" id="show_extra_chk" onchange="toggleExtraCols()">
-                    顯示進階欄位 (Shuttle / 團隊 / Target / UCL / LCL / Tech.)
+                    顯示進階欄位 (Shuttle / 團隊 / SPC Group / Target / UCL / LCL / Tech.)
                 </label>
             </div>
             <div id="row_cnt_lbl" style="font-size:13px; color:#495057; font-weight:bold;"></div>
@@ -15967,6 +15993,7 @@ def render_inline_upload_route_editor(base_df):
                         <th class="extra-col" style="width:105px;">Shuttle</th>
                         <th class="extra-col" style="width:105px;">團隊</th>
                         <th class="extra-col" style="width:110px;">Product Type</th>
+                        <th class="extra-col" style="width:138px;">SPC Group</th>
                         <th class="extra-col" style="width:68px;">Target</th>
                         <th class="extra-col" style="width:62px;">UCL</th>
                         <th class="extra-col" style="width:62px;">LCL</th>
@@ -16010,6 +16037,7 @@ def render_inline_upload_route_editor(base_df):
     const COL_SH = findCol(['shuttle name', 'shuttle'], 'Shuttle Name');
     const COL_CU = findCol(['customer', '團隊'], 'Customer');
     const COL_PT = findCol(['product type'], 'Product Type');
+    const COL_SPCG = findCol(['spc group', 'spc_group'], 'SPC Group');
     const COL_TGT = findCol(['target'], 'Target');
     const COL_UCL = findCol(['ucl'], 'UCL');
     const COL_LCL = findCol(['lcl'], 'LCL');
@@ -16110,6 +16138,7 @@ def render_inline_upload_route_editor(base_df):
                 <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_SH])}}" oninput="rowsData[${{idx}}][COL_SH]=this.value"></td>
                 <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_CU])}}" oninput="rowsData[${{idx}}][COL_CU]=this.value"></td>
                 <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_PT])}}" oninput="rowsData[${{idx}}][COL_PT]=this.value"></td>
+                <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_SPCG])}}" placeholder="SPC Group..." oninput="rowsData[${{idx}}][COL_SPCG]=this.value"></td>
                 <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_TGT])}}" oninput="rowsData[${{idx}}][COL_TGT]=this.value"></td>
                 <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_UCL])}}" oninput="rowsData[${{idx}}][COL_UCL]=this.value"></td>
                 <td class="extra-col"><input class="cell-in" value="${{escAttr(r[COL_LCL])}}" oninput="rowsData[${{idx}}][COL_LCL]=this.value"></td>
@@ -17309,6 +17338,11 @@ with all_tabs[2]:
                     if upload_fco_col not in df_upload.columns:
                         df_upload["Check out Time"] = ""
                         upload_fco_col = "Check out Time"
+                    if not any(str(c).strip().lower() in ("spc group", "spc_group") for c in df_upload.columns):
+                        if "Target" in df_upload.columns:
+                            df_upload.insert(list(df_upload.columns).index("Target"), "SPC Group", "")
+                        else:
+                            df_upload["SPC Group"] = ""
 
                     if upload_wafer_col in df_upload.columns:
                         has_non_empty_wid = any(str(x).strip() != "" for x in df_upload[upload_wafer_col])
