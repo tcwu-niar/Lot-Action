@@ -11703,20 +11703,13 @@ def _build_single_wafer_ppt_context(
 ):
     """
     彙整單片 Wafer 之『工程履歷 | 證據、版本與結案追溯』上下文資料：
-    1. History & Evidence 以上部分（標題、副標題、4 個流程方塊 Lot/Wafer -> Issue/EQP/Risk -> Action -> Evidence/Closure）維持原表示方式與抓資料邏輯不變。
-    2. History & Evidence 綜合時間軸（由上往下依時間先後順序排列，一頁放不完自動分頁）：
-       (A) 黃光 / 蝕刻 / 薄膜後量測：
-           - 關聯 ID：`Step{step} Measurement`
-           - 事件 / 原值 → 新值：`{模組}/{Pass or Fail}`（如 `黃光/Pass`、`蝕刻/Fail`）
-           - 證據 ID / 版本 / 原始資料連結：`{量測值} | {量測Item & Criteria}`；若有 SPC OOC 則一併寫出 `Issue ID`
-       (B) 該 Wafer 發生過的 SPC OOC issue & Defect issue：
-           - 關聯 ID：`{Issue ID}` & `{對應 Action ID}`
-           - 事件 / 原值 → 新值：`{模組} | {發生日} --> {結案日}`（未結案顯示 `Open`）
-           - 證據 ID / 版本 / 原始資料連結：`{EVD ID} | {檔案連結}`
-       (C) Wafer 到站時機台是否 DACT：
-           - 關聯 ID：`{停機ID}`（如 `DACT-ET-01`）
-           - 事件 / 原值 → 新值：`{模組} | {發生日} --> {結案日}`（未復機顯示 `停機中`）
-           - 證據 ID / 版本 / 原始資料連結：`復機驗證檔`（若無則留空）
+    1. History & Evidence 以上部分（標題、副標題、4 個流程方塊）維持原表示方式與抓資料邏輯不變。
+    2. History & Evidence 僅精選列出以下 4 類關鍵事件，並由上往下依時間先後順序排列：
+       (1) 進入下一 Section 前之最後一個 Wafer check 站點
+       (2) 有 SPC Group 且有量測 Data 之站點（包含製程站內建量測如 Step 50 DRIE 與 ME 量測站）
+       (3) 有 Issue 發生之站點（Defect / SPC OOC / EQP ALM 機台到站 DACT）
+       (4) Rework 重工紀錄回報（從 wafer_status 歷史動作與母表 Rework次數 擷取）
+    3. 數據與量測項目 & Criteria 分兩行呈現；紀錄之 Owner 統一標示為該站點的 Stage Owner（`{模組} Owner: {Stage Owner}`）。
     """
     step_col = next((c for c in w_grp.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
     mod_col = next((c for c in w_grp.columns if "module" in str(c).lower()), "Module")
@@ -11733,6 +11726,7 @@ def _build_single_wafer_ppt_context(
     lcl_col = next((c for c in w_grp.columns if str(c).strip().lower() == "lcl"), None)
     spc_r_col = next((c for c in w_grp.columns if str(c).strip().lower() in ("spc result", "spc_result")), None)
     dd_col = find_defect_desc_col(w_grp.columns)
+    rw_col = find_rework_col(w_grp.columns)
     tech_col = find_tech_col(w_grp.columns)
 
     w_grp = w_grp.reset_index(drop=True)
@@ -11766,19 +11760,35 @@ def _build_single_wafer_ppt_context(
                 wip_idx = idx_r
                 break
 
-    # 從 wafer_status 建立各站點歷史最早進/過站時間與最新時間查表（供回推到站時間與量測時間）
+    # 從 wafer_status 擷取各站點歷史時間與 Rework 事件清單
     step_log_times = {}
+    rework_log_events = []
     if df_logs is not None and not df_logs.empty:
         lw_cols = [c for c in df_logs.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
         ls_col = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+        la_col = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
         lt_col = next((c for c in df_logs.columns if "check out" in str(c).lower() or "time" in str(c).lower() or "時間" in str(c)), "Check out Time")
-        if lw_cols and ls_col in df_logs.columns and lt_col in df_logs.columns:
+        lr_col = find_log_record_col(df_logs.columns)
+        lrw_col = find_rework_col(df_logs.columns)
+        if lw_cols and ls_col in df_logs.columns:
             sub_l = df_logs[df_logs[lw_cols[0]].astype(str).str.strip().str.upper() == str(wid_s).strip().upper()]
             for _, lr in sub_l.iterrows():
                 sc_l = clean_step(lr.get(ls_col, ""))
-                dt_l = _ppt_parse_dt(lr.get(lt_col, ""))
+                raw_t_l = str(lr.get(lt_col, "")).strip() if lt_col in sub_l.columns else ""
+                dt_l = _ppt_parse_dt(raw_t_l)
                 if sc_l and dt_l is not None:
                     step_log_times.setdefault(sc_l, []).append(dt_l)
+                act_l = str(lr.get(la_col, "")).strip().upper() if la_col in sub_l.columns else ""
+                if act_l == "REWORK":
+                    rec_l = strip_tool_log_tags_for_plain_table(str(lr.get(lr_col, "")).strip()) if lr_col in sub_l.columns else ""
+                    cnt_l = parse_rework_int(lr.get(lrw_col, "")) if (lrw_col and lrw_col in sub_l.columns) else 0
+                    rework_log_events.append({
+                        "step": sc_l,
+                        "dt": dt_l,
+                        "raw_time": raw_t_l,
+                        "record": rec_l,
+                        "rw_cnt": cnt_l,
+                    })
             for sc_k in step_log_times:
                 step_log_times[sc_k].sort()
 
@@ -11798,9 +11808,8 @@ def _build_single_wafer_ppt_context(
         tool_dact_windows = _parse_tool_dact_windows_from_case_df(df_case_db, case_db_map=case_db_map)
 
     step_lookup_by_clean = {}
-    tool_owner_hint_map = {}
     non_skip_rows_meta = []
-    last_major_code = ""  # 尚未經過任何非 ME 製程站點前維持空字串，避免進貨檢驗 Step 1 誤歸入黃光後量測
+    last_major_code = ""
 
     for idx_r, r in w_grp.iterrows():
         st_s = clean_step(r.get(step_col, "")) or str(idx_r + 1)
@@ -11810,28 +11819,31 @@ def _build_single_wafer_ppt_context(
         raw_t = str(r.get(tool_col, "")).strip()
         canon_t = _match_route_tool_to_canonical(raw_t)
         own_s = str(r.get(own_col, "")).strip()
-        if canon_t and own_s and canon_t.upper() not in tool_owner_hint_map:
-            tool_owner_hint_map[canon_t.upper()] = own_s
 
         is_me_flag = is_me_measurement_step(raw_m, canon_t)
         if not is_me_flag:
-            if fco_u != "SKIP":
-                mc = map_module_to_issue_code(raw_m)
-                if mc in MAJOR_CODE_TO_ZH:
-                    last_major_code = mc
-            eff_major = last_major_code or map_module_to_issue_code(raw_m)
+            mc_own = map_module_to_issue_code(raw_m)
+            if fco_u != "SKIP" and mc_own in MAJOR_CODE_TO_ZH:
+                last_major_code = mc_own
+            eff_major = mc_own if mc_own in MAJOR_CODE_TO_ZH else (last_major_code or "LI")
+            after_proc_m = eff_major
         else:
-            eff_major = last_major_code
+            eff_major = last_major_code or "LI"
+            after_proc_m = last_major_code
+
+        desc_clean = re.sub(r"\s+", " ", str(r.get(desc_col, "")).strip())
+        is_wc_flag = ("wafer check" in desc_clean.lower())
 
         sr_meta = {
             "idx": idx_r,
             "step": st_s,
-            "major_code": eff_major or "LI",
-            "after_proc_major": last_major_code,  # 緊接在哪一個大模組製程後面 ('LI' / 'ET' / 'TF' / 'PK' / '')
+            "major_code": eff_major,
+            "after_proc_major": after_proc_m,
             "raw_mod": raw_m,
             "is_me": is_me_flag,
+            "is_wafer_check": is_wc_flag,
             "section": _ppt_get_section_name(st_s, is_15_eff),
-            "desc": re.sub(r"\s+", " ", str(r.get(desc_col, "")).strip()),
+            "desc": desc_clean,
             "tool": canon_t or re.sub(r"\s+", " ", raw_t),
             "canon_tool": canon_t,
             "cp": re.sub(r"\s+", " ", str(r.get(cp_col, "")).strip()),
@@ -11846,12 +11858,36 @@ def _build_single_wafer_ppt_context(
             "lcl": str(r.get(lcl_col, "") if lcl_col else "").strip(),
             "spc_result_raw": str(r.get(spc_r_col, "") if spc_r_col else "").strip(),
             "defect_desc": str(r.get(dd_col, "") if dd_col else "").strip(),
+            "rework_cnt": parse_rework_int(r.get(rw_col, "")) if rw_col else 0,
         }
         step_lookup_by_clean[st_s] = sr_meta
         if fco_u != "SKIP" or idx_r == wip_idx:
             non_skip_rows_meta.append(sr_meta)
 
-    # 1. 上方 4 個流程方塊（嚴格保持與舊版 100% 相同的表示方式與抓資料邏輯）
+    def _format_stage_owner_line(mod_zh_str, stage_owner_val, fallback_owner=""):
+        eff_own = str(stage_owner_val or "").strip() or str(fallback_owner or "").strip()
+        if eff_own:
+            return f"{mod_zh_str} Owner: {eff_own}" if mod_zh_str else f"Stage Owner: {eff_own}"
+        return f"{mod_zh_str} Owner" if mod_zh_str else "Stage Owner"
+
+    # 找出「進入下一 Section 前之最後一個 Wafer Check」站點集合
+    # （對每一個後面還有下一個 Section 的區間，取該區間內最後一個非 SKIP 的 Wafer Check 站點）
+    boundary_wafer_check_steps = set()
+    sec_runs = []
+    for sr in non_skip_rows_meta:
+        if not sec_runs or sec_runs[-1][0] != sr["section"]:
+            sec_runs.append((sr["section"], [sr]))
+        else:
+            sec_runs[-1][1].append(sr)
+    for run_i, (sec_nm, sr_list_sec) in enumerate(sec_runs):
+        has_next_section = (run_i < len(sec_runs) - 1)
+        if not has_next_section:
+            continue
+        wc_in_sec = [s for s in sr_list_sec if s["is_wafer_check"]]
+        if wc_in_sec:
+            boundary_wafer_check_steps.add(wc_in_sec[-1]["step"])
+
+    # 1. 上方 4 個流程方塊（保持原表示方式與抓資料邏輯不變）
     open_cases_all = [c for c in (wafer_cases or []) if normalize_case_track_status(c.get("Status", "Open")) == "Open"]
     closed_cases_all = [c for c in (wafer_cases or []) if normalize_case_track_status(c.get("Status", "Open")) == "Close"]
     iss_ids = [c["issue_id"] for c in (wafer_cases or [])]
@@ -11863,25 +11899,28 @@ def _build_single_wafer_ppt_context(
     history_events = []
 
     # =====================================================================
-    # 2. 抓取【黃光 / 蝕刻 / 薄膜後量測】站點 (after_proc_major in ('LI', 'ET', 'TF'))
-    #    - 關聯 ID: `Step{step} Measurement`
-    #    - 事件 / 原值 → 新值: `{模組}/{Pass or Fail}`
-    #    - 證據 ID / 版本 / 原始資料連結: `{量測值} | {量測Item & Criteria}`，若有 SPC OOC 則寫 `issue ID`
+    # 2A. 量測與過關檢驗列 — 僅列出符合以下任一條件之站點：
+    #     (1) 進入下一 Section 前之 Wafer check (`st_s in boundary_wafer_check_steps`)
+    #     (2) 有 SPC Group 且有量測 Data (`bool(sr["spc_group"]) and bool(sr["spc_data"])`)
+    #     (3) 該量測/檢驗站點有 Issue 發生 (`ooc_hit` 或 `def_hits`)
+    #     且將【數據】與【量測項目 & Criteria】明確分成上下兩行；紀錄 Owner 標示為該站 Stage Owner。
     # =====================================================================
     for pos_m, sr in enumerate(non_skip_rows_meta):
-        if not sr["is_me"]:
-            continue
-        if sr["after_proc_major"] not in ("LI", "ET", "TF"):
-            continue
-
         st_s = sr["step"]
         ooc_hit = ooc_case_by_step.get(st_s)
         def_hits = def_cases_by_step.get(st_s, [])
 
+        is_pre_next_sec_wc = (st_s in boundary_wafer_check_steps)
+        is_spc_with_data = bool(sr["spc_group"]) and bool(sr["spc_data"])
+        has_station_issue = bool(ooc_hit or def_hits)
+
+        if not (is_pre_next_sec_wc or is_spc_with_data or has_station_issue):
+            continue
+
+        # 若是進入下一 Section 前的 Wafer Check，需已實際過站或已有檢驗結果才列出（避免未來尚未走到的空白站預先出現）
         has_checked_out = (sr["idx"] < wip_idx) or (sr["fco_dt"] is not None)
-        has_meas_input = bool(sr["spc_data"] or sr["spc_result_raw"] or ooc_hit or def_hits)
+        has_meas_input = bool(sr["spc_data"] or sr["spc_result_raw"] or has_station_issue)
         if not (has_checked_out or has_meas_input):
-            # 尚未走到也尚未填寫任何量測數據之未來站點不列入歷史紀錄
             continue
 
         auto_spc_ev = evaluate_spc_result_value(
@@ -11895,10 +11934,10 @@ def _build_single_wafer_ppt_context(
         else:
             pf_label = "Pass"
 
-        mc_me = sr["after_proc_major"]
-        m_zh_me = MAJOR_CODE_TO_ZH.get(mc_me, mc_me)
+        mc_me = sr["after_proc_major"] or sr["major_code"] or "LI"
+        m_zh_me = MAJOR_CODE_TO_ZH.get(mc_me, sr["raw_mod"] or mc_me)
 
-        # 組裝量測值
+        # 第 1 行：量測數據（若有 SPC OOC 則一併標註對應 Issue ID）
         if sr["spc_data"]:
             meas_val_disp = sr["spc_data"]
         elif pf_label == "Fail" and def_hits:
@@ -11908,7 +11947,13 @@ def _build_single_wafer_ppt_context(
         else:
             meas_val_disp = pf_label
 
-        # 組裝量測 Item & Criteria
+        line1_data_str = (
+            f"{meas_val_disp} | {ooc_hit['issue_id']}"
+            if (ooc_hit and ooc_hit.get("issue_id"))
+            else meas_val_disp
+        )
+
+        # 第 2 行：量測項目 & Criteria（與上方數據明確分行）
         item_parts = []
         if sr["desc"]:
             item_parts.append(sr["desc"])
@@ -11923,11 +11968,7 @@ def _build_single_wafer_ppt_context(
                 spec_segs.append(f"Spec:{sr['lcl']}~{sr['ucl']}")
             if spec_segs:
                 item_parts.append(f"({', '.join(spec_segs)})")
-        item_crit_disp = " ".join(item_parts).strip() or "Measurement"
-
-        evd_col_txt = f"{meas_val_disp} | {item_crit_disp}"
-        if ooc_hit and ooc_hit.get("issue_id"):
-            evd_col_txt = f"{evd_col_txt} | {ooc_hit['issue_id']}"
+        line2_item_crit_str = " ".join(item_parts).strip() or "Measurement"
 
         me_dt = sr["fco_dt"]
         if me_dt is None and st_s in step_log_times:
@@ -11938,9 +11979,7 @@ def _build_single_wafer_ppt_context(
                     me_dt = non_skip_rows_meta[back_k]["fco_dt"]
                     break
 
-        fixed_own = FIXED_MAJOR_MOD_OWNER_MAP.get(mc_me, "")
-        rec_owner = sr["owner"] or fixed_own or lot_owner
-        owner_ln = f"{m_zh_me} Owner: {rec_owner}" if rec_owner else f"{m_zh_me} Owner"
+        owner_ln = _format_stage_owner_line(m_zh_me, sr["owner"], fallback_owner=lot_owner)
         appr_ln = "[量測 Pass]" if pf_label == "Pass" else "[量測異常]"
 
         history_events.append({
@@ -11952,18 +11991,21 @@ def _build_single_wafer_ppt_context(
             "col_id": f"Step{st_s} Measurement",
             "col_event": f"{m_zh_me}/{pf_label}",
             "is_fail_event": (pf_label == "Fail"),
-            "evd_mode": "single",
-            "evd_text": evd_col_txt,
+            "evd_mode": "two_line",
+            "evd_line1": line1_data_str,
+            "evd_line2": line2_item_crit_str,
+            "evd_url": "",
             "evd_is_muted": False,
             "owner_line": owner_ln,
             "appr_line": appr_ln,
         })
 
     # =====================================================================
-    # 3. 抓取該 Wafer 發生過的【SPC OOC issue & Defect issue】
-    #    - 關聯 ID: `issue ID & 對應 action ID`
-    #    - 事件 / 原值 → 新值: `模組 | 發生日 --> 結案日`
-    #    - 證據 ID / 版本 / 原始資料連結: `EVD ID | 檔案連結`
+    # 2B. 有 Issue 發生站點 — 【SPC OOC Issue & Defect Issue】
+    #     - 關聯 ID: `issue ID & 對應 action ID`
+    #     - 事件 / 原值 → 新值: `模組 | 發生日 --> 結案日`
+    #     - 證據 ID / 版本 / 原始資料連結: 第 1 行 `EVD ID`，第 2 行 `檔案連結`
+    #     - 記錄 / 核准: 統一標示該站點之 Stage Owner
     # =====================================================================
     for c_it in (wafer_cases or []):
         c_iss = str(c_it.get("issue_id", "")).strip()
@@ -12008,24 +12050,25 @@ def _build_single_wafer_ppt_context(
                 link_disp = cr_url_link
             else:
                 link_disp = str(cr_meta.get("name") or "已上傳結案報告").strip()
-            evd_mode_c = "prefix_link"
-            evd_prefix_c = f"{c_evd} | "
-            evd_link_txt_c = link_disp
+            evd_mode_c = "two_line"
+            evd_l1_c = c_evd
+            evd_l2_c = link_disp
         else:
             evd_mode_c = "single"
-            evd_prefix_c = ""
-            evd_link_txt_c = f"{c_evd} | 尚無檔案連結"
+            evd_l1_c = ""
+            evd_l2_c = f"{c_evd} | 尚無檔案連結"
 
-        fixed_mod_owner = FIXED_MAJOR_MOD_OWNER_MAP.get(mc_c, "")
-        p_st_clean = clean_step(c_it.get("proc_step") or c_it.get("step") or "")
-        p_sr = step_lookup_by_clean.get(p_st_clean)
-        proc_mod_owner = (
-            fixed_mod_owner
-            or (p_sr["owner"] if (p_sr and p_sr.get("owner")) else "")
-            or str(c_it.get("detect_owner", "")).strip()
+        det_st_clean = clean_step(c_it.get("step") or "")
+        prc_st_clean = clean_step(c_it.get("proc_step") or "")
+        det_sr = step_lookup_by_clean.get(det_st_clean)
+        prc_sr = step_lookup_by_clean.get(prc_st_clean)
+        stage_owner_c = (
+            str(c_it.get("detect_owner", "")).strip()
+            or (det_sr["owner"] if (det_sr and det_sr.get("owner")) else "")
+            or (prc_sr["owner"] if (prc_sr and prc_sr.get("owner")) else "")
             or lot_owner
         )
-        owner_line_s = f"{m_zh_c} Owner: {proc_mod_owner}" if proc_mod_owner else f"{m_zh_c} Owner"
+        owner_line_s = _format_stage_owner_line(m_zh_c, stage_owner_c, fallback_owner=lot_owner)
         app_line2 = "[已結案核准]" if c_st == "Close" else "[Open 立案追蹤中]"
 
         history_events.append({
@@ -12042,8 +12085,9 @@ def _build_single_wafer_ppt_context(
             "col_event": event_issue_txt,
             "is_fail_event": (c_st != "Close"),
             "evd_mode": evd_mode_c,
-            "evd_prefix": evd_prefix_c,
-            "evd_text": evd_link_txt_c,
+            "evd_line1": evd_l1_c,
+            "evd_line2": evd_l2_c,
+            "evd_text": evd_l2_c,
             "evd_url": cr_url_link,
             "evd_is_muted": (not has_cr),
             "owner_line": owner_line_s,
@@ -12051,10 +12095,11 @@ def _build_single_wafer_ppt_context(
         })
 
     # =====================================================================
-    # 4. 抓取【Wafer 到站時機台是否 DACT】
-    #    - 關聯 ID: `停機ID`（如 `DACT-ET-01`）
-    #    - 事件 / 原值 → 新值: `模組 | 發生日 --> 結案日`
-    #    - 證據 ID / 版本 / 原始資料連結: `復機驗證檔`（若沒有則留空）
+    # 2C. 有 Issue 發生站點 — 【EQP ALM / Wafer 到站時機台 DACT】
+    #     - 關聯 ID: `停機ID`（如 `DACT-ET-01`）
+    #     - 事件 / 原值 → 新值: `模組 | 發生日 --> 結案日`
+    #     - 證據 ID / 版本 / 原始資料連結: `復機驗證檔`（若無則留空）
+    #     - 記錄 / 核准: 該到站製程站點之 Stage Owner
     # =====================================================================
     dact_mod_seq = {}
     recorded_dact_sigs = set()
@@ -12065,7 +12110,6 @@ def _build_single_wafer_ppt_context(
         if sr["is_me"] or sr["idx"] > wip_idx:
             continue
         if sr["idx"] == wip_idx and sr["fco_u"] in ("BANK", "SCRP"):
-            # Bank 未開工或已報廢不計入當站到站遇機台停機
             continue
         phys_tid_u = map_case_db_key_to_physical_tid(sr["canon_tool"] or sr["tool"]).upper()
         if not phys_tid_u or phys_tid_u in ME_TOOLS_UPPER_SET:
@@ -12074,7 +12118,6 @@ def _build_single_wafer_ppt_context(
         if not cand_wins:
             continue
 
-        # 推算該片 Wafer 到達此站的時間區間 [arr_dt, dep_dt]
         prev_co_dt = None
         for back_k in range(pos_d - 1, -1, -1):
             if non_skip_rows_meta[back_k]["fco_dt"] is not None:
@@ -12130,13 +12173,8 @@ def _build_single_wafer_ppt_context(
         rec_file_txt = str(matched_win.get("recovery_text", "")).strip()
         rec_file_url = str(matched_win.get("recovery_url", "")).strip()
 
-        t_own_d = (
-            sr["owner"]
-            or matched_win.get("owner")
-            or FIXED_MAJOR_MOD_OWNER_MAP.get(mc_d, "")
-            or lot_owner
-        )
-        owner_ln_d = f"{m_zh_d} Owner: {t_own_d}" if t_own_d else f"{m_zh_d} Owner"
+        t_own_d = sr["owner"] or matched_win.get("owner") or lot_owner
+        owner_ln_d = _format_stage_owner_line(m_zh_d, t_own_d, fallback_owner=lot_owner)
         appr_ln_d = "[停機處理中]" if matched_win.get("is_open") else "[已復機核准]"
 
         history_events.append({
@@ -12150,12 +12188,115 @@ def _build_single_wafer_ppt_context(
             "is_fail_event": bool(matched_win.get("is_open")),
             "evd_mode": ("prefix_link" if rec_file_url else "single"),
             "evd_prefix": "",
-            "evd_text": rec_file_txt,  # 若沒有復機驗證檔則為空字串 "" (留空)
+            "evd_text": rec_file_txt,
             "evd_url": rec_file_url,
             "evd_is_muted": False,
             "owner_line": owner_ln_d,
             "appr_line": appr_ln_d,
         })
+
+    # =====================================================================
+    # 2D. 【Rework 重工回報】
+    #     - 優先從 wafer_status 歷史紀錄擷取每一筆 `Action == 'Rework'` 事件
+    #     - 若母表站點填有 `Rework次數 > 0` 但 wafer_status 無對應紀錄（例如事後於 Edit Data 補登），亦自動補列回報
+    #     - 記錄 / 核准: 該觸發/重工站點之 Stage Owner
+    # =====================================================================
+    covered_rw_steps = set()
+    for rw_idx, rw_ev in enumerate(rework_log_events, start=1):
+        st_from = rw_ev["step"] or ""
+        rec_raw = rw_ev["record"] or ""
+        rw_num = rw_ev["rw_cnt"]
+        if rw_num <= 0:
+            m_rn = re.search(r"Rework\s*#(\d+)", rec_raw, flags=re.IGNORECASE)
+            rw_num = int(m_rn.group(1)) if m_rn else rw_idx
+
+        m_tgt = re.search(r"Step\s*([0-9]+(?:\.[0-9]+)?)\s*(?:➔|->|-->)\s*Step\s*([0-9]+(?:\.[0-9]+)?)", rec_raw, flags=re.IGNORECASE)
+        if m_tgt:
+            st_a = clean_step(m_tgt.group(1)) or st_from
+            st_b = clean_step(m_tgt.group(2))
+            jump_desc = f"Step{st_a} --> Step{st_b}"
+            covered_rw_steps.update({st_a, st_b})
+        else:
+            st_a = st_from
+            st_b = st_from
+            jump_desc = f"Step{st_a} 本站重工" if st_a else "Rework"
+            if st_a:
+                covered_rw_steps.add(st_a)
+
+        # 剝除開頭的 `[Rework #1 | Step X ➔ Step Y]` 標籤以取出乾淨的重工原因
+        clean_reason = re.sub(r"^\s*\[Rework[^\]]*\]\s*", "", rec_raw, flags=re.IGNORECASE).strip()
+
+        sr_from = step_lookup_by_clean.get(st_a) or step_lookup_by_clean.get(st_b)
+        mc_rw = (sr_from["after_proc_major"] or sr_from["major_code"]) if sr_from else "LI"
+        m_zh_rw = MAJOR_CODE_TO_ZH.get(mc_rw, (sr_from["raw_mod"] if sr_from else mc_rw))
+        own_rw = (sr_from["owner"] if sr_from else "") or lot_owner
+        owner_ln_rw = _format_stage_owner_line(m_zh_rw, own_rw, fallback_owner=lot_owner)
+
+        sr_tgt = step_lookup_by_clean.get(st_b) if st_b else sr_from
+        is_rw_done = bool(sr_tgt and (sr_tgt["idx"] < wip_idx or sr_tgt["fco_dt"] is not None))
+        appr_ln_rw = f"[Rework #{rw_num} 已完成]" if is_rw_done else f"[Rework #{rw_num} 執行中]"
+
+        evd_l1_rw = f"Rework #{rw_num}" + (f" | {clean_reason}" if clean_reason else "")
+        evd_l2_rw = f"{sr_tgt['desc']} ({sr_tgt['tool']})".strip() if (sr_tgt and sr_tgt.get("desc")) else ""
+
+        history_events.append({
+            "kind": "REWORK",
+            "type_order": 3,
+            "sort_ts": (rw_ev["dt"].timestamp() if rw_ev["dt"] is not None else 0.0),
+            "step_num": _ppt_step_to_int(st_a or "1"),
+            "col_time": _fmt_hist_datetime_col(rw_ev["dt"], raw_fallback=rw_ev["raw_time"]),
+            "col_id": f"Step{st_a} Rework" if st_a else f"Rework #{rw_num}",
+            "col_event": f"{m_zh_rw} | {jump_desc}",
+            "is_fail_event": (not is_rw_done),
+            "evd_mode": ("two_line" if evd_l2_rw else "single"),
+            "evd_line1": evd_l1_rw,
+            "evd_line2": evd_l2_rw,
+            "evd_text": evd_l1_rw,
+            "evd_url": "",
+            "evd_is_muted": False,
+            "owner_line": owner_ln_rw,
+            "appr_line": appr_ln_rw,
+        })
+
+    # 若母表有站點填了 Rework次數 > 0，但 wafer_status 完全無 Rework log，自動合併連續重工區間進行回報
+    if not rework_log_events:
+        manual_rw_runs = []
+        for sr in non_skip_rows_meta:
+            if sr["rework_cnt"] > 0 and sr["step"] not in covered_rw_steps:
+                if manual_rw_runs and (sr["idx"] - manual_rw_runs[-1][-1]["idx"] <= 1) and (sr["rework_cnt"] == manual_rw_runs[-1][-1]["rework_cnt"]):
+                    manual_rw_runs[-1].append(sr)
+                else:
+                    manual_rw_runs.append([sr])
+        for m_run in manual_rw_runs:
+            sr_first, sr_last = m_run[0], m_run[-1]
+            rw_c_val = sr_last["rework_cnt"]
+            mc_mrw = sr_last["after_proc_major"] or sr_last["major_code"] or "LI"
+            m_zh_mrw = MAJOR_CODE_TO_ZH.get(mc_mrw, sr_last["raw_mod"] or mc_mrw)
+            jump_mrw = (
+                f"Step{sr_last['step']} --> Step{sr_first['step']}"
+                if sr_first["step"] != sr_last["step"]
+                else f"Step{sr_last['step']} 本站重工"
+            )
+            dt_mrw = sr_last["fco_dt"] or sr_first["fco_dt"]
+            is_mrw_done = (sr_last["idx"] < wip_idx) or (sr_last["fco_dt"] is not None)
+            history_events.append({
+                "kind": "REWORK",
+                "type_order": 3,
+                "sort_ts": (dt_mrw.timestamp() if dt_mrw is not None else 0.0),
+                "step_num": _ppt_step_to_int(sr_last["step"]),
+                "col_time": _fmt_hist_datetime_col(dt_mrw, raw_fallback=sr_last["fco_raw"]),
+                "col_id": f"Step{sr_last['step']} Rework",
+                "col_event": f"{m_zh_mrw} | {jump_mrw}",
+                "is_fail_event": (not is_mrw_done),
+                "evd_mode": "two_line",
+                "evd_line1": f"Rework次數: {rw_c_val}",
+                "evd_line2": f"{sr_first['desc']} ({sr_first['tool']})".strip(),
+                "evd_text": f"Rework次數: {rw_c_val}",
+                "evd_url": "",
+                "evd_is_muted": False,
+                "owner_line": _format_stage_owner_line(m_zh_mrw, sr_last["owner"] or sr_first["owner"], fallback_owner=lot_owner),
+                "appr_line": f"[Rework #{rw_c_val} 已完成]" if is_mrw_done else f"[Rework #{rw_c_val} 執行中]",
+            })
 
     # 由上往下以時間先後順序排列（無時間戳記者排至後段並按站點順序排列）
     history_events.sort(
@@ -12610,9 +12751,9 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
     """
     依最新指定『工程履歷 | 證據、版本與結案追溯』格式繪製投影片：
     1. History & Evidence 以上部分（主標題、副標題、4 個流程方塊）維持原表示方式與抓資料邏輯不變。
-    2. History & Evidence 表格（5 欄：日期/時間、關聯 ID、事件/原值→新值、證據 ID/版本/原始資料連結、記錄/核准）：
-       整合【黃光/蝕刻/薄膜後量測】、【SPC OOC & Defect Issue】、【到站機台 DACT】並依時間由上往下排序；
-       若單頁放不完自動分頁延續（每頁最多 7 列，版面清晰不擁擠）。
+    2. History & Evidence 表格（5 欄黑框格線：日期/時間、關聯 ID、事件/原值→新值、證據 ID/版本/原始資料連結、記錄/核准）：
+       僅列出：① 進入下一 Section 前 Wafer check、② 有 SPC Group 且有量測 Data、③ Issue 發生站點 (Defect/SPC OOC/EQP ALM)、④ Rework 回報；
+       數據與量測項目 & Criteria 上下分行，記錄欄標示 Stage Owner，單頁放不完自動分頁。
     """
     NAVY = (21, 58, 85)
     TEAL = (0, 125, 131)
@@ -12623,20 +12764,21 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
     SLATE_SUB = (82, 100, 117)
     DARK = (33, 37, 41)
     RED_ACC = (184, 64, 57)
+    ORANGE_RW = (217, 72, 15)
     GRAY_HINT = (150, 150, 150)
     LINK_BLUE = (13, 110, 253)
 
     owner_show = custom_owner.strip() if str(custom_owner or "").strip() else "明道"
     events = ctx.get("history_events") or []
 
-    # 計算每筆紀錄預估列數以自動分頁（確保長網址或雙行文字絕不超出頁面底部 y=7.25"）
-    AVAIL_TBL_H = 4.05  # y: 2.78 ~ 6.83 (+ header 0.38 = 7.21)
+    # 計算每筆紀錄預估列高以自動分頁（雙行量測/長連結每頁最多 6~7 列，確保不超出頁面底部 y=7.25"）
+    AVAIL_TBL_H = 4.10
     ev_chunks = []
     cur_chunk = []
     cur_h_sum = 0.0
     for ev in events:
-        evd_len = len(str(ev.get("evd_prefix", "")) + str(ev.get("evd_text", "")))
-        est_rh = 0.62 if (evd_len > 52 or "\n" in str(ev.get("col_id", ""))) else 0.52
+        evd_total_len = len(str(ev.get("evd_line1", "")) + str(ev.get("evd_line2", "")) + str(ev.get("evd_text", "")))
+        est_rh = 0.66 if evd_total_len > 56 else 0.56
         if cur_chunk and (len(cur_chunk) >= 7 or (cur_h_sum + est_rh > AVAIL_TBL_H)):
             ev_chunks.append(cur_chunk)
             cur_chunk = [ev]
@@ -12733,13 +12875,13 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
         n_ev = max(1, len(ev_chunk))
         hdr_h_1 = 0.40
         if n_ev <= 3:
-            row_h_1 = 0.68
+            row_h_1 = 0.72
             f_cell = 9.5
         elif n_ev <= 5:
-            row_h_1 = 0.60
+            row_h_1 = 0.62
             f_cell = 9.2
         else:
-            row_h_1 = min(0.56, max(0.46, AVAIL_TBL_H / float(n_ev)))
+            row_h_1 = min(0.58, max(0.50, AVAIL_TBL_H / float(n_ev)))
             f_cell = 8.9
         tbl1_y = 2.78
 
@@ -12757,13 +12899,12 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
         tbl1.rows[0].height = Inches(hdr_h_1)
 
         hdr_txts_1 = ["日期 / 時間", "關聯 ID", "事件 / 原值 → 新值", "證據 ID / 版本 / 原始資料連結", "記錄 / 核准"]
-        hdr_aligns_1 = [PP_ALIGN.LEFT, PP_ALIGN.LEFT, PP_ALIGN.LEFT, PP_ALIGN.LEFT, PP_ALIGN.LEFT]
         for ci, h_txt in enumerate(hdr_txts_1):
             hc = tbl1.cell(0, ci)
             hc.fill.solid()
             hc.fill.fore_color.rgb = RGBColor(*NAVY)
-            _ppt_set_custom_borders(hc, top_c="FFFFFF", bottom_c="FFFFFF", left_c="FFFFFF", right_c="FFFFFF", width_emu="12700")
-            _ppt_set_cell_text(hc, h_txt, font_size=10.3, bold=True, color=(255, 255, 255), align=hdr_aligns_1[ci])
+            _ppt_set_cell_border(hc, border_color="000000", border_width="9525")
+            _ppt_set_cell_text(hc, h_txt, font_size=10.3, bold=True, color=(255, 255, 255), align=PP_ALIGN.LEFT)
             hc.margin_left = Inches(0.08)
 
         if not ev_chunk:
@@ -12772,11 +12913,11 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                 ec1 = tbl1.cell(1, ci)
                 ec1.fill.solid()
                 ec1.fill.fore_color.rgb = RGBColor(255, 255, 255)
-                _ppt_set_custom_borders(ec1, top_c="FFFFFF", bottom_c="E9ECEF", left_c="FFFFFF", right_c="FFFFFF", width_emu="12700")
+                _ppt_set_cell_border(ec1, border_color="000000", border_width="9525")
             tbl1.cell(1, 0).merge(tbl1.cell(1, 4))
             _ppt_set_cell_text(
                 tbl1.cell(1, 0),
-                "此晶圓目前尚無已執行之黃光/蝕刻/薄膜後量測、Issue 或到站停機紀錄",
+                "此晶圓目前尚無過關 Wafer Check、SPC 量測數據、Issue 或 Rework 紀錄",
                 font_size=9.5,
                 bold=False,
                 color=GRAY_HINT,
@@ -12790,40 +12931,77 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                     dc_b = tbl1.cell(r_idx, ci)
                     dc_b.fill.solid()
                     dc_b.fill.fore_color.rgb = RGBColor(*row_bg)
-                    _ppt_set_custom_borders(
-                        dc_b, top_c="FFFFFF", bottom_c="E5E9EE", left_c="FFFFFF", right_c="FFFFFF", width_emu="12700"
-                    )
+                    _ppt_set_cell_border(dc_b, border_color="000000", border_width="9525")
+
+                ev_kind = ev.get("kind", "MEAS")
 
                 # Col 0: 日期 / 時間
                 _ppt_set_cell_text(tbl1.cell(r_idx, 0), ev["col_time"], font_size=f_cell, bold=True, color=NAVY, align=PP_ALIGN.LEFT)
                 tbl1.cell(r_idx, 0).margin_left = Inches(0.08)
 
-                # Col 1: 關聯 ID (`Step__ Measurement` / `ISS & ACT` / `DACT-XX-01`)
-                id_col_rgb = RED_ACC if ev.get("kind") in ("ISSUE", "DACT") else DARK
+                # Col 1: 關聯 ID (`Step__ Measurement` / `ISS & ACT` / `DACT-XX-01` / `Step__ Rework`)
+                if ev_kind in ("ISSUE", "DACT"):
+                    id_col_rgb = RED_ACC
+                    id_bold = True
+                elif ev_kind == "REWORK":
+                    id_col_rgb = ORANGE_RW
+                    id_bold = True
+                else:
+                    id_col_rgb = DARK
+                    id_bold = False
                 _ppt_set_cell_text(
                     tbl1.cell(r_idx, 1),
                     ev["col_id"],
                     font_size=f_cell,
-                    bold=(ev.get("kind") in ("ISSUE", "DACT")),
+                    bold=id_bold,
                     color=id_col_rgb,
                     align=PP_ALIGN.LEFT,
                 )
                 tbl1.cell(r_idx, 1).margin_left = Inches(0.08)
 
                 # Col 2: 事件 / 原值 → 新值
-                ev_col_rgb = RED_ACC if ev.get("is_fail_event") else DARK
+                if ev.get("is_fail_event"):
+                    ev_col_rgb = RED_ACC if ev_kind != "REWORK" else ORANGE_RW
+                elif ev_kind == "REWORK":
+                    ev_col_rgb = ORANGE_RW
+                else:
+                    ev_col_rgb = DARK
                 _ppt_set_cell_text(
                     tbl1.cell(r_idx, 2),
                     ev["col_event"],
                     font_size=f_cell,
-                    bold=bool(ev.get("is_fail_event")),
+                    bold=(bool(ev.get("is_fail_event")) or ev_kind == "REWORK"),
                     color=ev_col_rgb,
                     align=PP_ALIGN.LEFT,
                 )
                 tbl1.cell(r_idx, 2).margin_left = Inches(0.08)
 
-                # Col 3: 證據 ID / 版本 / 原始資料連結
-                if ev.get("evd_mode") == "prefix_link":
+                # Col 3: 證據 ID / 版本 / 原始資料連結（支援雙行：第 1 行數據或 EVD ID、第 2 行量測項目&Criteria 或連結）
+                if ev.get("evd_mode") == "two_line":
+                    if ev_kind == "ISSUE":
+                        l1_rgb = NAVY
+                        l1_b = True
+                        l2_rgb = LINK_BLUE if ev.get("evd_url") else DARK
+                    elif ev_kind == "REWORK":
+                        l1_rgb = DARK
+                        l1_b = True
+                        l2_rgb = SLATE_SUB
+                    else:
+                        l1_rgb = RED_ACC if ev.get("is_fail_event") else NAVY
+                        l1_b = True
+                        l2_rgb = SLATE_SUB
+                    _set_two_line_styled_cell(
+                        tbl1.cell(r_idx, 3),
+                        line1_txt=ev.get("evd_line1", ""),
+                        line1_rgb=l1_rgb,
+                        line1_bold=l1_b,
+                        line2_txt=ev.get("evd_line2", ""),
+                        line2_rgb=l2_rgb,
+                        line2_bold=False,
+                        font_size=max(8.8, f_cell - 0.1),
+                        hyperlink_line2=ev.get("evd_url", ""),
+                    )
+                elif ev.get("evd_mode") == "prefix_link":
                     _set_prefix_and_link_cell(
                         tbl1.cell(r_idx, 3),
                         prefix_txt=ev.get("evd_prefix", ""),
@@ -12847,14 +13025,19 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                         hyperlink_url="",
                     )
 
-                # Col 4: 記錄 / 核准
+                # Col 4: 記錄 / 核准（統一標示該站點 Stage Owner）
+                appr_rgb = (
+                    RED_ACC
+                    if (ev.get("is_fail_event") and ev_kind != "REWORK")
+                    else (ORANGE_RW if ev_kind == "REWORK" else SLATE_SUB)
+                )
                 _set_two_line_styled_cell(
                     tbl1.cell(r_idx, 4),
                     line1_txt=ev["owner_line"],
                     line1_rgb=DARK,
                     line1_bold=False,
                     line2_txt=ev["appr_line"],
-                    line2_rgb=(RED_ACC if ev.get("is_fail_event") else SLATE_SUB),
+                    line2_rgb=appr_rgb,
                     line2_bold=False,
                     font_size=max(8.7, f_cell - 0.2),
                 )
@@ -13328,7 +13511,7 @@ def show_wafer_integration_history_ppt_dialog(
         with top_intro_box:
             st.markdown(
                 "依 **`Shuttle/Lot`** 自動建立 PowerPoint 分節，輸出 **在製品 (WIP) & 已出貨 (Shipped)** 晶圓之工程履歷（單片內容超過一頁時自動分頁）：\n"
-                "- **History & Evidence 綜合時間軸**（由上往下依時間先後順序排列）：自動整合 **① 黃光/蝕刻/薄膜後量測**、**② SPC OOC & Defect Issue**、**③ Wafer 到站機台 DACT 紀錄**。"
+                "- **History & Evidence 精選時間軸**（依時間先後排列，數據與量測項目&Criteria分行，Owner 標示為 Stage Owner）：僅列出 **① 進入下一 Section 前 Wafer check**、**② 有 SPC Group 且有量測 Data 站點**、**③ 有 Issue 發生站點 (Defect / SPC OOC / EQP ALM)**、**④ Rework 重工回報**。"
             )
 
         avail_hist_pool = wip_and_shipped_wids if wip_and_shipped_wids else sorted(canon_wid_lookup.values(), key=_shuttle_lot_wafer_sort_key)
