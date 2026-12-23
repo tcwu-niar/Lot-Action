@@ -11849,13 +11849,13 @@ def generate_defect_report_pptx_bytes(case_item):
     )
     next_step_dt_str = _fmt_single_line_dt(case_item.get("reentry_time_raw", ""))
     if reg_defect_dt_str and next_step_dt_str:
-        filed_closed_dt_txt = f"{reg_defect_dt_str}/{next_step_dt_str}"
+        filed_closed_dt_txt = f"立案: {reg_defect_dt_str}\n結案: {next_step_dt_str}"
         filed_closed_dt_col = DARK_TXT
     elif reg_defect_dt_str:
-        filed_closed_dt_txt = f"{reg_defect_dt_str}/待過站"
+        filed_closed_dt_txt = f"立案: {reg_defect_dt_str}\n結案: 待過站"
         filed_closed_dt_col = DARK_TXT
     elif next_step_dt_str:
-        filed_closed_dt_txt = f"待確認/{next_step_dt_str}"
+        filed_closed_dt_txt = f"立案: 待確認\n結案: {next_step_dt_str}"
         filed_closed_dt_col = DARK_TXT
     else:
         filed_closed_dt_txt = "自行填寫"
