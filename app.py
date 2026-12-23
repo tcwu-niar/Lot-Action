@@ -9456,6 +9456,86 @@ CASE_COLOR_MAP = {
     "bg-red": ("🟥 紅底警示", "BG:#ffe3e3;FG:#c92a2a"),
 }
 
+DEFAULT_CASE_FEEDBACK_TEMPLATE = (
+    "後製程風險: \n"
+    "評估暫行 or 過站: \n"
+    "描述如何檢查到異常: \n"
+    "判定報廢/Rework/過站 原因: \n"
+    "改善措施/後續處置: \n"
+    "備註: "
+)
+
+_CASE_FB_FIELD_SPECS = [
+    ("risk", ("後製程風險", "評估後製程風險")),
+    ("pass_eval", ("評估暫行 or 過站", "評估暫行or過站", "暫行 or 過站", "暫行or過站")),
+    ("how_detected", ("描述如何檢查到異常", "異常檢驗紀錄")),
+    ("judgment_reason", ("判定報廢/Rework/過站 原因", "判定報廢/Rework/過站原因", "判定報廢/Rework/過站")),
+    ("action_plan", ("改善措施/後續處置", "改善措施")),
+    ("remark", ("備註",)),
+]
+
+def _make_case_fb_alias_pattern(aliases):
+    return "|".join(re.escape(a).replace(r"\ ", r"\s*") for a in aliases)
+
+def parse_case_feedback_structured_fields(raw_feedback):
+    """
+    解析 Case Feedback 固定 6 項欄位內容（自動剝除顏色/粗體/貼圖標籤，並支援各欄位跨多行填寫）：
+      - risk            -> 評估後製程風險
+      - pass_eval       -> 暫行 or 過站
+      - how_detected    -> 異常檢驗紀錄
+      - judgment_reason -> 判定: 報廢or Rework or 過站 (原因)
+      - action_plan     -> 改善措施
+      - remark          -> 備註
+    """
+    out = {k: "" for k, _ in _CASE_FB_FIELD_SPECS}
+    s = re.sub(r"\[img\](.+?)\[/img\]", "", str(raw_feedback or ""), flags=re.DOTALL | re.IGNORECASE)
+    s = strip_case_rich_tags(s)
+    if not s.strip():
+        return out
+
+    pat_list = []
+    for f_key, aliases in _CASE_FB_FIELD_SPECS:
+        al_pat = _make_case_fb_alias_pattern(aliases)
+        pat_list.append((f_key, re.compile(rf"^\s*(?:{al_pat})\s*[:：]\s*(.*)$", flags=re.IGNORECASE)))
+
+    cur_key = None
+    buffers = {k: [] for k, _ in _CASE_FB_FIELD_SPECS}
+    for ln in s.splitlines():
+        matched_k = None
+        rem_val = ""
+        for fk, rgx in pat_list:
+            m = rgx.match(ln)
+            if m:
+                matched_k = fk
+                rem_val = m.group(1).strip()
+                break
+        if matched_k is not None:
+            cur_key = matched_k
+            if rem_val:
+                buffers[cur_key].append(rem_val)
+        elif cur_key is not None and ln.strip():
+            buffers[cur_key].append(ln.strip())
+
+    for fk, lines_buf in buffers.items():
+        out[fk] = "\n".join(lines_buf).strip()
+    return out
+
+def is_case_feedback_effectively_empty(raw_feedback):
+    """判斷 Feedback 是否尚未填寫任何實質文字或貼圖（例如僅保留空白預設欄位標題）"""
+    raw_s = str(raw_feedback or "").strip()
+    if not raw_s:
+        return True
+    if "[img]" in raw_s.lower():
+        return False
+    parsed = parse_case_feedback_structured_fields(raw_s)
+    if any(bool(v) for v in parsed.values()):
+        return False
+    cleaned = strip_case_rich_tags(raw_s)
+    for _, aliases in _CASE_FB_FIELD_SPECS:
+        al_pat = _make_case_fb_alias_pattern(aliases)
+        cleaned = re.sub(rf"(?im)^\s*(?:{al_pat})\s*[:：]\s*$", "", cleaned)
+    return not bool(cleaned.strip())
+
 def strip_case_rich_tags(raw_text):
     """供 PPT 週報匯出或純文字摘要使用：自動移除狀態前綴、Others 區塊、顏色、粗體與貼圖標記，保留乾淨純文字"""
     s = re.sub(r"\[OTHERS\](.*?)\[/OTHERS\]", "", str(raw_text or ""), flags=re.DOTALL | re.IGNORECASE)
@@ -9489,7 +9569,15 @@ def extract_case_last_line(raw_text):
             s,
             flags=re.DOTALL | re.IGNORECASE,
         )
-    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    empty_hdr_res = []
+    for _, aliases in _CASE_FB_FIELD_SPECS:
+        al_pat = _make_case_fb_alias_pattern(aliases)
+        empty_hdr_res.append(re.compile(rf"^\s*(?:{al_pat})\s*[:：]\s*$", flags=re.IGNORECASE))
+    lines = [
+        ln.strip()
+        for ln in s.splitlines()
+        if ln.strip() and not any(rgx.match(ln) for rgx in empty_hdr_res)
+    ]
     if lines:
         return lines[-1]
     return "[附圖]" if has_img else ""
@@ -10657,7 +10745,8 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
     st.markdown("**📋 Feedback NotePad（Enter 換行即獨立成行；可直接按 `Ctrl+V` 貼上分析截圖，或反白文字套用顏色粗體）**")
     fb_key = f"abn_fb_txt_{db_key}"
     if fb_key not in st.session_state:
-        st.session_state[fb_key] = str(curr_saved_info.get("feedback", case_item.get("_raw_feedback", ""))).strip()
+        saved_fb_init = str(curr_saved_info.get("feedback", case_item.get("_raw_feedback", ""))).strip()
+        st.session_state[fb_key] = saved_fb_init if saved_fb_init else DEFAULT_CASE_FEEDBACK_TEMPLATE
 
     components.html(
         r"""
@@ -10889,18 +10978,9 @@ def show_abnormal_case_feedback_dialog(case_item, curr_saved_info):
         height=78,
     )
 
-    tw_tz_abn = datetime.timezone(datetime.timedelta(hours=8))
-    now_abn_stamp = datetime.datetime.now(tw_tz_abn).strftime("%m/%d %H:%M")
-    fb_placeholder = (
-        f"請輸入異常真因分析、處置進度與改善對策（支援 Enter 換行、顏色粗體與 Ctrl+V 直接貼上截圖）...\n"
-        f"範例：\n"
-        f"[{now_abn_stamp}] **[blue]原因調查中：確認前段製程參數與機台狀況[/blue]**\n"
-        f"[{now_abn_stamp}] **[green]對策完成並複測正常，予以結案 (Close)[/green]**"
-    )
     fb_input = st.text_area(
         "Feedback內容",
-        height=185,
-        placeholder=fb_placeholder,
+        height=195,
         label_visibility="collapsed",
         key=fb_key,
     )
@@ -11670,6 +11750,15 @@ def generate_defect_report_pptx_bytes(case_item):
     else:
         evd_rec_txt, evd_rec_col = "自行填寫", GRAY_HINT
 
+    # 解析 Feedback NotePad 填寫的 6 項結構化欄位，自動對應填入三張表格指定位置
+    fb_parsed = parse_case_feedback_structured_fields(case_item.get("_raw_feedback", ""))
+    fb_risk = fb_parsed.get("risk", "")
+    fb_pass_eval = fb_parsed.get("pass_eval", "")
+    fb_how_det = fb_parsed.get("how_detected", "")
+    fb_judge = fb_parsed.get("judgment_reason", "")
+    fb_action = fb_parsed.get("action_plan", "")
+    fb_remark = fb_parsed.get("remark", "")
+
     _build_report_table(
         top_y=1.98,
         hdr_h=0.40,
@@ -11682,14 +11771,14 @@ def generate_defect_report_pptx_bytes(case_item):
             {"text": proc_cell_txt, "color": DARK_TXT, "size": 9.0},
             {"text": abn_fact_txt, "color": abn_fact_col, "size": 9.0},
             {"text": evd_rec_txt, "color": evd_rec_col},
-            {"text": "自行填寫", "color": GRAY_HINT},
-            {"text": "自行填寫", "color": GRAY_HINT},
-            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": (fb_risk if fb_risk else "自行填寫"), "color": (DARK_TXT if fb_risk else GRAY_HINT)},
+            {"text": (fb_pass_eval if fb_pass_eval else "自行填寫"), "color": (DARK_TXT if fb_pass_eval else GRAY_HINT)},
+            {"text": (fb_remark if fb_remark else "自行填寫"), "color": (DARK_TXT if fb_remark else GRAY_HINT)},
         ],
     )
 
     # 4. Section 2: 異常QC檢驗紀錄
-    # 重新進站時間：抓取當站 Check Out Time；重新進站收件人：抓取下一站進站 Stage Owner
+    # 重新進站時間 (進入下一站的日期時間)：抓取當站 Check Out Time；重新進站收件人：抓取下一站進站 Stage Owner
     reentry_time_str, has_reentry_time = _format_issue_time_ampm(case_item.get("reentry_time_raw", ""))
     reentry_disp_txt = reentry_time_str if has_reentry_time else "自行填寫"
     reentry_disp_col = DARK_TXT if has_reentry_time else GRAY_HINT
@@ -11697,6 +11786,8 @@ def generate_defect_report_pptx_bytes(case_item):
     next_owner_s = str(case_item.get("next_stage_owner", "")).strip()
     next_owner_txt = next_owner_s if next_owner_s else "自行填寫"
     next_owner_col = DARK_TXT if next_owner_s else GRAY_HINT
+
+    station_owner_auto = str(case_item.get("proc_owner") or detect_owner or "").strip()
 
     _add_sec_heading(3.34, "異常QC檢驗紀錄")
     _build_report_table(
@@ -11718,13 +11809,13 @@ def generate_defect_report_pptx_bytes(case_item):
             {"text": qc_id, "bold": True, "color": DARK_TXT},
             {"text": time_ampm_str, "color": (DARK_TXT if has_valid_time else GRAY_HINT)},
             {"text": issue_id, "bold": True, "color": DARK_TXT},
-            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": (fb_how_det if fb_how_det else "自行填寫"), "color": (DARK_TXT if fb_how_det else GRAY_HINT)},
             {
-                "text": (detect_owner if detect_owner else "量測站點工程師"),
-                "color": (DARK_TXT if detect_owner else GRAY_HINT),
+                "text": (detect_owner or station_owner_auto or "量測站點工程師"),
+                "color": (DARK_TXT if (detect_owner or station_owner_auto) else GRAY_HINT),
                 "align": PP_ALIGN.CENTER,
             },
-            {"text": "自行填寫", "color": GRAY_HINT},
+            {"text": (fb_judge if fb_judge else "自行填寫"), "color": (DARK_TXT if fb_judge else GRAY_HINT)},
             {
                 "text": reentry_disp_txt,
                 "color": reentry_disp_col,
@@ -11740,8 +11831,37 @@ def generate_defect_report_pptx_bytes(case_item):
         ],
     )
 
-    # 5. Section 3: Action Item | 異常追蹤與結案 (匯出 Report 時自動預先編好 EVD-(模組代號)-(issue編號號碼))
-    ACTION_DEFAULT_STATUS_RGB = (155, 55, 25)
+    # 5. Section 3: Action Item | 異常追蹤與結案
+    # - 改善措施：自動帶入『改善措施/後續處置:』
+    # - Owner：自動帶入站點負責人
+    # - 立案日期/結案日期：登記Defect的日期時間/進入下一站的日期時間 (字體大小 9.5)
+    # - 狀態：結案
+    def _fmt_single_line_dt(raw_t, fallback_str=""):
+        dt_obj = _ppt_parse_dt(raw_t)
+        if dt_obj is not None:
+            return dt_obj.strftime("%Y/%m/%d %H:%M")
+        fb_norm = format_filed_date_ampm_str(fallback_str)
+        return fb_norm if fb_norm else str(raw_t or fallback_str or "").strip()
+
+    reg_defect_dt_str = _fmt_single_line_dt(
+        case_item.get("detect_time_raw", ""),
+        fallback_str=(case_item.get("filed_time", "") or case_item.get("updated_at", "")),
+    )
+    next_step_dt_str = _fmt_single_line_dt(case_item.get("reentry_time_raw", ""))
+    if reg_defect_dt_str and next_step_dt_str:
+        filed_closed_dt_txt = f"{reg_defect_dt_str}/{next_step_dt_str}"
+        filed_closed_dt_col = DARK_TXT
+    elif reg_defect_dt_str:
+        filed_closed_dt_txt = f"{reg_defect_dt_str}/待過站"
+        filed_closed_dt_col = DARK_TXT
+    elif next_step_dt_str:
+        filed_closed_dt_txt = f"待確認/{next_step_dt_str}"
+        filed_closed_dt_col = DARK_TXT
+    else:
+        filed_closed_dt_txt = "自行填寫"
+        filed_closed_dt_col = GRAY_HINT
+
+    ACTION_CLOSED_STATUS_RGB = (25, 135, 84)
     evd_cell_txt = derive_evd_id_from_issue_id(issue_id, case_item.get("Module", ""))
     _add_sec_heading(5.34, "Action Item | 異常追蹤與結案")
     _build_report_table(
@@ -11761,13 +11881,22 @@ def generate_defect_report_pptx_bytes(case_item):
         cells_spec=[
             {"text": act_id, "bold": True, "color": DARK_TXT},
             {"text": issue_id, "bold": True, "color": DARK_TXT},
-            {"text": "自行填寫", "color": GRAY_HINT},
-            {"text": "自行填寫", "color": GRAY_HINT, "align": PP_ALIGN.CENTER},
-            {"text": "", "color": DARK_TXT},
+            {"text": (fb_action if fb_action else "自行填寫"), "color": (DARK_TXT if fb_action else GRAY_HINT)},
             {
-                "text": "立案中",
+                "text": (station_owner_auto if station_owner_auto else "自行填寫"),
+                "color": (DARK_TXT if station_owner_auto else GRAY_HINT),
+                "align": PP_ALIGN.CENTER,
+            },
+            {
+                "text": filed_closed_dt_txt,
+                "color": filed_closed_dt_col,
+                "align": PP_ALIGN.CENTER,
+                "size": 9.5,
+            },
+            {
+                "text": "結案",
                 "bold": True,
-                "color": ACTION_DEFAULT_STATUS_RGB,
+                "color": ACTION_CLOSED_STATUS_RGB,
                 "bg": CREAM_CELL_RGB,
                 "align": PP_ALIGN.CENTER,
             },
@@ -17080,7 +17209,7 @@ def render_case_center_fragment(
                 st_css = case_status_cell_styles.get(c_st, case_status_cell_styles["Open"])
                 fb_html = (
                     render_case_rich_html(raw_fb)
-                    if raw_fb
+                    if not is_case_feedback_effectively_empty(raw_fb)
                     else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並更新 Status 與立案時間)</span>"
                 )
                 iss_cell_html = (
@@ -17291,7 +17420,7 @@ def render_case_center_fragment(
                 st_css = case_status_cell_styles.get(c_st, case_status_cell_styles["Open"])
                 fb_html = (
                     render_case_rich_html(raw_fb)
-                    if raw_fb
+                    if not is_case_feedback_effectively_empty(raw_fb)
                     else "<span style='color:#adb5bd;'>(點擊填寫 Feedback 分析對策 / Ctrl+V 貼圖，並修改立案時間、Status 與 Defect Type)</span>"
                 )
                 iss_cell_html = (
@@ -22534,20 +22663,42 @@ with all_tabs[6]:
 
         log_latest_time_map = {}
         log_checkout_time_map = {}
+        log_first_abn_time_map = {}
         if df_logs_cc is not None and not df_logs_cc.empty:
             lw_c = [c for c in df_logs_cc.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
             ls_c = next((c for c in df_logs_cc.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
             lt_c = next((c for c in df_logs_cc.columns if "check out" in str(c).lower() or "time" in str(c).lower()), "Check out Time")
             la_c = next((c for c in df_logs_cc.columns if str(c).strip().lower() == "action"), "")
+            lr_c_cc = find_log_record_col(df_logs_cc.columns)
+            lsres_c_cc = next(
+                (c for c in df_logs_cc.columns if str(c).strip().lower() in ("spc/defect result", "spc result", "spc_result", "defect/tool alm")),
+                "",
+            )
             if lw_c and ls_c in df_logs_cc.columns and lt_c in df_logs_cc.columns:
                 act_vals_l = df_logs_cc[la_c].tolist() if (la_c and la_c in df_logs_cc.columns) else [""] * len(df_logs_cc)
-                for wv_l, sv_l, tv_l, av_l in zip(df_logs_cc[lw_c[0]].tolist(), df_logs_cc[ls_c].tolist(), df_logs_cc[lt_c].tolist(), act_vals_l):
+                ar_vals_l = df_logs_cc[lr_c_cc].tolist() if (lr_c_cc and lr_c_cc in df_logs_cc.columns) else [""] * len(df_logs_cc)
+                sr_vals_l = df_logs_cc[lsres_c_cc].tolist() if (lsres_c_cc and lsres_c_cc in df_logs_cc.columns) else [""] * len(df_logs_cc)
+                for wv_l, sv_l, tv_l, av_l, arv_l, srv_l in zip(
+                    df_logs_cc[lw_c[0]].tolist(),
+                    df_logs_cc[ls_c].tolist(),
+                    df_logs_cc[lt_c].tolist(),
+                    act_vals_l,
+                    ar_vals_l,
+                    sr_vals_l,
+                ):
                     tv_s = str(tv_l or "").strip()
                     if _ppt_parse_dt(tv_s) is not None:
                         k_ws = (str(wv_l).strip().upper(), clean_step(sv_l))
                         log_latest_time_map[k_ws] = tv_s
-                        if str(av_l or "").strip().upper() == "CHECK OUT":
+                        act_u_l = str(av_l or "").strip().upper()
+                        if act_u_l == "CHECK OUT":
                             log_checkout_time_map[k_ws] = tv_s
+                        _, sn_l = unpack_step_run_snapshot_from_record(arv_l)
+                        res_u_l = str(srv_l or sn_l.get("res") or "").strip().upper()
+                        if k_ws not in log_first_abn_time_map and (
+                            res_u_l in ("DEFECT", "OOC") or act_u_l in ("HOLD", "REWORK", "KEY IN DATA")
+                        ):
+                            log_first_abn_time_map[k_ws] = tv_s
 
         if not df_route_cc.empty:
             w_col = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
@@ -22688,7 +22839,8 @@ with all_tabs[6]:
                     final_mod = canon_mod or "ME"
                     final_tid = canon_tid or "—"
                     final_tname = resolved_tname or t_desc_raw or final_tid
-                    return final_mod, final_tid, final_tname, proc_sec_s, proc_step_s, t_desc_raw, t_rec_raw
+                    proc_own_s = str(own_list_cc[target_idx] or "").strip()
+                    return final_mod, final_tid, final_tname, proc_sec_s, proc_step_s, t_desc_raw, t_rec_raw, proc_own_s
 
                 wafer_buckets = {}
                 for idx_cc, wid_raw in enumerate(w_list_cc):
@@ -22736,21 +22888,28 @@ with all_tabs[6]:
                         cur_rw_run_cc = parse_rework_int(rw_list_cc[r_idx])
                         curr_step_rec_cc = str(rec_p_list[r_idx] or "").strip()
 
-                        attr_mod, attr_tid, attr_tname, p_sec_s, p_step_s, p_desc_s, p_rec_s = _resolve_case_module_and_tool(
+                        attr_mod, attr_tid, attr_tname, p_sec_s, p_step_s, p_desc_s, p_rec_s, p_own_s = _resolve_case_module_and_tool(
                             idxs, pos_i, is_15_flag=is_15_eff_w
                         )
                         desc_lbl = str(d_list_cc[r_idx] or "").strip()
-                        det_owner_s = str(own_list_cc[r_idx] or "").strip()
+                        det_owner_s = str(own_list_cc[r_idx] or "").strip() or p_own_s
                         mother_fco_s = str(f_opt_raw[r_idx] or "").strip()
                         reentry_fco_t = mother_fco_s if _ppt_parse_dt(mother_fco_s) is not None else log_checkout_time_map.get((wid_s.upper(), st_lbl), "")
-                        raw_fco_t = mother_fco_s if _ppt_parse_dt(mother_fco_s) is not None else log_latest_time_map.get((wid_s.upper(), st_lbl), mother_fco_s)
+                        first_abn_t = log_first_abn_time_map.get((wid_s.upper(), st_lbl), "")
+                        raw_fco_t = first_abn_t or (mother_fco_s if _ppt_parse_dt(mother_fco_s) is not None else log_latest_time_map.get((wid_s.upper(), st_lbl), mother_fco_s))
                         nxt_stage_owner_s = ""
+                        nxt_step_fco_t = ""
                         for nxt_p_i in range(pos_i + 1, len(idxs)):
                             nxt_ri = idxs[nxt_p_i]
                             if f_list_cc[nxt_ri] == "SKIP":
                                 continue
                             nxt_stage_owner_s = str(own_list_cc[nxt_ri] or "").strip()
+                            cand_nf = str(f_opt_raw[nxt_ri] or "").strip()
+                            nxt_st_c = clean_step(s_list_cc[nxt_ri])
+                            nxt_step_fco_t = cand_nf if _ppt_parse_dt(cand_nf) is not None else log_checkout_time_map.get((wid_s.upper(), nxt_st_c), "")
                             break
+                        if not reentry_fco_t and nxt_step_fco_t:
+                            reentry_fco_t = nxt_step_fco_t
 
                         auto_ev = evaluate_spc_result_value(
                             spc_d_list[r_idx],
@@ -22883,6 +23042,7 @@ with all_tabs[6]:
                                     "step": st_lbl,
                                     "step_desc": str(sn_a.get("step_desc") or desc_lbl),
                                     "detect_owner": str(sn_a.get("detect_owner") or det_owner_s),
+                                    "proc_owner": p_own_s,
                                     "detect_time_raw": det_t_a,
                                     "reentry_time_raw": reentry_fco_t,
                                     "next_stage_owner": str(sn_a.get("next_stage_owner") or nxt_stage_owner_s),
@@ -22931,6 +23091,7 @@ with all_tabs[6]:
                                     "step_desc": str(sn_a.get("step_desc") or desc_lbl),
                                     "check_point": str(sn_a.get("check_point") or ""),
                                     "detect_owner": str(sn_a.get("detect_owner") or det_owner_s),
+                                    "proc_owner": p_own_s,
                                     "detect_time_raw": det_t_a,
                                     "reentry_time_raw": reentry_fco_t,
                                     "next_stage_owner": str(sn_a.get("next_stage_owner") or nxt_stage_owner_s),
@@ -23015,6 +23176,7 @@ with all_tabs[6]:
                                     "step": st_lbl,
                                     "step_desc": desc_lbl,
                                     "detect_owner": det_owner_s,
+                                    "proc_owner": p_own_s,
                                     "detect_time_raw": raw_fco_t,
                                     "reentry_time_raw": reentry_fco_t,
                                     "next_stage_owner": nxt_stage_owner_s,
@@ -23119,6 +23281,7 @@ with all_tabs[6]:
                                         "step_desc": desc_lbl,
                                         "check_point": cp_raw_s,
                                         "detect_owner": det_owner_s,
+                                        "proc_owner": p_own_s,
                                         "detect_time_raw": eff_det_t_d,
                                         "reentry_time_raw": reentry_fco_t,
                                         "next_stage_owner": nxt_stage_owner_s,
