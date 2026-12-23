@@ -848,7 +848,12 @@ def pack_step_run_snapshot_tag(tool="", recipe="", imgs_raw="", spc_result="", d
     if str(recipe or "").strip():
         meta["rec"] = str(recipe).strip()
     if str(imgs_raw or "").strip():
-        meta["imgs"] = str(imgs_raw).strip()
+        safe_st_imgs = [
+            u for u in parse_result_image_urls(imgs_raw)
+            if not (u.lower().startswith("data:image/") and len(u) > 10000)
+        ]
+        if safe_st_imgs:
+            meta["imgs"] = join_result_image_urls(safe_st_imgs)
     elif imgs_raw == "__EMPTY__":
         meta["imgs"] = ""
         meta["imgs_set"] = True
@@ -877,7 +882,7 @@ def append_step_snapshot_to_comment(comment_str, snap_tag):
     return f"{base_c} {snap_tag}".strip() if base_c else snap_tag
 
 def unpack_step_run_snapshot_from_record(raw_text):
-    """從 wafer_status 的 Action Record 解析回傳 (clean_text_without_stsnap, snapshot_dict)"""
+    """從 wafer_status 的 Action Record 解析回傳 (clean_text_without_stsnap, snapshot_dict)，並自動清除任何截斷殘留標籤"""
     s = str(raw_text or "")
     snap = {}
     for m in re.finditer(r"\[STSNAP:([^\]]+)\]", s):
@@ -887,7 +892,8 @@ def unpack_step_run_snapshot_from_record(raw_text):
                 snap.update(d)
         except Exception:
             pass
-    clean_s = re.sub(r"\s*\[STSNAP:[^\]]*\]\s*", " ", s).strip()
+    clean_s = re.sub(r"\s*\[STSNAP:[^\]]*\]\s*", " ", s)
+    clean_s = re.sub(r"\s*\[STSNAP:[A-Za-z0-9+/=_-]{24,}\s*$", "", clean_s).strip()
     return clean_s, snap
 
 def strip_tool_log_tags_for_plain_table(raw_text):
@@ -1073,12 +1079,31 @@ def pack_abnormal_case_record(case_status, feedback_text, defect_type="", closur
             json.dumps(closure_meta, ensure_ascii=False).encode("utf-8")
         ).decode("ascii")
         cr_tag = f"[CRMETA:{meta_b64}]"
-    eff_snap = snapshot_meta if isinstance(snapshot_meta, dict) else preserved_snap
+    # 自動清除先前因超過試算表 50,000 字元上限而被截斷缺少右括號 `]` 的殘留 `[SNAP:eyJ...` 亂碼，避免寫回污染 Feedback
+    fb_clean = re.sub(r"(?s)^\s*\[SNAP:[A-Za-z0-9+/=_-]{32,}(?:\]|$)\s*", "", fb_clean).strip()
+
+    eff_snap = dict(snapshot_meta) if isinstance(snapshot_meta, dict) else dict(preserved_snap or {})
     snap_tag = ""
     if isinstance(eff_snap, dict) and eff_snap:
+        # 安全防護：禁止將未轉址的超長原始 data:image (>10,000 字元) 直接塞入 [SNAP:...]，防止試算表截斷 49,000 字元
+        if isinstance(eff_snap.get("imgs"), list):
+            safe_snap_imgs = []
+            for iu_s in eff_snap["imgs"]:
+                s_iu = str(iu_s or "").strip()
+                if not s_iu:
+                    continue
+                if s_iu.lower().startswith("data:image/") and len(s_iu) > 10000:
+                    continue
+                safe_snap_imgs.append(s_iu)
+            eff_snap["imgs"] = safe_snap_imgs
         snap_b64 = base64.b64encode(
             json.dumps(eff_snap, ensure_ascii=False).encode("utf-8")
         ).decode("ascii")
+        if len(snap_b64) > 36000 and isinstance(eff_snap.get("imgs"), list):
+            eff_snap["imgs"] = [u for u in eff_snap["imgs"] if not str(u).lower().startswith("data:image/")]
+            snap_b64 = base64.b64encode(
+                json.dumps(eff_snap, ensure_ascii=False).encode("utf-8")
+            ).decode("ascii")
         snap_tag = f"[SNAP:{snap_b64}]"
     hdr = (
         f"[CSTATE:{st_clean}]"
@@ -1142,6 +1167,27 @@ def unpack_abnormal_case_record_with_snap(raw_record, explicit_status="", explic
                 pass
             rec = rec[m_sn.end():]
             continue
+        # 若舊資料因圖片 Base64 超過 Google Sheets 49,000 字元上限導致尾端 `]` 被截斷，自動攔截剝除殘留 `[SNAP:eyJ...` 亂碼並還原前段欄位！
+        m_sn_trunc = re.match(r"^\s*\[SNAP:([A-Za-z0-9+/=_-]{32,})(?:\s+(.*))?$", rec, flags=re.IGNORECASE | re.DOTALL)
+        if m_sn_trunc:
+            raw_b64_t = m_sn_trunc.group(1).strip()
+            trailing_fb = str(m_sn_trunc.group(2) or "").strip()
+            pad_len = (-len(raw_b64_t)) % 4
+            try:
+                dec_part = base64.b64decode((raw_b64_t + ("=" * pad_len))[:4096]).decode("utf-8", errors="ignore")
+                recov_sn = {"archived": ('"archived": true' in dec_part.lower())}
+                for k_rgx in ("case_kind", "step", "step_desc", "check_point", "detect_owner", "detect_time_raw", "next_stage_owner", "step_tool", "step_recipe", "proc_section", "proc_step", "proc_step_desc", "proc_recipe", "tool_id", "tool_name", "defect_desc"):
+                    mk = re.search(rf'"{k_rgx}"\s*:\s*"([^"]*)"', dec_part)
+                    if mk:
+                        recov_sn[k_rgx] = mk.group(1)
+                mrw = re.search(r'"rework_run"\s*:\s*(\d+)', dec_part)
+                if mrw:
+                    recov_sn["rework_run"] = int(mrw.group(1))
+                snap_meta = recov_sn
+            except Exception:
+                pass
+            rec = trailing_fb
+            break
         break
 
     if not c_status:
@@ -1475,7 +1521,7 @@ components.html(
             }
             pWin.__ccRowClickHandler = function(e) {
                 if (!e || !e.target || !e.target.closest) return;
-                const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl]');
+                const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl], .cc-hist-case-badge[data-cc-target-key], .cc-hist-case-badge[data-cc-target-lbl]');
                 if (rptBtn) {
                     e.preventDefault();
                     e.stopPropagation();
@@ -3619,18 +3665,24 @@ def render_multi_images_gallery_html(raw_val, max_w=160, max_h=115, extra_cls=""
     )
 
 def upload_image_bytes_list_to_freeimage(img_payloads):
-    """批次將多張上傳圖片 ([(bytes, mime_str), ...]) 上傳至圖床，回傳圖片網址清單"""
+    """
+    批次將多張上傳圖片 ([(bytes, mime_str), ...]) 上傳並回傳永久短網址清單：
+      1. 優先上傳至外部圖床 (freeimage.host)
+      2. 若外部圖床受網路阻擋或大檔逾時失敗，自動透過 GAS 轉存 Google Drive 取得永久短網址 (`https://lh3.googleusercontent.com/d/...`)
+      3. 若兩者皆離線，自動壓縮為安全短長度縮圖 (<= 8,000 字元)，避免超過 Google 試算表單格 50,000 字元上限導致 `[SNAP:...` 截斷！
+    """
     uploaded_urls = []
-    for raw_b, mime_s in (img_payloads or []):
+    for idx_im, (raw_b, mime_s) in enumerate(img_payloads or []):
         if not raw_b:
             continue
         url_got = ""
+        # 第 1 層：外部圖床
         try:
             payload = {"key": "6d207e02198a847aa98d0a2a901485a5", "action": "upload", "format": "json"}
             res_img = requests.post(
                 "https://freeimage.host/api/1/upload",
                 data=payload,
-                files={"source": ("result.jpg", raw_b, mime_s or "image/png")},
+                files={"source": (f"result_{idx_im}.jpg", raw_b, mime_s or "image/png")},
                 timeout=25,
             )
             if res_img.status_code == 200:
@@ -3638,6 +3690,42 @@ def upload_image_bytes_list_to_freeimage(img_payloads):
                 url_got = (img_j.get("image", {}) if isinstance(img_j.get("image"), dict) else {}).get("url") or img_j.get("url", "")
         except Exception:
             url_got = ""
+
+        # 第 2 層：透過 GAS 上傳至 Google Drive 資料夾回傳短網址 (支援 2.5MB+ 大圖且不受公司防火牆阻擋外部圖床影響)
+        if not url_got:
+            try:
+                ext_d = "png" if "png" in str(mime_s or "").lower() else "jpg"
+                pl_drv = {
+                    "action": "upload_feedback_image",
+                    "file_name": f"defect_img_{int(time.time() * 1000)}_{idx_im}.{ext_d}",
+                    "mime_type": str(mime_s or "image/jpeg"),
+                    "file_b64": base64.b64encode(raw_b).decode("ascii"),
+                }
+                r_drv = requests.post(MY_ORGANIZATION_GAS_URL, json=pl_drv, timeout=45)
+                if r_drv.status_code == 200:
+                    jd = r_drv.json()
+                    if isinstance(jd, dict) and jd.get("status") == "Success" and jd.get("url"):
+                        url_got = str(jd["url"]).strip()
+            except Exception:
+                url_got = ""
+
+        # 第 3 層：離線安全縮圖備援（嚴格限制 <= 8,000 字元，防止撐爆試算表 50,000 字元上限）
+        if not url_got:
+            try:
+                from PIL import Image as PILImage
+                with PILImage.open(BytesIO(raw_b)) as im_p:
+                    im_rgb = im_p.convert("RGB")
+                    im_rgb.thumbnail((420, 420))
+                    for q_try in (48, 34, 24):
+                        buf_c = BytesIO()
+                        im_rgb.save(buf_c, format="JPEG", quality=q_try, optimize=True)
+                        d_url = "data:image/jpeg;base64," + base64.b64encode(buf_c.getvalue()).decode("ascii")
+                        if len(d_url) <= 8000:
+                            url_got = d_url
+                            break
+            except Exception:
+                url_got = ""
+
         if url_got:
             uploaded_urls.append(url_got)
     return uploaded_urls
@@ -4017,15 +4105,15 @@ def prepare_multi_defect_submission(multi_defect_items):
     return packed_desc, packed_opt_res, bg_plan, any_uploads
 
 def resolve_multi_defect_cloud_result_str(bg_plan):
-    """於背景執行緒逐項將新上傳圖片傳至圖床，並組裝出帶 `[D1]` / `[D2]` 標籤之最終雲端 Result 字串"""
+    """於背景執行緒逐項將新上傳圖片傳至圖床或 Google Drive，並組裝出帶 `[D1]` / `[D2]` 標籤之最終雲端 Result 字串"""
     per_def_cloud_urls = []
     for slot in (bg_plan or []):
         mode_s = str(slot.get("img_mode") or "append")
-        keep_http = [
-            re.sub(r"^\[\s*D\d+\s*\]\s*", "", str(u).strip(), flags=re.IGNORECASE).strip()
-            for u in (slot.get("existing_imgs") or [])
-            if re.sub(r"^\[\s*D\d+\s*\]\s*", "", str(u).strip(), flags=re.IGNORECASE).strip().lower().startswith(("http://", "https://"))
-        ]
+        keep_http = []
+        for u in (slot.get("existing_imgs") or []):
+            cu = re.sub(r"^\[\s*D\d+\s*\]\s*", "", str(u).strip(), flags=re.IGNORECASE).strip()
+            if cu.lower().startswith(("http://", "https://")) or (cu.lower().startswith("data:image/") and len(cu) <= 10000):
+                keep_http.append(cu)
         pls = list(slot.get("payloads") or [])
         if mode_s == "clear":
             per_def_cloud_urls.append([])
@@ -5307,10 +5395,12 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
 
                         if log_direct_img:
                             row_imgs_str = log_direct_img
-                        elif row_stsnap.get("imgs_set") or row_stsnap.get("imgs"):
+                        elif row_stsnap.get("imgs"):
                             row_imgs_str = str(row_stsnap.get("imgs") or "").strip()
                         elif not is_latest_run_row and arch_info.get("imgs"):
                             row_imgs_str = join_result_image_urls(arch_info["imgs"])
+                        elif row_stsnap.get("imgs_set"):
+                            row_imgs_str = ""
                         elif is_latest_run_row and (last_post_rw_co_idx is None or row_pos_i == last_post_rw_co_idx):
                             row_imgs_str = mother_result_val
                         else:
@@ -16474,12 +16564,17 @@ def render_case_center_fragment(
                 else ""
             )
         )
+        clean_wid_hint = (
+            active_srch_hint
+            if (active_srch_hint and not str(active_srch_hint).strip().upper().startswith(("ISS-", "QC-", "ACT-", "EVD-", "SE-")))
+            else ""
+        )
         if st.button("📽️ 生成整合/履歷 PPT", key="cc_top_open_wafer_ppt_dlg_btn", use_container_width=True):
             show_wafer_integration_history_ppt_dialog(
                 ooc_cases_list=ooc_cases_list,
                 defect_cases_list=defect_cases_list,
                 case_db_map=case_db_map,
-                default_search_wid=active_srch_hint,
+                default_search_wid=clean_wid_hint,
             )
     with cc_h2:
         if st.button("Refresh Data", use_container_width=True, key="case_center_refresh"):
@@ -16562,6 +16657,15 @@ def render_case_center_fragment(
             for b_idx, t_it_b in enumerate(tool_detail_map.get(active_mod_for_btns, [])):
                 if st.button(f"CCTOOL-{b_idx}", key=f"cc_hid_tool_{b_idx}_{ver_cur}"):
                     clicked_from_pill = (active_mod_for_btns, t_it_b)
+            mod_tids_u = {str(it["Tool ID"]).strip().upper() for it in tool_detail_map.get(active_mod_for_btns, [])}
+            for d_idx, d_case in enumerate(defect_cases_list):
+                if d_case.get("Module") == active_mod_for_btns or str(d_case.get("Tool ID", "")).strip().upper() in mod_tids_u:
+                    if st.button(f"CCDEF-{d_idx}", key=f"cc_hid_def_{d_idx}_{ver_cur}"):
+                        clicked_abnormal_case = d_case
+            for o_idx, o_case in enumerate(ooc_cases_list):
+                if o_case.get("Module") == active_mod_for_btns or str(o_case.get("Tool ID", "")).strip().upper() in mod_tids_u:
+                    if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
+                        clicked_abnormal_case = o_case
         elif view_mode == "SPC OOC Case":
             for o_idx, o_case in enumerate(ooc_cases_list):
                 if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
@@ -17000,13 +17104,14 @@ def render_case_center_fragment(
                     <table class="cc-detail-table">
                         <thead>
                             <tr>
-                                <th style="width: 6%; text-align: center;">Module</th>
-                                <th style="width: 10%; text-align: center;">Tool ID</th>
-                                <th style="width: 13%;">Tool Name</th>
-                                <th style="width: 7%; text-align: center;">機況</th>
-                                <th style="width: 5%; text-align: center;">WIP</th>
-                                <th style="width: 39%;">機台紀錄</th>
-                                <th style="width: 20%;">Others</th>
+                                <th style="width: 5.5%; text-align: center;">Module</th>
+                                <th style="width: 8.5%; text-align: center;">Tool ID</th>
+                                <th style="width: 11%;">Tool Name</th>
+                                <th style="width: 6.5%; text-align: center;">機況</th>
+                                <th style="width: 4.5%; text-align: center;">WIP</th>
+                                <th style="width: 33%;">機台紀錄</th>
+                                <th style="width: 16.5%;">歷史案件</th>
+                                <th style="width: 14.5%;">Others</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -17079,6 +17184,70 @@ def render_case_center_fragment(
                             rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充機況與維修/保養進度)</span>"
 
                         others_html = render_case_rich_html(raw_oth)
+
+                        # 自動彙整各 Wafer 在此機台上發生的所有歷史 Issue (格式：Wafer ID - Issue編號)，點擊可直接檢視/編輯該案件
+                        matched_tool_issues = []
+                        for d_i_t, dc_t in enumerate(defect_cases_list):
+                            if _does_case_belong_to_tool_row(dc_t, tid_c, tname_c):
+                                matched_tool_issues.append((
+                                    _case_occurrence_sort_timestamp(dc_t),
+                                    "DEF",
+                                    d_i_t,
+                                    dc_t,
+                                ))
+                        for o_i_t, oc_t in enumerate(ooc_cases_list):
+                            if _does_case_belong_to_tool_row(oc_t, tid_c, tname_c):
+                                matched_tool_issues.append((
+                                    _case_occurrence_sort_timestamp(oc_t),
+                                    "OOC",
+                                    o_i_t,
+                                    oc_t,
+                                ))
+                        matched_tool_issues.sort(key=lambda x: (-x[0], str(x[3].get("wafer_id", "")), str(x[3].get("issue_id", ""))))
+
+                        if matched_tool_issues:
+                            issue_badges_list = []
+                            for _, c_kind_t, orig_idx_t, c_obj_t in matched_tool_issues:
+                                w_lbl_t = str(c_obj_t.get("wafer_id", "")).strip()
+                                i_lbl_t = str(c_obj_t.get("issue_id", "")).strip()
+                                st_t_u = normalize_case_track_status(c_obj_t.get("Status", "Open"))
+                                dt_tip_t = str(c_obj_t.get("Defect Type") or c_obj_t.get("spc_group") or "").strip()
+                                dd_tip_t = str(c_obj_t.get("defect_desc") or "").strip()
+                                ft_tip_t = str(c_obj_t.get("filed_time") or "").strip()
+                                tip_parts = [p for p in (f"[{st_t_u}]", ft_tip_t, f"Step {c_obj_t.get('proc_step', '')}", dt_tip_t, dd_tip_t) if p]
+                                tip_str_t = html_lib.escape(" ｜ ".join(tip_parts))
+                                disp_pair_t = html_lib.escape(f"{w_lbl_t} - {i_lbl_t}")
+                                if c_kind_t == "DEF":
+                                    b_tkey = f"cc_hid_def_{orig_idx_t}_{ver_cur}"
+                                    b_tlbl = f"CCDEF-{orig_idx_t}"
+                                else:
+                                    b_tkey = f"cc_hid_ooc_{orig_idx_t}_{ver_cur}"
+                                    b_tlbl = f"CCOOC-{orig_idx_t}"
+                                if st_t_u == "Open":
+                                    b_css = (
+                                        "background:#fff5f5; color:#c92a2a; border:1px solid #ffa8a8; "
+                                        "font-weight:700;"
+                                    )
+                                    dot_t = "🔴 "
+                                else:
+                                    b_css = (
+                                        "background:#e7f5ff; color:#123552; border:1px solid #a5d8ff; "
+                                        "font-weight:700;"
+                                    )
+                                    dot_t = ""
+                                issue_badges_list.append(
+                                    f"<div style='margin-bottom:4px;'>"
+                                    f"<button type='button' class='cc-no-row-open cc-hist-case-badge' "
+                                    f"data-cc-target-key='{b_tkey}' data-cc-target-lbl='{b_tlbl}' "
+                                    f"title='{tip_str_t}（點擊開啟此案件明細）' "
+                                    f"style='cursor:pointer; padding:2px 8px; border-radius:5px; font-size:12.5px; "
+                                    f"line-height:1.45; text-align:left; display:inline-block; {b_css}'>"
+                                    f"{dot_t}{disp_pair_t}</button></div>"
+                                )
+                            hist_cases_html = "".join(issue_badges_list)
+                        else:
+                            hist_cases_html = "<span style='color:#adb5bd;'>—</span>"
+
                         row_target_key = f"cc_hid_tool_{abs_sub_idx}_{ver_cur}"
                         row_target_lbl = f"CCTOOL-{abs_sub_idx}"
                         span_attr = f" rowspan='{grp_span}'" if grp_span > 1 else ""
@@ -17107,6 +17276,7 @@ def render_case_center_fragment(
                             )
 
                         row_cells.append(f"<td><div class='cc-td-box'>{rec_html}</div></td>")
+                        row_cells.append(f"<td style='vertical-align:top;'><div class='cc-td-box'>{hist_cases_html}</div></td>")
                         row_cells.append(f"<td><div class='cc-td-box'>{others_html}</div></td>")
                         row_cells.append("</tr>")
                         table_parts.append("".join(row_cells))
@@ -17118,19 +17288,19 @@ def render_case_center_fragment(
 
     elif view_mode == "SPC OOC Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        ooc_h1, ooc_h_srch = st.columns([5.60, 1.55], vertical_alignment="center")
+        ooc_h1, ooc_h_srch = st.columns([4.95, 2.20], vertical_alignment="center")
         with ooc_h1:
             st.markdown(
                 f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
                 f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
                 f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告）</span></div>",
+                f"（依發生時間排序；點擊列可編輯立案時間、Status、Feedback 與結案報告）</span></div>",
                 unsafe_allow_html=True,
             )
         with ooc_h_srch:
             ooc_wid_q_raw = st.text_input(
                 "ooc_case_wid_search",
-                placeholder="🔎 輸入搜尋 Wafer ID...",
+                placeholder="🔎 搜尋 Issue ID / Wafer ID / Tool ID / SPC Group...",
                 key="cc_ooc_wid_search_input",
                 label_visibility="collapsed",
             )
@@ -17139,21 +17309,21 @@ def render_case_center_fragment(
             (orig_i, c)
             for orig_i, c in enumerate(ooc_cases_list)
             if (not active_mod or c["Module"] == active_mod)
-            and (not ooc_wid_q or ooc_wid_q in str(c.get("wafer_id", "")).strip().upper())
+            and _match_case_multifunction_search(c, ooc_wid_q_raw)
         ]
         if not vis_ooc_pairs:
             if ooc_wid_q:
                 other_mod_hits_o = [
                     c for c in ooc_cases_list
-                    if ooc_wid_q in str(c.get("wafer_id", "")).strip().upper()
+                    if _match_case_multifunction_search(c, ooc_wid_q_raw)
                 ]
                 if active_mod and other_mod_hits_o:
                     st.info(
-                        f"🔎 目前 **{active_mod}** 模組查無 Wafer ID 包含「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case。"
+                        f"🔎 目前 **{active_mod}** 模組查無符合關鍵字「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case。"
                         f"（💡 其他模組共有 {len(other_mod_hits_o)} 件符合，再次點擊上方 Module 總表 `{active_mod}` 取消勾選即可檢視全部模組）"
                     )
                 else:
-                    st.info(f"🔎 查無 Wafer ID 包含「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case 紀錄。")
+                    st.info(f"🔎 查無符合關鍵字「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case 紀錄。")
             elif active_mod and ooc_cases_list:
                 st.info(f"🎉 目前 **{active_mod}** 模組無任何 SPC OOC Case。（💡 其他模組共有 {len(ooc_cases_list)} 件，可點擊上方 Module 總表切換模組，或再次點擊 `{active_mod}` 取消勾選以檢視全部模組案件）")
             else:
@@ -17318,19 +17488,29 @@ def render_case_center_fragment(
 
     elif view_mode == "Defect Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        dc_h_title, dc_h_search, dc_h_export = st.columns([4.75, 1.45, 1.35], vertical_alignment="center")
+        dc_h_title, dc_h_sort, dc_h_search, dc_h_export = st.columns([3.70, 1.15, 1.95, 1.25], vertical_alignment="center")
         with dc_h_title:
             st.markdown(
                 f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
                 f"🔍 {mod_scope_lbl} — Defect Case 追蹤明細 "
                 f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告；右側可匯出總表 Excel）</span></div>",
+                f"（依發生時間排序；點擊列可編輯案件）</span></div>",
                 unsafe_allow_html=True,
             )
+        with dc_h_sort:
+            st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+            def_sort_dir = st.selectbox(
+                "defect_case_time_sort_order",
+                options=["🕒 時間：新 ➔ 舊", "🕒 時間：舊 ➔ 新"],
+                index=0,
+                key="cc_defect_time_sort_dir",
+                label_visibility="collapsed",
+            )
+            st.markdown('</div>', unsafe_allow_html=True)
         with dc_h_search:
             def_wid_q_raw = st.text_input(
                 "defect_case_wid_search",
-                placeholder="🔎 輸入搜尋 Wafer ID...",
+                placeholder="🔎 搜尋 Issue ID / Wafer ID / Tool ID / 類型...",
                 key="cc_defect_wid_search_input",
                 label_visibility="collapsed",
             )
@@ -17352,21 +17532,30 @@ def render_case_center_fragment(
             (orig_i, c)
             for orig_i, c in enumerate(defect_cases_list)
             if (not active_mod or c["Module"] == active_mod)
-            and (not def_wid_q or def_wid_q in str(c.get("wafer_id", "")).strip().upper())
+            and _match_case_multifunction_search(c, def_wid_q_raw)
         ]
+        if "舊 ➔ 新" in str(def_sort_dir):
+            vis_def_pairs.sort(
+                key=lambda pair: (
+                    0 if _case_occurrence_sort_timestamp(pair[1]) > 0 else 1,
+                    _case_occurrence_sort_timestamp(pair[1]),
+                    str(pair[1].get("wafer_id", "")),
+                    _ppt_step_to_int(pair[1].get("step", "0")),
+                )
+            )
         if not vis_def_pairs:
             if def_wid_q:
                 other_mod_hits_d = [
                     c for c in defect_cases_list
-                    if def_wid_q in str(c.get("wafer_id", "")).strip().upper()
+                    if _match_case_multifunction_search(c, def_wid_q_raw)
                 ]
                 if active_mod and other_mod_hits_d:
                     st.info(
-                        f"🔎 目前 **{active_mod}** 模組查無 Wafer ID 包含「`{def_wid_q_raw.strip()}`」的 Defect Case。"
+                        f"🔎 目前 **{active_mod}** 模組查無符合關鍵字「`{def_wid_q_raw.strip()}`」的 Defect Case。"
                         f"（💡 其他模組共有 {len(other_mod_hits_d)} 件符合，再次點擊上方 Module 總表 `{active_mod}` 取消勾選即可檢視全部模組）"
                     )
                 else:
-                    st.info(f"🔎 查無 Wafer ID 包含「`{def_wid_q_raw.strip()}`」的 Defect Case 紀錄。")
+                    st.info(f"🔎 查無符合關鍵字「`{def_wid_q_raw.strip()}`」的 Defect Case 紀錄。")
             elif active_mod and defect_cases_list:
                 st.info(f"🎉 目前 **{active_mod}** 模組無任何 Defect Case。（💡 其他模組共有 {len(defect_cases_list)} 件，可點擊上方 Module 總表切換模組，或再次點擊 `{active_mod}` 取消勾選以檢視全部模組案件）")
             else:
@@ -17592,7 +17781,7 @@ def render_case_center_fragment(
                 }
                 pWin.__ccRowClickHandler = function(e) {
                     if (!e || !e.target || !e.target.closest) return;
-                    const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl]');
+                    const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl], .cc-hist-case-badge[data-cc-target-key], .cc-hist-case-badge[data-cc-target-lbl]');
                     if (rptBtn) {
                         e.preventDefault();
                         e.stopPropagation();
@@ -17765,6 +17954,96 @@ def render_case_center_fragment(
 # =========================================================================
 # 2.9 SPC Viewer 互動式管制圖、5 點平滑熱力 Wafer Map 與 Data Summary 引擎
 # =========================================================================
+def _case_occurrence_sort_timestamp(c_item):
+    """
+    計算異常案件之發生時間排序時間戳記 (float)：
+    - 若使用者有手動指定立案時間 (`filed_time_custom=True`)，優先採用手動設定之日期 + AM(09:00)/PM(14:00)
+    - 否則優先採用精確檢驗/登記時間 (`detect_time_raw`) -> 立案日期時段 (`filed_time`) -> 最後更新時間 (`updated_at`)
+    """
+    if not isinstance(c_item, dict):
+        return 0.0
+    det_dt = _ppt_parse_dt(c_item.get("detect_time_raw", ""))
+    d_ft, ap_ft = parse_filed_date_ampm(c_item.get("filed_time", ""))
+    ft_dt = (
+        datetime.datetime.combine(d_ft, datetime.time(14 if ap_ft == "PM" else 9, 0, 0))
+        if d_ft is not None
+        else None
+    )
+    if bool(c_item.get("filed_time_custom")) and ft_dt is not None:
+        if det_dt is not None and det_dt.date() == d_ft and ((ap_ft == "AM" and det_dt.hour < 12) or (ap_ft == "PM" and det_dt.hour >= 12)):
+            return det_dt.timestamp()
+        return ft_dt.timestamp()
+    if det_dt is not None:
+        return det_dt.timestamp()
+    if ft_dt is not None:
+        return ft_dt.timestamp()
+    upd_dt = _ppt_parse_dt(c_item.get("updated_at", ""))
+    if upd_dt is not None:
+        return upd_dt.timestamp()
+    return 0.0
+
+def _match_case_multifunction_search(c_item, raw_query):
+    """
+    多功能關鍵字搜尋（支援空白分隔多條件同時比對，不分大小寫）：
+    涵蓋 Issue ID、Wafer ID、Tool ID、Tool Name、Module、製程Section、製程步驟/Recipe、
+    Defect Type / SPC Group、異常事實 (Defect Description)、Status、站點負責人、立案時間、EVD 編號與 Feedback！
+    """
+    q_clean = str(raw_query or "").strip().upper()
+    if not q_clean:
+        return True
+    tokens = [t for t in re.split(r"[\s,，]+", q_clean) if t]
+    if not tokens:
+        return True
+
+    iss_s = str(c_item.get("issue_id", "")).strip()
+    mod_s = str(c_item.get("Module", "")).strip()
+    evd_s = derive_evd_id_from_issue_id(iss_s, mod_s) if iss_s else ""
+    fb_s = "" if is_case_feedback_effectively_empty(c_item.get("_raw_feedback", "")) else strip_case_rich_tags(c_item.get("_raw_feedback", ""))
+
+    searchable_blob = " | ".join([
+        iss_s,
+        str(c_item.get("qc_id", "")),
+        str(c_item.get("act_id", "")),
+        evd_s,
+        str(c_item.get("wafer_id", "")),
+        str(c_item.get("Tool ID", "")),
+        str(c_item.get("Tool Name", "")),
+        mod_s,
+        str(c_item.get("proc_section", "")),
+        f"STEP {c_item.get('proc_step', '')} S{c_item.get('proc_step', '')}",
+        str(c_item.get("proc_step_desc", "")),
+        f"STEP {c_item.get('step', '')} S{c_item.get('step', '')}",
+        str(c_item.get("step_desc", "")),
+        str(c_item.get("issue_recipe", "")),
+        str(c_item.get("current_recipe", "")),
+        str(c_item.get("Defect Type", "")),
+        str(c_item.get("spc_group", "")),
+        str(c_item.get("defect_desc", "")),
+        str(c_item.get("Status", "")),
+        str(c_item.get("filed_time", "")),
+        str(c_item.get("detect_owner", "")),
+        str(c_item.get("proc_owner", "")),
+        fb_s,
+    ]).upper()
+
+    return all(tok in searchable_blob for tok in tokens)
+
+def _does_case_belong_to_tool_row(c_item, row_tid, row_tname):
+    """判定某筆歷史異常案件是否歸屬於機況明細表的該機台列（支援 SE-003 雙腔體 Sputter-Ti/Al 與 Sputter-Cu 精準對應）"""
+    c_tid_u = str(c_item.get("Tool ID", "")).strip().upper()
+    r_tid_u = str(row_tid or "").strip().upper()
+    if not c_tid_u or not r_tid_u or c_tid_u != r_tid_u:
+        return False
+    if r_tid_u == "SE-003":
+        c_tn_u = str(c_item.get("Tool Name", "")).strip().upper()
+        r_tn_u = str(row_tname or "").strip().upper()
+        if c_tn_u and ("&" not in c_tn_u):
+            if "CU" in r_tn_u and "TI" not in r_tn_u:
+                return "CU" in c_tn_u and "TI" not in c_tn_u
+            if "TI" in r_tn_u:
+                return "TI" in c_tn_u or "AL" in c_tn_u
+    return True
+
 def _tool_numeric_sort_key(t_name):
     s = str(t_name).strip()
     m = re.match(r"^([A-Za-z]+)[-\s]*(\d+)(?:[-\s]*(\d+))?", s)
@@ -19985,7 +20264,21 @@ with all_tabs[1]:
                 if rw_v_i <= 0:
                     m_rn_i = re.search(r"Rework\s*#(\d+)", cl_ar_i, flags=re.IGNORECASE)
                     rw_v_i = int(m_rn_i.group(1)) if m_rn_i else (running_rw + 1)
-                if sc_i == st_c or f"Step {st_c}" in cl_ar_i:
+                covers_here = (sc_i == st_c) or (f"Step {st_c}" in cl_ar_i)
+                if not covers_here:
+                    m_sp_i = re.search(
+                        r"Step\s*([0-9]+(?:\.[0-9]+)?)\s*(?:➔|->|-->)\s*Step\s*([0-9]+(?:\.[0-9]+)?)",
+                        cl_ar_i,
+                        flags=re.IGNORECASE,
+                    )
+                    if m_sp_i:
+                        try:
+                            fa_i, fb_i, ft_i = float(m_sp_i.group(1)), float(m_sp_i.group(2)), float(st_c)
+                            if min(fa_i, fb_i) <= ft_i <= max(fa_i, fb_i):
+                                covers_here = True
+                        except Exception:
+                            pass
+                if covers_here:
                     running_rw = max(running_rw, rw_v_i)
                 continue
             if sc_i != st_c or act_i in ("TOOL LOG", "HOLD", "UNHOLD", "BANK", "SKIP"):
@@ -20113,44 +20406,51 @@ with all_tabs[1]:
                 cloud_res_str = resolve_multi_defect_cloud_result_str(mdef_p_j)
             elif img_p_j:
                 up_u = upload_image_bytes_list_to_freeimage(img_p_j)
-                keep_h = [u for u in ex_i_j if u.lower().startswith(("http://", "https://"))]
+                keep_h = [
+                    u for u in ex_i_j
+                    if u.lower().startswith(("http://", "https://")) or (u.lower().startswith("data:image/") and len(u) <= 10000)
+                ]
                 cloud_res_str = join_result_image_urls((keep_h + up_u) if imode_j == "append" else (up_u or keep_h))
 
+            # 將上傳完成後的正式短網址寫入每一筆封存 Case 快照，絕不塞入超長原始 Base64！
+            parsed_entries_cloud_j = parse_station_defect_entries(dd_j, cloud_res_str)
             errs_j = []
-            for apl in arch_list_j:
-                if "data:image/" in str(apl.get("tool_record", "")) and cloud_res_str:
-                    st_c_a, dt_c_a, fb_c_a, cr_c_a, ft_c_a, sn_c_a = unpack_abnormal_case_record_with_snap(apl["tool_record"])
-                    if isinstance(sn_c_a, dict):
+            for idx_apl, apl in enumerate(arch_list_j):
+                st_c_a, dt_c_a, fb_c_a, cr_c_a, ft_c_a, sn_c_a = unpack_abnormal_case_record_with_snap(apl.get("tool_record", ""))
+                if isinstance(sn_c_a, dict):
+                    if idx_apl < len(parsed_entries_cloud_j):
+                        sn_c_a["imgs"] = list(parsed_entries_cloud_j[idx_apl].get("imgs") or [])
+                    else:
                         sn_c_a["imgs"] = parse_result_image_urls(cloud_res_str)
-                        apl = dict(apl)
-                        apl["tool_record"] = pack_abnormal_case_record(
-                            st_c_a, fb_c_a, defect_type=dt_c_a, closure_meta=cr_c_a, filed_time=ft_c_a, snapshot_meta=sn_c_a
-                        )
+                    apl = dict(apl)
+                    apl["tool_record"] = pack_abnormal_case_record(
+                        st_c_a, fb_c_a, defect_type=dt_c_a, closure_meta=cr_c_a, filed_time=ft_c_a, snapshot_meta=sn_c_a
+                    )
                 r_a = requests.post(MY_ORGANIZATION_GAS_URL, json=apl, timeout=30)
                 if not (r_a.status_code == 200 and "Success" in r_a.text):
                     errs_j.append(f"歷史輪次 Case 封存失敗 ({r_a.status_code})")
 
-            if co_tm_j:
-                try:
-                    requests.post(
-                        MY_ORGANIZATION_GAS_URL,
-                        json={
-                            "action": "update_wafer_status_run_log",
-                            "wafer_id": wid_s_j,
-                            "step_no": gas_safe_step(sno_s_j),
-                            "target_run": trun_j,
-                            "match_time": co_tm_j,
-                            "spc_result": res_j,
-                            "defect_desc": dd_j,
-                            "result_img": cloud_res_str,
-                            "spc_data": spc_j,
-                            "tool": tool_j,
-                            "recipe": rec_j,
-                        },
-                        timeout=25,
-                    )
-                except Exception:
-                    pass
+            # 無論本地是否先比對到時間字串，皆通知 GAS 依 match_time 或 target_run 更新 wafer_status 該輪紀錄列
+            try:
+                requests.post(
+                    MY_ORGANIZATION_GAS_URL,
+                    json={
+                        "action": "update_wafer_status_run_log",
+                        "wafer_id": wid_s_j,
+                        "step_no": gas_safe_step(sno_s_j),
+                        "target_run": trun_j,
+                        "match_time": co_tm_j,
+                        "spc_result": res_j,
+                        "defect_desc": dd_j,
+                        "result_img": cloud_res_str,
+                        "spc_data": spc_j,
+                        "tool": tool_j,
+                        "recipe": rec_j,
+                    },
+                    timeout=25,
+                )
+            except Exception:
+                pass
             return " | ".join(errs_j)
 
         enqueue_background_cloud_job(
@@ -22603,6 +22903,24 @@ with all_tabs[6]:
                         f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew_m}&step_no={es_m}&column_name=Result&new_value={requests.utils.quote(res_s_m)}",
                         f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew_m}&step_no={es_m}&column_name=Defect%20Description&new_value={requests.utils.quote(dd_s_m)}",
                     ])
+                elif ab_snap.get("wafer_id") and ab_snap.get("step") and (cimg_pls_s or pasted_cimgs_s or cimg_mode_s == "clear"):
+                    try:
+                        requests.post(
+                            MY_ORGANIZATION_GAS_URL,
+                            json={
+                                "action": "update_wafer_status_run_log",
+                                "wafer_id": str(ab_snap["wafer_id"]).strip(),
+                                "step_no": gas_safe_step(ab_snap["step"]),
+                                "target_run": int(snap_cloud.get("rework_run", 0) or 0),
+                                "match_time": str(snap_cloud.get("detect_time_raw") or "").strip(),
+                                "spc_result": "Defect",
+                                "defect_desc": dd_edit_s,
+                                "result_img": join_result_image_urls(final_cloud_imgs),
+                            },
+                            timeout=25,
+                        )
+                    except Exception:
+                        pass
 
             res_fb = _resolve_pasted_images_before_save(ab_snap.get("feedback", ""))
             pk_cloud = pack_abnormal_case_record(
@@ -23400,10 +23718,24 @@ with all_tabs[6]:
                 "_tool_pills": module_tool_pills,
             })
 
-        st_order_cc = {"Open": 0, "Close": 1}
         mod_order_cc = {m: idx_m for idx_m, m in enumerate(CASE_CENTER_MODULES)}
-        ooc_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
-        defect_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
+        ooc_cases_list.sort(
+            key=lambda c: (
+                -_case_occurrence_sort_timestamp(c),
+                mod_order_cc.get(c["Module"], 99),
+                str(c.get("wafer_id", "")),
+                _ppt_step_to_int(c.get("step", "0")),
+            )
+        )
+        defect_cases_list.sort(
+            key=lambda c: (
+                -_case_occurrence_sort_timestamp(c),
+                mod_order_cc.get(c["Module"], 99),
+                str(c.get("wafer_id", "")),
+                _ppt_step_to_int(c.get("step", "0")),
+                int(c.get("sub_defect_idx", 1) or 1),
+            )
+        )
 
         st.session_state["_cc_assembled_cache"] = {
             "sig": _cc_cache_sig,
