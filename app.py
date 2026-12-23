@@ -2201,12 +2201,8 @@ def _run_sequential_gas_urls(urls_list):
         res = sess.get(u, timeout=25, allow_redirects=True)
         if res.status_code not in [200, 302]:
             return f"HTTP {res.status_code}: {res.text[:160]}"
-        txt_strip = (res.text or "").lstrip()
-        txt_low = txt_strip[:300].lower()
-        if txt_low.startswith("<!doctype html") or txt_low.startswith("<html"):
-            return "GAS 回傳了網頁而非執行結果（請確認 Apps Script 部署作業的『誰可以存取』已設為『所有人 Anyone』，且已以『新版本』重新部署）"
-        if "Error" in txt_strip or "Exception" in txt_strip or "找不到對應的 Wafer ID 與 Step" in txt_strip:
-            return f"GAS 回應異常: {txt_strip[:160]}"
+        if "Error" in res.text or "Exception" in res.text or "找不到對應的 Wafer ID 與 Step" in res.text:
+            return f"GAS 回應異常: {res.text[:160]}"
     return ""
 
 def _resolve_wafer_step_case_attribution(w_rows_list, pos_in_w, is_15_eff=True):
@@ -5804,25 +5800,12 @@ def _ppt_set_cell_border(cell, border_color="DEE2E6", border_width="12700"):
 
 PPT_DEFAULT_FONT = "Microsoft JhengHei"
 
-def _ppt_set_run_font(run, font_size=10, bold=False, color=(33, 37, 41), typeface=PPT_DEFAULT_FONT, highlight_hex=""):
+def _ppt_set_run_font(run, font_size=10, bold=False, color=(33, 37, 41), typeface=PPT_DEFAULT_FONT):
     run.font.name = typeface
     run.font.size = Pt(font_size)
     run.font.bold = bold
     run.font.color.rgb = RGBColor(*color)
     rPr = run._r.get_or_add_rPr()
-    old_hl = rPr.find(qn("a:highlight"))
-    if old_hl is not None:
-        rPr.remove(old_hl)
-    if highlight_hex:
-        hl_el = OxmlElement("a:highlight")
-        srgb_el = OxmlElement("a:srgbClr")
-        srgb_el.set("val", str(highlight_hex).lstrip("#").upper())
-        hl_el.append(srgb_el)
-        anchor_el = next((rPr.find(qn(t)) for t in ("a:latin", "a:ea", "a:cs") if rPr.find(qn(t)) is not None), None)
-        if anchor_el is not None:
-            rPr.insert(list(rPr).index(anchor_el), hl_el)
-        else:
-            rPr.append(hl_el)
     for tag in ("a:ea", "a:cs"):
         el = rPr.find(qn(tag))
         if el is None:
@@ -6506,13 +6489,13 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     s1 = prs.slides.add_slide(blank_layout)
     _ppt_add_tsri_logo(s1)
 
-    leg1 = s1.shapes.add_textbox(Inches(0.08), Inches(0.05), Inches(2.75), Inches(0.95))
+    leg1 = s1.shapes.add_textbox(Inches(0.08), Inches(0.06), Inches(2.2), Inches(0.92))
     tf_l1 = leg1.text_frame
-    tf_l1.word_wrap = False
     tf_l1.margin_left = tf_l1.margin_top = 0
     for idx, (l_txt, l_col) in enumerate([
         ("綠: Normal Run", (0, 153, 68)),
         ("紫: Hold Wafer", (146, 39, 143)),
+        ("紅: Super Hot Run", (220, 0, 0)),
     ]):
         p = tf_l1.paragraphs[0] if idx == 0 else tf_l1.add_paragraph()
         p.space_after = Pt(2)
@@ -6520,25 +6503,12 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         r.text = l_txt
         _ppt_set_run_font(r, font_size=11, bold=True, color=l_col)
 
-    p_l3 = tf_l1.add_paragraph()
-    p_l3.space_after = Pt(2)
-    r_l3_hl = p_l3.add_run()
-    r_l3_hl.text = "黃底紅字"
-    _ppt_set_run_font(r_l3_hl, font_size=11, bold=True, color=(220, 0, 0), highlight_hex="FFFF00")
-    r_l3_rest = p_l3.add_run()
-    r_l3_rest.text = ": 已超過預估出貨日"
-    _ppt_set_run_font(r_l3_rest, font_size=11, bold=True, color=(220, 0, 0))
-
-    tb_t1 = s1.shapes.add_textbox(Inches(2.85), Inches(0.20), Inches(7.63), Inches(0.65))
+    tb_t1 = s1.shapes.add_textbox(Inches(2.80), Inches(0.20), Inches(7.73), Inches(0.65))
     p_t1 = tb_t1.text_frame.paragraphs[0]
     p_t1.alignment = PP_ALIGN.CENTER
     r_t1 = p_t1.add_run()
     r_t1.text = "CMOS Active Interposer Status"
     _ppt_set_run_font(r_t1, font_size=28, bold=True, color=(192, 0, 0))
-
-    div1 = s1.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.02), Inches(13.333), Inches(1.02))
-    div1.line.color.rgb = RGBColor(184, 134, 11)
-    div1.line.width = Pt(2.6)
 
     # 整理 Slide 1 欲顯示的 Shuttle / Team / Wafers 階層結構
     s1_shuttle_blocks = []
@@ -11181,9 +11151,14 @@ def generate_defect_report_pptx_bytes(case_item):
         ],
     )
 
-    # 5. Section 3: Action Item | 異常追蹤與結案 (匯出 Report 時自動預先編好 EVD-(模組代號)-(issue編號號碼))
+    # 5. Section 3: Action Item | 異常追蹤與結案 (若有結案報告自動標示 EVD-(模組代號)-(issue編號號碼))
     ACTION_DEFAULT_STATUS_RGB = (155, 55, 25)
-    evd_cell_txt = derive_evd_id_from_issue_id(issue_id, case_item.get("Module", ""))
+    cr_meta_rpt = case_item.get("closure_meta") or {}
+    evd_cell_txt = (
+        derive_evd_id_from_issue_id(issue_id, case_item.get("Module", ""))
+        if has_valid_closure_report(cr_meta_rpt)
+        else ""
+    )
     _add_sec_heading(5.34, "Action Item | 異常追蹤與結案")
     _build_report_table(
         top_y=5.70,
@@ -17490,23 +17465,18 @@ def render_inline_upload_route_editor(base_df):
     cols_json = json.dumps(cols_all, ensure_ascii=False)
     mods_json = json.dumps(CASE_CENTER_MODULES, ensure_ascii=False)
 
-    ver_u = st.session_state.upload_editor_ver
-    trig_btn_key = f"upload_bridge_trig_btn_{ver_u}"
     st.markdown(
-        f"""
+        """
         <style>
-        div[data-testid="stTextInput"]:has(input[aria-label="__upload_inline_bridge__"]),
-        div[class*="st-key-__upload_inline_bridge_in_"],
-        div[class*="st-key-upload_bridge_trig_btn_"] {{
-            position: fixed !important;
-            left: -9999px !important;
-            top: 0 !important;
-            width: 2px !important;
-            height: 2px !important;
-            opacity: 0.01 !important;
+        div[data-testid="stTextInput"]:has(input[aria-label="__upload_inline_bridge__"]) {
+            position: absolute !important;
+            width: 1px !important;
+            height: 1px !important;
+            opacity: 0 !important;
             overflow: hidden !important;
+            pointer-events: none !important;
             z-index: -1 !important;
-        }}
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -17514,9 +17484,9 @@ def render_inline_upload_route_editor(base_df):
     bridge_payload = st.text_input(
         "__upload_inline_bridge__",
         value="",
-        key=f"__upload_inline_bridge_in_{ver_u}",
+        key=f"__upload_inline_bridge_in_{st.session_state.upload_editor_ver}",
+        label_visibility="collapsed",
     )
-    _bridge_btn_clicked = st.button("__UPLOAD_BRIDGE_TRIGGER__", key=trig_btn_key)
 
     if bridge_payload and bridge_payload.startswith("{"):
         try:
@@ -17678,7 +17648,7 @@ def render_inline_upload_route_editor(base_df):
             <span style="font-size:12px; color:#6c757d;">💡 按住每列最左側 <b>⠿</b> 即可跨多列上下拖曳步驟；點擊右側 <b>+上 / +下</b> 可在任意位置插入步驟，點擊格子可直接編輯文字。</span>
         </div>
 
-        <button type="button" id="main_submit_btn" class="btn-submit" onclick="sendToBackend('submit')">🚀 Check Upload to System (確認上傳至雲端母表)</button>
+        <button type="button" class="btn-submit" onclick="sendToBackend('submit')">🚀 Check Upload to System (確認上傳至雲端母表)</button>
 
     <script>
     const ALL_COLS = {cols_json};
@@ -17934,28 +17904,10 @@ def render_inline_upload_route_editor(base_df):
             auto_renumber: autoRenum,
             rows: rowsData
         }});
-        const submitBtnEl = document.getElementById('main_submit_btn');
-        if (submitBtnEl && modeStr === 'submit') {{
-            submitBtnEl.disabled = true;
-            submitBtnEl.textContent = '⏳ 正在將製程資料寫入雲端試算表，請稍候...';
-            submitBtnEl.style.opacity = '0.75';
-        }}
         const pWin = window.parent;
         const pDoc = pWin.document;
-        const bridgeIn = (
-            pDoc.querySelector('input[aria-label="__upload_inline_bridge__"]') ||
-            pDoc.querySelector('div[class*="st-key-__upload_inline_bridge_in_"] input')
-        );
-        if (!bridgeIn) {{
-            alert('⚠️ 找不到前端上傳橋接元件，請改點選表格下方的備援上傳按鈕。');
-            if (submitBtnEl) {{
-                submitBtnEl.disabled = false;
-                submitBtnEl.textContent = '🚀 Check Upload to System (確認上傳至雲端母表)';
-                submitBtnEl.style.opacity = '1';
-            }}
-            return;
-        }}
-        bridgeIn.focus();
+        const bridgeIn = pDoc.querySelector('input[aria-label="__upload_inline_bridge__"]');
+        if (!bridgeIn) return;
         const prev = bridgeIn.value;
         const proto = pWin.HTMLInputElement ? pWin.HTMLInputElement.prototype : HTMLInputElement.prototype;
         Object.getOwnPropertyDescriptor(proto, 'value').set.call(bridgeIn, payloadStr);
@@ -17964,26 +17916,11 @@ def render_inline_upload_route_editor(base_df):
         }}
         const EvIn = pWin.InputEvent || pWin.Event || Event;
         const EvBase = pWin.Event || Event;
-        bridgeIn.dispatchEvent(new EvIn('input', {{ bubbles: true, cancelable: true }}));
-        bridgeIn.dispatchEvent(new EvBase('change', {{ bubbles: true, cancelable: true }}));
-
-        // 等待 React 18 完成非同步 setState (dirty=true) 後再觸發 Enter / blur 與隱藏按鈕雙重提交
-        setTimeout(() => {{
-            try {{
-                const kd = new (pWin.KeyboardEvent || KeyboardEvent)('keydown', {{
-                    key: 'Enter', code: 'Enter', keyCode: 13, which: 13, charCode: 13, bubbles: true, cancelable: true
-                }});
-                bridgeIn.dispatchEvent(kd);
-                bridgeIn.dispatchEvent(new EvBase('blur', {{ bubbles: true }}));
-            }} catch (e) {{}}
-            setTimeout(() => {{
-                const trigBtn = (
-                    pDoc.querySelector('div[class*="st-key-upload_bridge_trig_btn_"] button') ||
-                    Array.from(pDoc.querySelectorAll('button')).find(b => (b.textContent || '').trim() === '__UPLOAD_BRIDGE_TRIGGER__')
-                );
-                if (trigBtn) trigBtn.click();
-            }}, 70);
-        }}, 80);
+        bridgeIn.dispatchEvent(new EvIn('input', {{ bubbles: true }}));
+        bridgeIn.dispatchEvent(new EvBase('change', {{ bubbles: true }}));
+        bridgeIn.focus();
+        bridgeIn.dispatchEvent(new pWin.KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }}));
+        bridgeIn.dispatchEvent(new EvBase('blur', {{ bubbles: true }}));
     }};
 
     renderTable();
@@ -19197,15 +19134,12 @@ with all_tabs[2]:
                 except Exception as e:
                     st.error(f"Failed to parse file: {str(e)}")
 
-    if st.session_state.get("_last_upload_success_banner"):
-        st.success(st.session_state.pop("_last_upload_success_banner"))
-
     if st.session_state.get("upload_direct_submit_pending") and st.session_state.upload_working_df is not None:
         st.session_state.upload_direct_submit_pending = False
         final_submit_df = st.session_state.upload_working_df.fillna("").copy()
         upload_wafer_col = next((c for c in final_submit_df.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
         if upload_wafer_col in final_submit_df.columns and any(str(w).strip() == "" for w in final_submit_df[upload_wafer_col]):
-            st.error("⚠️ 偵測到尚有空白的 `Wafer ID`！請先於預覽表填妥所有列的 Wafer ID 後再上傳。")
+            st.error("⚠️ 偵測到尚有空白的 `Wafer ID`！請先填妥 Wafer ID 後再上傳。")
         else:
             upload_fco_col = next((c for c in final_submit_df.columns if "check out" in str(c).lower()), "Check out Time")
             if upload_wafer_col in final_submit_df.columns and upload_fco_col in final_submit_df.columns:
@@ -19213,57 +19147,26 @@ with all_tabs[2]:
                     if not grp.empty and str(final_submit_df.at[grp.index[0], upload_fco_col]).strip() == "":
                         final_submit_df.at[grp.index[0], upload_fco_col] = "BANK"
 
-            with st.spinner("⏳ 正在寫入雲端 Google 試算表 (route_template)..."):
-                records_to_upload = final_submit_df.to_dict(orient="records")
-                payload = {"action": "bulk_upload", "data": records_to_upload}
+            with st.spinner("Uploading to Cloud Route Template..."):
+                payload = {"action": "bulk_upload", "data": final_submit_df.to_dict(orient="records")}
                 try:
-                    res = requests.post(MY_ORGANIZATION_GAS_URL, json=payload, timeout=300, allow_redirects=True)
-                    res_txt = (res.text or "").strip()
-                    res_low = res_txt[:300].lstrip().lower()
-                    is_ok_upload = False
-                    inserted_cnt = len(records_to_upload)
-                    try:
-                        rj = res.json()
-                        if isinstance(rj, dict) and rj.get("status") == "Success":
-                            is_ok_upload = True
-                            inserted_cnt = int(rj.get("inserted", inserted_cnt) or inserted_cnt)
-                    except Exception:
-                        if res.status_code == 200 and "Success" in res_txt and not res_low.startswith(("<!doctype", "<html")):
-                            is_ok_upload = True
-
-                    if is_ok_upload:
-                        wids_uploaded = sorted({str(r.get(upload_wafer_col, "")).strip() for r in records_to_upload if str(r.get(upload_wafer_col, "")).strip()})
+                    res = requests.post(MY_ORGANIZATION_GAS_URL, json=payload, timeout=300)
+                    if res.status_code == 200 and "Success" in res.text:
                         st.session_state.upload_working_df = None
                         st.session_state.last_uploaded_file_sig = None
                         st.session_state.upload_editor_ver += 1
                         clear_all_caches_and_overrides()
-                        ok_msg = f"✅ 已成功寫入雲端試算表 `route_template`！共新增 {len(wids_uploaded)} 片晶圓（{', '.join(wids_uploaded[:8])}）、{inserted_cnt} 筆站點資料。"
-                        st.session_state._last_upload_success_banner = ok_msg
-                        st.session_state._instant_toast_msg = ok_msg
+                        st.session_state._instant_toast_msg = "✅ 新晶圓製程已成功上傳至雲端母表！"
                         st.rerun()
-                    elif res_low.startswith("<!doctype html") or res_low.startswith("<html"):
-                        st.error(
-                            "❌ **上傳被 Google 權限或舊版部署攔截（回傳了 HTML 網頁而非寫入結果）！**\n\n"
-                            "請至 Google 試算表點選 **「擴充功能 ➔ Apps Script」** 檢查以下兩點：\n"
-                            "1. 確認 `Code.gs` 已貼上包含 `doPost` / `handleBulkUpload_` 的完整程式碼並按 `Ctrl+S` 儲存。\n"
-                            "2. 點擊右上角 **「部署 ➔ 管理部署作業 ➔ 編輯 (鉛筆圖示)」**，將版本選為 **「新版本 (New version)」**，且 **「誰可以存取」必須設為「所有人 (Anyone)」** 後點擊部署。"
-                        )
                     else:
-                        st.error(f"❌ 雲端試算表寫入失敗 (HTTP {res.status_code})：{res_txt[:300]}")
+                        st.error(f"Upload failed: {res.text}")
                 except Exception as e:
-                    st.error(f"❌ 連線至 Google Apps Script 失敗：{e}")
+                    st.error(f"Network error: {e}")
 
     if st.session_state.upload_working_df is not None:
         st.markdown("---")
         st.markdown("**2. 預覽與編輯上傳內容（直接按住左側 `⠿` 上下拖曳移動步驟、點擊右側 `+上` / `+下` 插入步驟，或直接點擊儲存格修改）**")
         render_inline_upload_route_editor(st.session_state.upload_working_df)
-        if st.button(
-            "📤 備援直接上傳（若未在上方表格內改字、或點擊上方紅色按鈕無反應，可直接點此寫入雲端母表）",
-            key="native_fallback_bulk_upload_btn",
-            use_container_width=True,
-        ):
-            st.session_state.upload_direct_submit_pending = True
-            st.rerun()
 
 # =========================================================================
 # 📦 頁籤 4: Bank Wafers
