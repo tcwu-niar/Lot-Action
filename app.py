@@ -1475,7 +1475,7 @@ components.html(
             }
             pWin.__ccRowClickHandler = function(e) {
                 if (!e || !e.target || !e.target.closest) return;
-                const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl]');
+                const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl], .cc-hist-case-badge[data-cc-target-key], .cc-hist-case-badge[data-cc-target-lbl]');
                 if (rptBtn) {
                     e.preventDefault();
                     e.stopPropagation();
@@ -16474,12 +16474,17 @@ def render_case_center_fragment(
                 else ""
             )
         )
+        clean_wid_hint = (
+            active_srch_hint
+            if (active_srch_hint and not str(active_srch_hint).strip().upper().startswith(("ISS-", "QC-", "ACT-", "EVD-", "SE-")))
+            else ""
+        )
         if st.button("📽️ 生成整合/履歷 PPT", key="cc_top_open_wafer_ppt_dlg_btn", use_container_width=True):
             show_wafer_integration_history_ppt_dialog(
                 ooc_cases_list=ooc_cases_list,
                 defect_cases_list=defect_cases_list,
                 case_db_map=case_db_map,
-                default_search_wid=active_srch_hint,
+                default_search_wid=clean_wid_hint,
             )
     with cc_h2:
         if st.button("Refresh Data", use_container_width=True, key="case_center_refresh"):
@@ -16562,6 +16567,15 @@ def render_case_center_fragment(
             for b_idx, t_it_b in enumerate(tool_detail_map.get(active_mod_for_btns, [])):
                 if st.button(f"CCTOOL-{b_idx}", key=f"cc_hid_tool_{b_idx}_{ver_cur}"):
                     clicked_from_pill = (active_mod_for_btns, t_it_b)
+            mod_tids_u = {str(it["Tool ID"]).strip().upper() for it in tool_detail_map.get(active_mod_for_btns, [])}
+            for d_idx, d_case in enumerate(defect_cases_list):
+                if d_case.get("Module") == active_mod_for_btns or str(d_case.get("Tool ID", "")).strip().upper() in mod_tids_u:
+                    if st.button(f"CCDEF-{d_idx}", key=f"cc_hid_def_{d_idx}_{ver_cur}"):
+                        clicked_abnormal_case = d_case
+            for o_idx, o_case in enumerate(ooc_cases_list):
+                if o_case.get("Module") == active_mod_for_btns or str(o_case.get("Tool ID", "")).strip().upper() in mod_tids_u:
+                    if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
+                        clicked_abnormal_case = o_case
         elif view_mode == "SPC OOC Case":
             for o_idx, o_case in enumerate(ooc_cases_list):
                 if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
@@ -17000,13 +17014,14 @@ def render_case_center_fragment(
                     <table class="cc-detail-table">
                         <thead>
                             <tr>
-                                <th style="width: 6%; text-align: center;">Module</th>
-                                <th style="width: 10%; text-align: center;">Tool ID</th>
-                                <th style="width: 13%;">Tool Name</th>
-                                <th style="width: 7%; text-align: center;">機況</th>
-                                <th style="width: 5%; text-align: center;">WIP</th>
-                                <th style="width: 39%;">機台紀錄</th>
-                                <th style="width: 20%;">Others</th>
+                                <th style="width: 5.5%; text-align: center;">Module</th>
+                                <th style="width: 8.5%; text-align: center;">Tool ID</th>
+                                <th style="width: 11%;">Tool Name</th>
+                                <th style="width: 6.5%; text-align: center;">機況</th>
+                                <th style="width: 4.5%; text-align: center;">WIP</th>
+                                <th style="width: 33%;">機台紀錄</th>
+                                <th style="width: 16.5%;">歷史案件</th>
+                                <th style="width: 14.5%;">Others</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -17079,6 +17094,70 @@ def render_case_center_fragment(
                             rec_html = down_badge_html + "<span style='color:#c92a2a;'>(點擊補充機況與維修/保養進度)</span>"
 
                         others_html = render_case_rich_html(raw_oth)
+
+                        # 自動彙整各 Wafer 在此機台上發生的所有歷史 Issue (格式：Wafer ID - Issue編號)，點擊可直接檢視/編輯該案件
+                        matched_tool_issues = []
+                        for d_i_t, dc_t in enumerate(defect_cases_list):
+                            if _does_case_belong_to_tool_row(dc_t, tid_c, tname_c):
+                                matched_tool_issues.append((
+                                    _case_occurrence_sort_timestamp(dc_t),
+                                    "DEF",
+                                    d_i_t,
+                                    dc_t,
+                                ))
+                        for o_i_t, oc_t in enumerate(ooc_cases_list):
+                            if _does_case_belong_to_tool_row(oc_t, tid_c, tname_c):
+                                matched_tool_issues.append((
+                                    _case_occurrence_sort_timestamp(oc_t),
+                                    "OOC",
+                                    o_i_t,
+                                    oc_t,
+                                ))
+                        matched_tool_issues.sort(key=lambda x: (-x[0], str(x[3].get("wafer_id", "")), str(x[3].get("issue_id", ""))))
+
+                        if matched_tool_issues:
+                            issue_badges_list = []
+                            for _, c_kind_t, orig_idx_t, c_obj_t in matched_tool_issues:
+                                w_lbl_t = str(c_obj_t.get("wafer_id", "")).strip()
+                                i_lbl_t = str(c_obj_t.get("issue_id", "")).strip()
+                                st_t_u = normalize_case_track_status(c_obj_t.get("Status", "Open"))
+                                dt_tip_t = str(c_obj_t.get("Defect Type") or c_obj_t.get("spc_group") or "").strip()
+                                dd_tip_t = str(c_obj_t.get("defect_desc") or "").strip()
+                                ft_tip_t = str(c_obj_t.get("filed_time") or "").strip()
+                                tip_parts = [p for p in (f"[{st_t_u}]", ft_tip_t, f"Step {c_obj_t.get('proc_step', '')}", dt_tip_t, dd_tip_t) if p]
+                                tip_str_t = html_lib.escape(" ｜ ".join(tip_parts))
+                                disp_pair_t = html_lib.escape(f"{w_lbl_t} - {i_lbl_t}")
+                                if c_kind_t == "DEF":
+                                    b_tkey = f"cc_hid_def_{orig_idx_t}_{ver_cur}"
+                                    b_tlbl = f"CCDEF-{orig_idx_t}"
+                                else:
+                                    b_tkey = f"cc_hid_ooc_{orig_idx_t}_{ver_cur}"
+                                    b_tlbl = f"CCOOC-{orig_idx_t}"
+                                if st_t_u == "Open":
+                                    b_css = (
+                                        "background:#fff5f5; color:#c92a2a; border:1px solid #ffa8a8; "
+                                        "font-weight:700;"
+                                    )
+                                    dot_t = "🔴 "
+                                else:
+                                    b_css = (
+                                        "background:#e7f5ff; color:#123552; border:1px solid #a5d8ff; "
+                                        "font-weight:700;"
+                                    )
+                                    dot_t = ""
+                                issue_badges_list.append(
+                                    f"<div style='margin-bottom:4px;'>"
+                                    f"<button type='button' class='cc-no-row-open cc-hist-case-badge' "
+                                    f"data-cc-target-key='{b_tkey}' data-cc-target-lbl='{b_tlbl}' "
+                                    f"title='{tip_str_t}（點擊開啟此案件明細）' "
+                                    f"style='cursor:pointer; padding:2px 8px; border-radius:5px; font-size:12.5px; "
+                                    f"line-height:1.45; text-align:left; display:inline-block; {b_css}'>"
+                                    f"{dot_t}{disp_pair_t}</button></div>"
+                                )
+                            hist_cases_html = "".join(issue_badges_list)
+                        else:
+                            hist_cases_html = "<span style='color:#adb5bd;'>—</span>"
+
                         row_target_key = f"cc_hid_tool_{abs_sub_idx}_{ver_cur}"
                         row_target_lbl = f"CCTOOL-{abs_sub_idx}"
                         span_attr = f" rowspan='{grp_span}'" if grp_span > 1 else ""
@@ -17107,6 +17186,7 @@ def render_case_center_fragment(
                             )
 
                         row_cells.append(f"<td><div class='cc-td-box'>{rec_html}</div></td>")
+                        row_cells.append(f"<td style='vertical-align:top;'><div class='cc-td-box'>{hist_cases_html}</div></td>")
                         row_cells.append(f"<td><div class='cc-td-box'>{others_html}</div></td>")
                         row_cells.append("</tr>")
                         table_parts.append("".join(row_cells))
@@ -17118,19 +17198,19 @@ def render_case_center_fragment(
 
     elif view_mode == "SPC OOC Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        ooc_h1, ooc_h_srch = st.columns([5.60, 1.55], vertical_alignment="center")
+        ooc_h1, ooc_h_srch = st.columns([4.95, 2.20], vertical_alignment="center")
         with ooc_h1:
             st.markdown(
                 f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
                 f"📉 {mod_scope_lbl} — SPC OOC Case 追蹤明細 "
                 f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告）</span></div>",
+                f"（依發生時間排序；點擊列可編輯立案時間、Status、Feedback 與結案報告）</span></div>",
                 unsafe_allow_html=True,
             )
         with ooc_h_srch:
             ooc_wid_q_raw = st.text_input(
                 "ooc_case_wid_search",
-                placeholder="🔎 輸入搜尋 Wafer ID...",
+                placeholder="🔎 搜尋 Issue ID / Wafer ID / Tool ID / SPC Group...",
                 key="cc_ooc_wid_search_input",
                 label_visibility="collapsed",
             )
@@ -17139,21 +17219,21 @@ def render_case_center_fragment(
             (orig_i, c)
             for orig_i, c in enumerate(ooc_cases_list)
             if (not active_mod or c["Module"] == active_mod)
-            and (not ooc_wid_q or ooc_wid_q in str(c.get("wafer_id", "")).strip().upper())
+            and _match_case_multifunction_search(c, ooc_wid_q_raw)
         ]
         if not vis_ooc_pairs:
             if ooc_wid_q:
                 other_mod_hits_o = [
                     c for c in ooc_cases_list
-                    if ooc_wid_q in str(c.get("wafer_id", "")).strip().upper()
+                    if _match_case_multifunction_search(c, ooc_wid_q_raw)
                 ]
                 if active_mod and other_mod_hits_o:
                     st.info(
-                        f"🔎 目前 **{active_mod}** 模組查無 Wafer ID 包含「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case。"
+                        f"🔎 目前 **{active_mod}** 模組查無符合關鍵字「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case。"
                         f"（💡 其他模組共有 {len(other_mod_hits_o)} 件符合，再次點擊上方 Module 總表 `{active_mod}` 取消勾選即可檢視全部模組）"
                     )
                 else:
-                    st.info(f"🔎 查無 Wafer ID 包含「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case 紀錄。")
+                    st.info(f"🔎 查無符合關鍵字「`{ooc_wid_q_raw.strip()}`」的 SPC OOC Case 紀錄。")
             elif active_mod and ooc_cases_list:
                 st.info(f"🎉 目前 **{active_mod}** 模組無任何 SPC OOC Case。（💡 其他模組共有 {len(ooc_cases_list)} 件，可點擊上方 Module 總表切換模組，或再次點擊 `{active_mod}` 取消勾選以檢視全部模組案件）")
             else:
@@ -17318,19 +17398,29 @@ def render_case_center_fragment(
 
     elif view_mode == "Defect Case":
         mod_scope_lbl = f"<span style='color:#0d6efd;'>{html_lib.escape(active_mod)}</span>" if active_mod else "<span style='color:#0d6efd;'>全部模組 (All Modules)</span>"
-        dc_h_title, dc_h_search, dc_h_export = st.columns([4.75, 1.45, 1.35], vertical_alignment="center")
+        dc_h_title, dc_h_sort, dc_h_search, dc_h_export = st.columns([3.70, 1.15, 1.95, 1.25], vertical_alignment="center")
         with dc_h_title:
             st.markdown(
                 f"<div style='font-size: 17px; font-weight: bold; padding-bottom: 2px;'>"
                 f"🔍 {mod_scope_lbl} — Defect Case 追蹤明細 "
                 f"<span style='font-size: 12.5px; font-weight: normal; color: #6c757d;'>"
-                f"（點擊列可編輯立案時間、Status、Feedback 與結案報告；右側可匯出總表 Excel）</span></div>",
+                f"（依發生時間排序；點擊列可編輯案件）</span></div>",
                 unsafe_allow_html=True,
             )
+        with dc_h_sort:
+            st.markdown('<div class="ksr-compact-filter">', unsafe_allow_html=True)
+            def_sort_dir = st.selectbox(
+                "defect_case_time_sort_order",
+                options=["🕒 時間：新 ➔ 舊", "🕒 時間：舊 ➔ 新"],
+                index=0,
+                key="cc_defect_time_sort_dir",
+                label_visibility="collapsed",
+            )
+            st.markdown('</div>', unsafe_allow_html=True)
         with dc_h_search:
             def_wid_q_raw = st.text_input(
                 "defect_case_wid_search",
-                placeholder="🔎 輸入搜尋 Wafer ID...",
+                placeholder="🔎 搜尋 Issue ID / Wafer ID / Tool ID / 類型...",
                 key="cc_defect_wid_search_input",
                 label_visibility="collapsed",
             )
@@ -17352,21 +17442,30 @@ def render_case_center_fragment(
             (orig_i, c)
             for orig_i, c in enumerate(defect_cases_list)
             if (not active_mod or c["Module"] == active_mod)
-            and (not def_wid_q or def_wid_q in str(c.get("wafer_id", "")).strip().upper())
+            and _match_case_multifunction_search(c, def_wid_q_raw)
         ]
+        if "舊 ➔ 新" in str(def_sort_dir):
+            vis_def_pairs.sort(
+                key=lambda pair: (
+                    0 if _case_occurrence_sort_timestamp(pair[1]) > 0 else 1,
+                    _case_occurrence_sort_timestamp(pair[1]),
+                    str(pair[1].get("wafer_id", "")),
+                    _ppt_step_to_int(pair[1].get("step", "0")),
+                )
+            )
         if not vis_def_pairs:
             if def_wid_q:
                 other_mod_hits_d = [
                     c for c in defect_cases_list
-                    if def_wid_q in str(c.get("wafer_id", "")).strip().upper()
+                    if _match_case_multifunction_search(c, def_wid_q_raw)
                 ]
                 if active_mod and other_mod_hits_d:
                     st.info(
-                        f"🔎 目前 **{active_mod}** 模組查無 Wafer ID 包含「`{def_wid_q_raw.strip()}`」的 Defect Case。"
+                        f"🔎 目前 **{active_mod}** 模組查無符合關鍵字「`{def_wid_q_raw.strip()}`」的 Defect Case。"
                         f"（💡 其他模組共有 {len(other_mod_hits_d)} 件符合，再次點擊上方 Module 總表 `{active_mod}` 取消勾選即可檢視全部模組）"
                     )
                 else:
-                    st.info(f"🔎 查無 Wafer ID 包含「`{def_wid_q_raw.strip()}`」的 Defect Case 紀錄。")
+                    st.info(f"🔎 查無符合關鍵字「`{def_wid_q_raw.strip()}`」的 Defect Case 紀錄。")
             elif active_mod and defect_cases_list:
                 st.info(f"🎉 目前 **{active_mod}** 模組無任何 Defect Case。（💡 其他模組共有 {len(defect_cases_list)} 件，可點擊上方 Module 總表切換模組，或再次點擊 `{active_mod}` 取消勾選以檢視全部模組案件）")
             else:
@@ -17592,7 +17691,7 @@ def render_case_center_fragment(
                 }
                 pWin.__ccRowClickHandler = function(e) {
                     if (!e || !e.target || !e.target.closest) return;
-                    const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl]');
+                    const rptBtn = e.target.closest('.cc-rpt-dl-btn[data-cc-target-key], .cc-rpt-dl-btn[data-cc-target-lbl], .cc-crpt-dl-btn[data-cc-target-key], .cc-crpt-dl-btn[data-cc-target-lbl], .cc-hist-case-badge[data-cc-target-key], .cc-hist-case-badge[data-cc-target-lbl]');
                     if (rptBtn) {
                         e.preventDefault();
                         e.stopPropagation();
@@ -17765,6 +17864,96 @@ def render_case_center_fragment(
 # =========================================================================
 # 2.9 SPC Viewer 互動式管制圖、5 點平滑熱力 Wafer Map 與 Data Summary 引擎
 # =========================================================================
+def _case_occurrence_sort_timestamp(c_item):
+    """
+    計算異常案件之發生時間排序時間戳記 (float)：
+    - 若使用者有手動指定立案時間 (`filed_time_custom=True`)，優先採用手動設定之日期 + AM(09:00)/PM(14:00)
+    - 否則優先採用精確檢驗/登記時間 (`detect_time_raw`) -> 立案日期時段 (`filed_time`) -> 最後更新時間 (`updated_at`)
+    """
+    if not isinstance(c_item, dict):
+        return 0.0
+    det_dt = _ppt_parse_dt(c_item.get("detect_time_raw", ""))
+    d_ft, ap_ft = parse_filed_date_ampm(c_item.get("filed_time", ""))
+    ft_dt = (
+        datetime.datetime.combine(d_ft, datetime.time(14 if ap_ft == "PM" else 9, 0, 0))
+        if d_ft is not None
+        else None
+    )
+    if bool(c_item.get("filed_time_custom")) and ft_dt is not None:
+        if det_dt is not None and det_dt.date() == d_ft and ((ap_ft == "AM" and det_dt.hour < 12) or (ap_ft == "PM" and det_dt.hour >= 12)):
+            return det_dt.timestamp()
+        return ft_dt.timestamp()
+    if det_dt is not None:
+        return det_dt.timestamp()
+    if ft_dt is not None:
+        return ft_dt.timestamp()
+    upd_dt = _ppt_parse_dt(c_item.get("updated_at", ""))
+    if upd_dt is not None:
+        return upd_dt.timestamp()
+    return 0.0
+
+def _match_case_multifunction_search(c_item, raw_query):
+    """
+    多功能關鍵字搜尋（支援空白分隔多條件同時比對，不分大小寫）：
+    涵蓋 Issue ID、Wafer ID、Tool ID、Tool Name、Module、製程Section、製程步驟/Recipe、
+    Defect Type / SPC Group、異常事實 (Defect Description)、Status、站點負責人、立案時間、EVD 編號與 Feedback！
+    """
+    q_clean = str(raw_query or "").strip().upper()
+    if not q_clean:
+        return True
+    tokens = [t for t in re.split(r"[\s,，]+", q_clean) if t]
+    if not tokens:
+        return True
+
+    iss_s = str(c_item.get("issue_id", "")).strip()
+    mod_s = str(c_item.get("Module", "")).strip()
+    evd_s = derive_evd_id_from_issue_id(iss_s, mod_s) if iss_s else ""
+    fb_s = "" if is_case_feedback_effectively_empty(c_item.get("_raw_feedback", "")) else strip_case_rich_tags(c_item.get("_raw_feedback", ""))
+
+    searchable_blob = " | ".join([
+        iss_s,
+        str(c_item.get("qc_id", "")),
+        str(c_item.get("act_id", "")),
+        evd_s,
+        str(c_item.get("wafer_id", "")),
+        str(c_item.get("Tool ID", "")),
+        str(c_item.get("Tool Name", "")),
+        mod_s,
+        str(c_item.get("proc_section", "")),
+        f"STEP {c_item.get('proc_step', '')} S{c_item.get('proc_step', '')}",
+        str(c_item.get("proc_step_desc", "")),
+        f"STEP {c_item.get('step', '')} S{c_item.get('step', '')}",
+        str(c_item.get("step_desc", "")),
+        str(c_item.get("issue_recipe", "")),
+        str(c_item.get("current_recipe", "")),
+        str(c_item.get("Defect Type", "")),
+        str(c_item.get("spc_group", "")),
+        str(c_item.get("defect_desc", "")),
+        str(c_item.get("Status", "")),
+        str(c_item.get("filed_time", "")),
+        str(c_item.get("detect_owner", "")),
+        str(c_item.get("proc_owner", "")),
+        fb_s,
+    ]).upper()
+
+    return all(tok in searchable_blob for tok in tokens)
+
+def _does_case_belong_to_tool_row(c_item, row_tid, row_tname):
+    """判定某筆歷史異常案件是否歸屬於機況明細表的該機台列（支援 SE-003 雙腔體 Sputter-Ti/Al 與 Sputter-Cu 精準對應）"""
+    c_tid_u = str(c_item.get("Tool ID", "")).strip().upper()
+    r_tid_u = str(row_tid or "").strip().upper()
+    if not c_tid_u or not r_tid_u or c_tid_u != r_tid_u:
+        return False
+    if r_tid_u == "SE-003":
+        c_tn_u = str(c_item.get("Tool Name", "")).strip().upper()
+        r_tn_u = str(row_tname or "").strip().upper()
+        if c_tn_u and ("&" not in c_tn_u):
+            if "CU" in r_tn_u and "TI" not in r_tn_u:
+                return "CU" in c_tn_u and "TI" not in c_tn_u
+            if "TI" in r_tn_u:
+                return "TI" in c_tn_u or "AL" in c_tn_u
+    return True
+
 def _tool_numeric_sort_key(t_name):
     s = str(t_name).strip()
     m = re.match(r"^([A-Za-z]+)[-\s]*(\d+)(?:[-\s]*(\d+))?", s)
@@ -23400,10 +23589,24 @@ with all_tabs[6]:
                 "_tool_pills": module_tool_pills,
             })
 
-        st_order_cc = {"Open": 0, "Close": 1}
         mod_order_cc = {m: idx_m for idx_m, m in enumerate(CASE_CENTER_MODULES)}
-        ooc_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
-        defect_cases_list.sort(key=lambda c: (st_order_cc.get(c["Status"], 9), mod_order_cc.get(c["Module"], 99)))
+        ooc_cases_list.sort(
+            key=lambda c: (
+                -_case_occurrence_sort_timestamp(c),
+                mod_order_cc.get(c["Module"], 99),
+                str(c.get("wafer_id", "")),
+                _ppt_step_to_int(c.get("step", "0")),
+            )
+        )
+        defect_cases_list.sort(
+            key=lambda c: (
+                -_case_occurrence_sort_timestamp(c),
+                mod_order_cc.get(c["Module"], 99),
+                str(c.get("wafer_id", "")),
+                _ppt_step_to_int(c.get("step", "0")),
+                int(c.get("sub_defect_idx", 1) or 1),
+            )
+        )
 
         st.session_state["_cc_assembled_cache"] = {
             "sig": _cc_cache_sig,
