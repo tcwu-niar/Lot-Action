@@ -655,6 +655,12 @@ def analyze_wafer_rework_log_history(wafer_id, ordered_steps_list, df_logs):
     ltool_col = next((c for c in df_logs.columns if "tool" in str(c).lower()), None)
     lrec_col = next((c for c in df_logs.columns if "recipe" in str(c).lower()), None)
     lspc_col = next((c for c in df_logs.columns if str(c).strip().lower() == "spc data"), None)
+    limg_col = next((c for c in df_logs.columns if str(c).strip().lower() == "result"), None)
+    lspcres_col = next(
+        (c for c in df_logs.columns if str(c).strip().lower() in ("spc/defect result", "spc result", "spc_result", "defect/tool alm")),
+        None,
+    )
+    ldd_col = find_defect_desc_col(df_logs.columns)
 
     if not lw_cols or ls_col not in df_logs.columns:
         return empty_res
@@ -682,6 +688,15 @@ def analyze_wafer_rework_log_history(wafer_id, ordered_steps_list, df_logs):
         tool_v = str(stsnap.get("tool") or (lr.get(ltool_col, "") if (ltool_col and ltool_col in sub_l.columns) else "")).strip()
         rec_v = str(stsnap.get("rec") or (lr.get(lrec_col, "") if (lrec_col and lrec_col in sub_l.columns) else "")).strip()
         spc_v = str(stsnap.get("spc") or (lr.get(lspc_col, "") if (lspc_col and lspc_col in sub_l.columns) else "")).strip()
+        col_img_v = str(lr.get(limg_col, "") if (limg_col and limg_col in sub_l.columns) else "").strip()
+        col_res_v = str(lr.get(lspcres_col, "") if (lspcres_col and lspcres_col in sub_l.columns) else "").strip()
+        col_dd_v = str(lr.get(ldd_col, "") if (ldd_col and ldd_col in sub_l.columns) else "").strip()
+        if col_img_v and not stsnap.get("imgs"):
+            stsnap["imgs"] = col_img_v
+        if col_res_v and not stsnap.get("res"):
+            stsnap["res"] = col_res_v
+        if col_dd_v and not stsnap.get("dd"):
+            stsnap["dd"] = col_dd_v
 
         is_rw_row = (act_u == "REWORK") or bool(re.search(r"^\s*\[Rework", clean_ar, flags=re.IGNORECASE))
         if not is_rw_row and act_u != "TOOL LOG" and sc and rec_v:
@@ -781,7 +796,7 @@ def analyze_wafer_rework_log_history(wafer_id, ordered_steps_list, df_logs):
 
 def is_unarchived_prerework_residual_abn(step_no, cur_rw_run, mother_fco_raw, saved_abn_base, has_explicit_run_key, rw_hist):
     """
-    判定母表某個已重工站點上目前殘留的 Defect / OOC 是否屬於『重工前發生、尚未按封存的舊異常』
+    判定母表某個已重工站點上目前殘留的 Defect / OOC 是否屬於『重工前發生、尚未按封存或事後補登誤寫回母表的第一次舊異常』
     """
     sc = clean_step(step_no)
     if has_explicit_run_key:
@@ -798,12 +813,23 @@ def is_unarchived_prerework_residual_abn(step_no, cur_rw_run, mother_fco_raw, sa
     last_rw_dt = cov_rws[-1]["dt"] if cov_rws else None
     mother_dt = _ppt_parse_dt(mother_fco_raw)
 
+    # 若重工後已有新一輪 Check out 過站紀錄 (post_cos)，且該次重工後 Check out 的快照並未登記為 Defect/OOC
+    # (例如重工後正常過貨 imgs_set=True / res="" 或 Pass)，代表母表上殘留的 Defect/圖片屬於重工前 Run #0 舊異常！
+    if post_cos:
+        last_pco_snap = post_cos[-1].get("stsnap") or {}
+        last_pco_res_u = str(last_pco_snap.get("res", "")).strip().upper()
+        if last_pco_res_u == "PASS" or bool(last_pco_snap.get("imgs_set")) or bool(saved_abn_base):
+            return True
+
     ft_raw = str((saved_abn_base or {}).get("filed_time", "")).strip()
     if ft_raw and ft_raw.upper() != "NONE":
-        d_ft, _ = parse_filed_date_ampm(ft_raw)
+        d_ft, ap_ft = parse_filed_date_ampm(ft_raw)
         if d_ft is not None:
-            if last_rw_dt is not None and d_ft < last_rw_dt.date():
-                return True
+            if last_rw_dt is not None:
+                if d_ft < last_rw_dt.date():
+                    return True
+                if d_ft == last_rw_dt.date() and ap_ft == "AM" and last_rw_dt.hour >= 12:
+                    return True
             if cur_rw_run >= 1 and mother_dt is not None and d_ft < mother_dt.date():
                 return True
 
@@ -2029,6 +2055,9 @@ def _apply_optimistic_route_and_log_patch(
     avail_steps=None,
     spc_val="",
     rework_count_val="",
+    log_result_imgs="",
+    log_spc_result="",
+    log_defect_desc="",
 ):
     """在本地記憶體即時套用母表 (route_template) 與歷史紀錄 (wafer_status) 變更，使畫面 0 延遲反應最新貨況"""
     eff_rw_for_log = str(rework_count_val or "").strip()
@@ -2190,6 +2219,20 @@ def _apply_optimistic_route_and_log_patch(
             new_log["SPC data"] = spc_val
         if lrw_col and lrw_col in df_l.columns and eff_rw_for_log:
             new_log[lrw_col] = eff_rw_for_log
+
+        lres_img_c = next((c for c in df_l.columns if str(c).strip().lower() == "result"), None)
+        lspc_res_c = next(
+            (c for c in df_l.columns if str(c).strip().lower() in ("spc/defect result", "spc result", "spc_result", "defect/tool alm")),
+            None,
+        )
+        ldef_dsc_c = find_defect_desc_col(df_l.columns)
+        if act_u_log not in ("REWORK", "TOOL LOG"):
+            if lres_img_c and log_result_imgs:
+                new_log[lres_img_c] = str(log_result_imgs).strip()
+            if lspc_res_c and log_spc_result:
+                new_log[lspc_res_c] = str(log_spc_result).strip()
+            if ldef_dsc_c and log_defect_desc:
+                new_log[ldef_dsc_c] = str(log_defect_desc).strip()
 
         df_l = pd.concat([df_l, pd.DataFrame([new_log])], ignore_index=True)
         set_optimistic_sheet_df("wafer_status", df_l)
@@ -4053,11 +4096,11 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
         spc_data = st.text_input("**Data**", label_visibility="collapsed")
     with og_d_col2:
         if is_wc_ongoing:
-            st.markdown("**🔍 Wafer Check Result** *(預設 Pass；選 Defect 可登記同站多筆異常)*")
+            st.markdown("**🔍 Defect/Tool ALM (Wafer Check)** *(預設 Pass；選 Defect 可登記同站多筆異常)*")
             og_res_opts = ["Pass", "Defect"]
             def_wc_idx_og = 1 if prev_wc_og == "DEFECT" else 0
         else:
-            st.markdown("**🔍 Check / SPC Result (線上檢驗 / Defect 登記)**")
+            st.markdown("**🔍 Defect/Tool ALM**")
             keep_lbl_og = (
                 f"保持原值 ({prev_res_raw_og})"
                 if prev_res_raw_og and prev_wc_og not in ("PASS", "DEFECT")
@@ -4342,6 +4385,7 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
                         final_cols.append(hn_col_hist)
                                 
                     display_route = enrich_route_df_spc_results(display_route)
+                    display_route = mask_prerework_residual_on_display_route(display_route, tw_id, df_logs_hist)
                     spc_res_col_og = next((c for c in display_route.columns if str(c).strip().lower() in ("spc result", "spc_result")), None)
                     if spc_res_col_og and spc_res_col_og not in final_cols:
                         final_cols.append(spc_res_col_og)
@@ -4367,9 +4411,179 @@ def show_ongoing_action_dialog(tw_id, ts_no, target_row_dict, avail_steps):
 @st.dialog("Edit History Data", width="large")
 def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
     safe_s_no = clean_step(ts_no)
-    st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_s_no}`")
-    st.info("Note: Modifications here will overwrite the Route Template records.")
-    
+    rw_col_hist_dlg = find_rework_col(target_row_dict.keys()) or "Rework次數"
+    curr_rw_hist_str = str(target_row_dict.get(rw_col_hist_dlg, "")).strip()
+    curr_rw_int = parse_rework_int(curr_rw_hist_str)
+
+    rw_badge_h = f" | **Rework次數:** `{curr_rw_int}`" if curr_rw_int > 0 else ""
+    st.markdown(f"**Wafer ID:** `{tw_id}` | **Step:** `{safe_s_no}`{rw_badge_h}")
+
+    # 若此站曾發生 Rework (curr_rw_int >= 1)，支援切換編輯『現行輪次 (重 Run 後過站)』或『歷史輪次 (Rework 前異常)』，兩輪判定/描述/照片完全分開！
+    df_cc_for_h_dlg, _ = fetch_route_data_via_csv("case_center")
+    df_logs_for_h_dlg, _ = fetch_route_data_via_csv("wafer_status")
+
+    arch_runs_lookup = {}
+    if df_cc_for_h_dlg is not None and not df_cc_for_h_dlg.empty:
+        tid_ch = next((c for c in df_cc_for_h_dlg.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        rec_ch = next((c for c in df_cc_for_h_dlg.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        for _, cr_item in df_cc_for_h_dlg.iterrows():
+            rk_u = str(cr_item.get(tid_ch, "")).strip().upper()
+            kp_i = parse_abnormal_case_db_key_parts(rk_u)
+            if kp_i and kp_i["wafer_id"] == str(tw_id).strip().upper() and kp_i["step"] == safe_s_no:
+                st_i, dt_i, fb_i, cr_i, ft_i, sn_i = unpack_abnormal_case_record_with_snap(cr_item.get(rec_ch, ""))
+                r_num_i = int((sn_i or {}).get("rework_run", kp_i["rework_run"]) or 0)
+                if r_num_i < curr_rw_int or (sn_i or {}).get("archived"):
+                    ent_r = arch_runs_lookup.setdefault(r_num_i, {
+                        "kind": kp_i["kind"],
+                        "defect_type": dt_i,
+                        "defect_desc": str((sn_i or {}).get("defect_desc", "")).strip(),
+                        "imgs": [],
+                        "spc_val": str((sn_i or {}).get("spc_val", "")).strip(),
+                        "recipe": str((sn_i or {}).get("step_recipe") or (sn_i or {}).get("proc_recipe") or "").strip(),
+                        "tool": str((sn_i or {}).get("step_tool") or "").strip(),
+                        "db_keys": [],
+                    })
+                    ent_r["db_keys"].append(rk_u)
+                    for iu_s in ((sn_i or {}).get("imgs") or []):
+                        if iu_s and iu_s not in ent_r["imgs"]:
+                            ent_r["imgs"].append(iu_s)
+
+    editing_target_run = curr_rw_int
+    is_editing_past_run = False
+    if curr_rw_int >= 1:
+        run_opts = [curr_rw_int] + list(range(curr_rw_int - 1, -1, -1))
+        def _fmt_run_opt(rn):
+            if rn == curr_rw_int:
+                return f"🟢 現行輪次 (Run #{rn} — 重工後最新過站，對應母表與當輪紀錄)"
+            if rn == 0:
+                return "🟠 第一次過站 / 重工前異常 (Run #0 — 獨立保存於歷史輪次與 Case Center，不影響重工後母表)"
+            return f"🟠 歷史重工輪次 (Run #{rn} — 獨立保存，不影響現行母表)"
+
+        editing_target_run = st.radio(
+            "🔄 此站點曾執行過 Rework，請選擇要獨立編輯的輪次：",
+            options=run_opts,
+            index=0,
+            format_func=_fmt_run_opt,
+            key=f"hist_run_sel_{tw_id}_{safe_s_no}",
+        )
+        is_editing_past_run = (editing_target_run < curr_rw_int)
+
+    if is_editing_past_run:
+        past_info = arch_runs_lookup.get(editing_target_run, {})
+        st.warning(
+            f"📌 目前正在獨立編輯 **Run #{editing_target_run}（重工前歷史輪次）**：此處設定的 `Defect/Tool ALM`、`Defect Description` 與異常照片只會存入歷史輪次與 Case Center 封存案件，**不會把重工後 (Run #{curr_rw_int}) 的母表變回紅底或貼上舊圖片**。"
+        )
+        p_c1, p_c2 = st.columns(2)
+        with p_c1:
+            past_tool = st.text_input(
+                f"Run #{editing_target_run} Process Tool",
+                value=str(past_info.get("tool") or target_row_dict.get("Process Tool", "")),
+                key=f"hist_ptool_{tw_id}_{safe_s_no}_r{editing_target_run}",
+            )
+        with p_c2:
+            df_r_all_dlg, _ = fetch_route_data_via_csv("route_template")
+            def_old_rec = past_info.get("recipe") or lookup_lot_or_builtin_default_recipe(
+                df_r_all_dlg, tw_id, safe_s_no, target_row_dict.get("Step description", ""), past_tool
+            ) or str(target_row_dict.get("Recipe", ""))
+            past_recipe = st.text_input(
+                f"Run #{editing_target_run} Process Recipe (重工前當下 Recipe)",
+                value=str(def_old_rec),
+                key=f"hist_prec_{tw_id}_{safe_s_no}_r{editing_target_run}",
+            )
+
+        pc_d1, pc_d2 = st.columns([1.15, 1.45])
+        with pc_d1:
+            st.markdown(f"**Run #{editing_target_run} SPC Data**")
+            past_spc_val = st.text_input(
+                "Past Run SPC Data",
+                value=str(past_info.get("spc_val", "")),
+                label_visibility="collapsed",
+                key=f"hist_pspc_{tw_id}_{safe_s_no}_r{editing_target_run}",
+            )
+        with pc_d2:
+            st.markdown(f"**🔍 Run #{editing_target_run} Defect/Tool ALM (重工前判定)**")
+            def_p_idx = 0 if (not past_info) else (2 if past_info.get("kind") == "OOC" else 1)
+            past_res_pick = st.radio(
+                "Past Run Defect/Tool ALM",
+                options=["Pass", "Defect", "OOC"],
+                index=def_p_idx,
+                horizontal=True,
+                label_visibility="collapsed",
+                key=f"hist_pres_{tw_id}_{safe_s_no}_r{editing_target_run}",
+            )
+
+        past_raw_imgs = join_result_image_urls(past_info.get("imgs") or [])
+        past_multi_defs = None
+        past_dd_txt = str(past_info.get("defect_desc", ""))
+        past_img_mode = "append" if past_info.get("imgs") else "overwrite"
+        past_up_imgs = []
+
+        if past_res_pick == "Defect":
+            seed_dd_past = past_dd_txt
+            if past_info.get("defect_type") and seed_dd_past and not seed_dd_past.lstrip().startswith("[1]"):
+                seed_dd_past = f"[1] [{past_info['defect_type']}] {seed_dd_past}"
+            elif past_info.get("defect_type") and not seed_dd_past:
+                seed_dd_past = f"[1] [{past_info['defect_type']}]"
+            past_multi_defs = render_multi_defect_editor_ui(
+                f"hist_r{editing_target_run}",
+                tw_id,
+                safe_s_no,
+                seed_dd_past,
+                past_raw_imgs,
+                allow_img_mode_choice=True,
+            )
+        else:
+            st.markdown(f"**📝 Run #{editing_target_run} Defect Description / 備註**")
+            past_dd_txt = st.text_input(
+                "Past Run Defect Description",
+                value=past_dd_txt,
+                label_visibility="collapsed",
+                key=f"hist_pdd_{tw_id}_{safe_s_no}_r{editing_target_run}",
+            )
+            if past_info.get("imgs"):
+                st.caption(f"Run #{editing_target_run} 目前已綁定 **{len(past_info['imgs'])}** 張照片：")
+                st.markdown(render_multi_images_gallery_html(past_raw_imgs, max_w=135, max_h=95), unsafe_allow_html=True)
+                pm_ch = st.radio(
+                    "歷史輪次圖片更新方式：",
+                    options=["➕ 附加新圖片", "🔄 覆蓋現有圖片", "🗑️ 清空此輪圖片"],
+                    index=0,
+                    horizontal=True,
+                    key=f"hist_pimode_{tw_id}_{safe_s_no}_r{editing_target_run}",
+                )
+                past_img_mode = "overwrite" if pm_ch.startswith("🔄") else ("clear" if pm_ch.startswith("🗑️") else "append")
+            past_up_imgs = st.file_uploader(
+                f"上傳 Run #{editing_target_run} 圖片",
+                type=["png", "jpg", "jpeg"],
+                accept_multiple_files=True,
+                disabled=(past_img_mode == "clear"),
+                key=f"hist_pimgs_{tw_id}_{safe_s_no}_r{editing_target_run}",
+            )
+
+        if st.button(f"💾 儲存 Run #{editing_target_run} 歷史輪次判定與描述 (不影響現行母表)", type="primary", use_container_width=True):
+            st.session_state.history_past_run_edit_action = {
+                "w_id": tw_id,
+                "s_no": safe_s_no,
+                "target_run": int(editing_target_run),
+                "tool": past_tool.strip(),
+                "recipe": past_recipe.strip(),
+                "spc": past_spc_val.strip(),
+                "res_pick": past_res_pick,
+                "defect_desc": past_dd_txt.strip(),
+                "multi_defects": past_multi_defs,
+                "imgs": past_up_imgs,
+                "img_mode": past_img_mode,
+                "existing_imgs": list(past_info.get("imgs") or []),
+                "orig_row": target_row_dict,
+            }
+            st.rerun()
+        return
+
+    st.info(
+        "Note: 目前編輯為**最新一輪過站狀態**（將更新母表 `route_template` 與最新一輪過站紀錄；重工前的舊異常與舊照片已獨立封存，不會在此處重複顯示）。"
+        if curr_rw_int >= 1
+        else "Note: Modifications here will overwrite the Route Template records."
+    )
+
     st.markdown("**Process Parameters**")
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -4378,7 +4592,7 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         edit_recipe = st.text_input("Process Recipe", value=str(target_row_dict.get("Recipe", "")))
     with c3:
         edit_cp = st.text_input("Check Point", value=str(target_row_dict.get("Check point", "")))
-    
+
     current_comment = str(target_row_dict.get("SPC data", "")).strip()
     if not current_comment:
         current_comment = str(target_row_dict.get("Comments", "")).strip()
@@ -4398,7 +4612,8 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         st.markdown("**SPC Data**")
         spc_data = st.text_input("Update SPC Data:", value=current_comment, label_visibility="collapsed")
     with cd_res:
-        st.markdown("**🔍 Check / SPC Result (事後補登判定)**")
+        run_tag_lbl = f" (Run #{curr_rw_int} 重工後判定)" if curr_rw_int >= 1 else ""
+        st.markdown(f"**🔍 Defect/Tool ALM{run_tag_lbl}**")
         if is_wc_hist:
             res_opts = ["Pass", "Defect"]
             def_res_idx = 1 if prev_res_u == "DEFECT" else 0
@@ -4412,7 +4627,7 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             else:
                 def_res_idx = 0
         picked_res_opt = st.radio(
-            "Check / SPC Result",
+            "Defect/Tool ALM",
             options=res_opts,
             index=def_res_idx,
             horizontal=True,
@@ -4446,17 +4661,17 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         edit_defect_desc = st.text_input(
             "Update Defect Description:",
             value=prev_def_desc_h,
-            placeholder="可填寫檢驗備註；若需登錄同站多筆 Defect 並分別綁定照片，請先將上方判定選為 Defect...",
+            placeholder="可填寫當輪檢驗備註；若需登錄同站多筆 Defect 並分別綁定照片，請先將上方 Defect/Tool ALM 選為 Defect...",
             label_visibility="collapsed",
             key=f"hist_def_desc_{tw_id}_{safe_s_no}",
         )
-        st.markdown("**Result Images (可一次選取或拖曳多張圖片上傳)**")
+        st.markdown("**Result Images (當輪檢驗圖片 — 可一次選取或拖曳多張圖片上傳)**")
         if existing_img_urls:
-            st.caption(f"目前此站點已儲存 **{len(existing_img_urls)}** 張圖片（點擊縮圖可於新分頁放大檢視）：")
+            st.caption(f"目前此輪已儲存 **{len(existing_img_urls)}** 張圖片（點擊縮圖可於新分頁放大檢視）：")
             st.markdown(render_multi_images_gallery_html(target_row_dict.get("Result", ""), max_w=135, max_h=95), unsafe_allow_html=True)
             img_mode_choice = st.radio(
                 "圖片更新方式：",
-                options=["➕ 附加新圖片（保留現有圖片並新增）", "🔄 覆蓋現有圖片（以新上傳圖片取代）", "🗑️ 清空此站所有圖片"],
+                options=["➕ 附加新圖片（保留現有圖片並新增）", "🔄 覆蓋現有圖片（以新上傳圖片取代）", "🗑️ 清空此輪所有圖片"],
                 index=0,
                 horizontal=True,
                 key=f"hist_img_mode_{tw_id}_{safe_s_no}",
@@ -4475,9 +4690,8 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             disabled=(img_mode == "clear"),
             key=f"hist_img_{tw_id}_{safe_s_no}",
         )
-    
+
     st.markdown("---")
-    df_logs_for_h_dlg, _ = fetch_route_data_via_csv("wafer_status")
     t_fold_h, s_fold_h, l_fold_h, w_fold_h = resolve_tool_log_folder_path(edit_tool, safe_s_no, tw_id)
     st.markdown(
         f"**📂 上傳機台 Log 檔 (Machine / Tool Log — 格式不限，可一次選取或拖曳多個檔案)** "
@@ -4506,8 +4720,6 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
 
     st.markdown("---")
     st.markdown("**Status Management (Rework / Undo)**")
-    rw_col_hist_dlg = find_rework_col(target_row_dict.keys()) or "Rework次數"
-    curr_rw_hist_str = str(target_row_dict.get(rw_col_hist_dlg, "")).strip()
     current_fco = str(target_row_dict.get("Check out Time", "")).strip()
     st_info_c1, st_info_c2 = st.columns([2.2, 1.0], vertical_alignment="center")
     with st_info_c1:
@@ -4519,7 +4731,7 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             placeholder="0",
             key=f"hist_rw_cnt_{tw_id}_{safe_s_no}",
         )
-    
+
     fco_action = st.radio(
         "Modify Check out Time:",
         ["Keep Original (保持原本狀態)", "Set New Date & Time (設定新時間)", "Clear Time (清除時間以退站)"],
@@ -4527,7 +4739,7 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
         label_visibility="collapsed",
         key=f"fco_action_{tw_id}_{ts_no}"
     )
-    
+
     default_date = datetime.datetime.now().date()
     default_time = datetime.datetime.now().time()
     if current_fco:
@@ -4537,21 +4749,21 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             default_time = parsed_dt.time()
         except Exception:
             pass
-            
+
     cd1, cd2 = st.columns(2)
     is_disabled = st.session_state[f"fco_action_{tw_id}_{ts_no}"] != "Set New Date & Time (設定新時間)"
     with cd1:
         sel_date = st.date_input("Select Date", value=default_date, disabled=is_disabled)
     with cd2:
         sel_time = st.time_input("Select Time", value=default_time, step=60, disabled=is_disabled)
-        
+
     if fco_action == "Keep Original (保持原本狀態)":
         edit_fco = current_fco
     elif fco_action == "Clear Time (清除時間以退站)":
         edit_fco = ""
     else:
         edit_fco = f"{sel_date.strftime('%Y-%m-%d')} {sel_time.strftime('%H:%M:%S')}"
-    
+
     if st.button("Confirm and Submit", type="primary", use_container_width=True):
         if picked_res_opt in ("Pass", "Defect"):
             manual_res_choice = picked_res_opt
@@ -4559,6 +4771,16 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             manual_res_choice = "__CLEAR__"
         else:
             manual_res_choice = None
+
+        eff_dd_submit = edit_defect_desc
+        eff_img_mode_submit = img_mode
+        if prev_res_u == "DEFECT" and manual_res_choice in ("Pass", "__CLEAR__"):
+            if eff_dd_submit == prev_def_desc_h and re.match(r"^\s*\[\d+\]\s*\[", eff_dd_submit):
+                eff_dd_submit = ""
+            if curr_rw_int >= 1 and img_mode != "clear" and not result_images:
+                arch0_imgs = set((arch_runs_lookup.get(0) or {}).get("imgs") or [])
+                if arch0_imgs and set(existing_img_urls).issubset(arch0_imgs):
+                    eff_img_mode_submit = "clear"
 
         st.session_state.history_edit_action = {
             "w_id": tw_id,
@@ -4568,11 +4790,11 @@ def show_history_edit_dialog(tw_id, ts_no, target_row_dict):
             "spc_5pts": spc_5pts_hist,
             "is_wafer_check": is_wc_hist,
             "manual_check_res": manual_res_choice,
-            "defect_desc": edit_defect_desc,
+            "defect_desc": eff_dd_submit,
             "multi_defects": hist_multi_defect_items,
             "imgs": result_images,
             "tool_logs": hist_tool_log_files,
-            "img_mode": img_mode,
+            "img_mode": eff_img_mode_submit,
             "existing_imgs": existing_img_urls,
             "tool": edit_tool,
             "recipe": edit_recipe,
@@ -4632,13 +4854,92 @@ def render_ongoing_table_fragment(wip_data_list):
             selected_item['_avail_steps']
         )
 
+def mask_prerework_residual_on_display_route(display_route_in, wafer_id, df_logs, df_cc=None):
+    """
+    若某站點已執行過 Rework (Rework次數 >= 1) 且重工後已重新過站 (post_rw_checkouts)，
+    而母表 route_template 上仍殘留重工前第一次 (Run #0) 的舊 Defect 判定、舊描述或舊圖片，
+    自動在母表檢視與第二次過站預設值中隔離重工前殘留資料（第一次的異常與圖片仍完整保留於歷史輪次與 Case Center）！
+    """
+    if display_route_in is None or display_route_in.empty:
+        return display_route_in
+    df_out = display_route_in.copy()
+    s_col = next((c for c in df_out.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+    f_col = next((c for c in df_out.columns if "check out" in str(c).lower()), "Check out Time")
+    rw_col = find_rework_col(df_out.columns)
+    res_img_col = next((c for c in df_out.columns if str(c).strip().lower() == "result"), None)
+    spc_res_col = next((c for c in df_out.columns if str(c).strip().lower() in ("spc result", "spc_result")), None)
+    dd_col = find_defect_desc_col(df_out.columns)
+    if not rw_col or rw_col not in df_out.columns:
+        return df_out
+
+    ord_steps = [clean_step(x) for x in df_out[s_col].tolist()] if s_col in df_out.columns else []
+    rw_hist = analyze_wafer_rework_log_history(wafer_id, ord_steps, df_logs)
+
+    if df_cc is None:
+        df_cc, _ = fetch_route_data_via_csv("case_center")
+
+    cc_by_step = {}
+    if df_cc is not None and not df_cc.empty:
+        tid_c = next((c for c in df_cc.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+        rec_c = next((c for c in df_cc.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+        wid_u = str(wafer_id or "").strip().upper()
+        for _, cr in df_cc.iterrows():
+            rk = str(cr.get(tid_c, "")).strip().upper()
+            kp = parse_abnormal_case_db_key_parts(rk)
+            if kp and kp["wafer_id"] == wid_u:
+                st_p, dt_p, fb_p, cr_p, ft_p, sn_p = unpack_abnormal_case_record_with_snap(cr.get(rec_c, ""))
+                cc_by_step.setdefault(kp["step"], []).append((kp, st_p, dt_p, ft_p, sn_p or {}))
+
+    for idx in df_out.index:
+        sc = clean_step(df_out.at[idx, s_col]) if s_col in df_out.columns else ""
+        cur_rw = parse_rework_int(df_out.at[idx, rw_col])
+        if cur_rw <= 0 or not sc:
+            continue
+        fco_raw = str(df_out.at[idx, f_col]).strip() if f_col in df_out.columns else ""
+        step_cc_list = cc_by_step.get(sc, [])
+        has_exp_curr_r = any(kp["rework_run"] == cur_rw and not sn.get("archived") for kp, _, _, _, sn in step_cc_list)
+        base_abn = next(({"status": st_p, "filed_time": ft_p} for kp, st_p, _, ft_p, _ in step_cc_list if kp["rework_run"] == 0), {})
+        arch0_imgs = set()
+        for kp, _, _, _, sn in step_cc_list:
+            if kp["rework_run"] < cur_rw or sn.get("archived"):
+                for iu in (sn.get("imgs") or []):
+                    if iu:
+                        arch0_imgs.add(iu)
+
+        is_res_pre = is_unarchived_prerework_residual_abn(
+            sc, cur_rw, fco_raw, base_abn, has_exp_curr_r, rw_hist
+        )
+        post_cos = rw_hist.get("post_rw_checkouts", {}).get(sc, [])
+        last_post_snap = (post_cos[-1].get("stsnap") or {}) if post_cos else {}
+        last_post_res = str(last_post_snap.get("res", "")).strip()
+        last_post_dd = str(last_post_snap.get("dd", "")).strip()
+        last_post_imgs = str(last_post_snap.get("imgs", "")).strip()
+
+        if is_res_pre:
+            if spc_res_col and spc_res_col in df_out.columns:
+                cur_sr_u = str(df_out.at[idx, spc_res_col]).strip().upper()
+                if cur_sr_u in ("DEFECT", "OOC") and last_post_res.upper() not in ("DEFECT", "OOC"):
+                    df_out.at[idx, spc_res_col] = last_post_res if last_post_res else ("Pass" if is_wafer_check_row(df_out.loc[idx].to_dict()) and _ppt_parse_dt(fco_raw) else "")
+            if dd_col and dd_col in df_out.columns and last_post_res.upper() not in ("DEFECT", "OOC"):
+                df_out.at[idx, dd_col] = last_post_dd
+            if res_img_col and res_img_col in df_out.columns and last_post_res.upper() not in ("DEFECT", "OOC"):
+                df_out.at[idx, res_img_col] = last_post_imgs
+        elif res_img_col and res_img_col in df_out.columns and arch0_imgs:
+            cur_m_imgs = parse_result_image_urls(df_out.at[idx, res_img_col])
+            if cur_m_imgs and set(cur_m_imgs).issubset(arch0_imgs) and not last_post_imgs:
+                df_out.at[idx, res_img_col] = ""
+
+    return df_out
+
 @optional_fragment
 def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, has_scrap, wip_is_hold, original_display_route, display_route, hn_col_main, df_logs):
-    col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="上傳的檢驗圖片（若有多張顯示首張縮圖，點選列可於下方檢視全部圖片）")}
+    col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="當輪檢驗圖片（若已重工過貨，僅顯示最新一輪圖片；重工前舊異常圖片請點選該列於下方歷史輪次檢視）")}
     for col_name in display_route_show.columns:
         c_lower = str(col_name).lower().strip()
         if c_lower in ["hold note", "hold_note", "action record"]:
             col_cfg[col_name] = st.column_config.TextColumn("Action Record", width="large")
+        elif c_lower in ("spc result", "spc_result"):
+            col_cfg[col_name] = st.column_config.TextColumn("SPC/Defect Result", help="判斷當輪 Defect/Tool ALM 與 SPC 結果")
         elif c_lower in ["step description", "recipe", "defect description", "defect_description"]:
             col_cfg[col_name] = st.column_config.TextColumn(width="large")
 
@@ -4665,7 +4966,7 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
             selected_idx = selected_route_row["selection"]["rows"][0]
             orig_step_col = next((c for c in original_display_route.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
             target_step_no = clean_step(original_display_route.iloc[selected_idx].get(orig_step_col, ""))
-            target_row_data = original_display_route.iloc[selected_idx].to_dict()
+            target_row_data = display_route.iloc[selected_idx].to_dict()
             if hn_col_main and not str(target_row_data.get(hn_col_main, "")).strip():
                 filled_hn = str(display_route.iloc[selected_idx].get(hn_col_main, "")).strip()
                 if filled_hn:
@@ -4676,6 +4977,8 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
             hc1.markdown(f"<div style='font-size: 20px; font-weight: bold;'>Step {target_step_no} Action History</div>", unsafe_allow_html=True)
             if hc2.button("Edit Data", use_container_width=True, type="secondary", key=f"hist_edit_btn_{search_id}_{target_step_no}"):
                 _reset_defect_dialog_state("hist", search_id, target_step_no)
+                for r_cl_i in range(0, 8):
+                    _reset_defect_dialog_state(f"hist_r{r_cl_i}", search_id, target_step_no)
                 show_history_edit_dialog(search_id, target_step_no, target_row_data)
             
             ord_steps_here = [clean_step(x) for x in original_display_route[orig_step_col].tolist()] if orig_step_col in original_display_route.columns else []
@@ -4695,23 +4998,29 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                         span_rw_mask = w_sub_logs.index.isin(cov_rw_indices)
                         step_logs = w_sub_logs[exact_step_mask | span_rw_mask]
 
-            mother_row_cur = original_display_route.iloc[selected_idx]
-            mother_result_val = str(mother_row_cur.get("Result", "")).strip()
+            raw_mother_row = original_display_route.iloc[selected_idx]
+            clean_curr_row = display_route.iloc[selected_idx]
+            raw_mother_result_val = str(raw_mother_row.get("Result", "")).strip()
+            mother_result_val = str(clean_curr_row.get("Result", "")).strip()
             parsed_mother_imgs = parse_result_image_urls(mother_result_val)
-            mother_tool_val = str(mother_row_cur.get("Process Tool", "")).strip()
-            mother_recipe_val = str(mother_row_cur.get("Recipe", "")).strip()
-            mother_desc_val = str(mother_row_cur.get("Step description", "")).strip()
-            mother_fco_val = str(mother_row_cur.get("Check out Time", "")).strip()
+            mother_tool_val = str(clean_curr_row.get("Process Tool", "")).strip()
+            mother_recipe_val = str(clean_curr_row.get("Recipe", "")).strip()
+            mother_desc_val = str(clean_curr_row.get("Step description", "")).strip()
+            mother_fco_val = str(clean_curr_row.get("Check out Time", "")).strip()
             spc_res_col_m = next((c for c in original_display_route.columns if str(c).strip().lower() in ("spc result", "spc_result")), "SPC Result")
-            mother_spc_res_u = str(mother_row_cur.get(spc_res_col_m, "")).strip().upper()
+            dd_col_m = find_defect_desc_col(original_display_route.columns) or "Defect Description"
+            raw_mother_spc_res = str(raw_mother_row.get(spc_res_col_m, "")).strip()
+            raw_mother_dd = str(raw_mother_row.get(dd_col_m, "")).strip()
+            curr_mother_spc_res = str(clean_curr_row.get(spc_res_col_m, "")).strip()
+            curr_mother_dd = str(clean_curr_row.get(dd_col_m, "")).strip()
 
-            mother_spc_val = str(mother_row_cur.get("SPC data", "")).strip()
+            mother_spc_val = str(clean_curr_row.get("SPC data", "")).strip()
             if not mother_spc_val:
-                mother_spc_val = str(mother_row_cur.get("Comments", "")).strip()
+                mother_spc_val = str(clean_curr_row.get("Comments", "")).strip()
             if not mother_spc_val:
-                mother_spc_val = str(mother_row_cur.get("備註", "")).strip()
+                mother_spc_val = str(clean_curr_row.get("備註", "")).strip()
             mother_rw_col = find_rework_col(original_display_route.columns)
-            mother_rw_val = str(mother_row_cur.get(mother_rw_col, "")).strip() if mother_rw_col else ""
+            mother_rw_val = str(clean_curr_row.get(mother_rw_col, "")).strip() if mother_rw_col else ""
             mother_rw_int = parse_rework_int(mother_rw_val)
 
             archived_run_info_map = {}
@@ -4730,17 +5039,29 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                             has_explicit_r_key_here = True
                         if kp_h["rework_run"] == 0 and not saved_base_abn_here:
                             saved_base_abn_here = {"status": st_p_h, "filed_time": ft_p_h}
-                        if sn_h:
-                            r_run_k = int(sn_h.get("rework_run", kp_h["rework_run"]) or 0)
-                            slot_info = archived_run_info_map.setdefault(r_run_k, {"imgs": [], "recipe": "", "tool": "", "spc_val": ""})
-                            for iu in (sn_h.get("imgs") or []):
+                        r_run_k = int((sn_h or {}).get("rework_run", kp_h["rework_run"]) or 0)
+                        if sn_h or r_run_k < mother_rw_int:
+                            slot_info = archived_run_info_map.setdefault(
+                                r_run_k,
+                                {"imgs": [], "recipe": "", "tool": "", "spc_val": "", "res": "", "dd": ""},
+                            )
+                            if not slot_info["res"]:
+                                slot_info["res"] = "OOC" if kp_h["kind"] == "OOC" else "Defect"
+                            dd_cand = str((sn_h or {}).get("defect_desc") or "").strip()
+                            if dt_p_h and dd_cand and not dd_cand.lstrip().startswith("["):
+                                dd_cand = f"[{dt_p_h}] {dd_cand}"
+                            elif dt_p_h and not dd_cand:
+                                dd_cand = f"[{dt_p_h}]"
+                            if dd_cand and dd_cand not in slot_info["dd"]:
+                                slot_info["dd"] = f"{slot_info['dd']}；{dd_cand}".strip("；") if slot_info["dd"] else dd_cand
+                            for iu in ((sn_h or {}).get("imgs") or []):
                                 if iu and iu not in slot_info["imgs"]:
                                     slot_info["imgs"].append(iu)
-                            if sn_h.get("step_recipe") and not slot_info["recipe"]:
+                            if (sn_h or {}).get("step_recipe") and not slot_info["recipe"]:
                                 slot_info["recipe"] = str(sn_h["step_recipe"]).strip()
-                            if sn_h.get("step_tool") and not slot_info["tool"]:
+                            if (sn_h or {}).get("step_tool") and not slot_info["tool"]:
                                 slot_info["tool"] = str(sn_h["step_tool"]).strip()
-                            if sn_h.get("spc_val") and not slot_info["spc_val"]:
+                            if (sn_h or {}).get("spc_val") and not slot_info["spc_val"]:
                                 slot_info["spc_val"] = str(sn_h["spc_val"]).strip()
 
             rework_prev_rec_by_run = {}
@@ -4750,8 +5071,7 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     rework_prev_rec_by_run[max(0, int(rw_ev_h["rw_num"]) - 1)] = str(pm_h[target_step_no]).strip()
 
             is_legacy_prerework_abn_here = (
-                (mother_spc_res_u in ("DEFECT", "OOC"))
-                and (not archived_run_info_map)
+                (raw_mother_spc_res.upper() in ("DEFECT", "OOC"))
                 and is_unarchived_prerework_residual_abn(
                     target_step_no,
                     mother_rw_int,
@@ -4761,6 +5081,17 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     rw_hist_here,
                 )
             )
+            if is_legacy_prerework_abn_here:
+                slot0 = archived_run_info_map.setdefault(
+                    0, {"imgs": [], "recipe": "", "tool": "", "spc_val": "", "res": "", "dd": ""}
+                )
+                if not slot0["res"]:
+                    slot0["res"] = raw_mother_spc_res
+                if raw_mother_dd and not slot0["dd"]:
+                    slot0["dd"] = raw_mother_dd
+                for iu0 in parse_result_image_urls(raw_mother_result_val):
+                    if iu0 not in slot0["imgs"]:
+                        slot0["imgs"].append(iu0)
 
             if not step_logs.empty:
                 rec_col_log = find_log_record_col(step_logs.columns)
@@ -4769,6 +5100,12 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                 act_log_col = next((c for c in step_logs.columns if str(c).strip().lower() == "action"), "Action")
                 tool_log_col = next((c for c in step_logs.columns if "tool" in str(c).lower()), None)
                 recipe_log_col = next((c for c in step_logs.columns if "recipe" in str(c).lower()), None)
+                res_img_log_col = next((c for c in step_logs.columns if str(c).strip().lower() == "result"), None)
+                spc_res_log_col = next(
+                    (c for c in step_logs.columns if str(c).strip().lower() in ("spc/defect result", "spc result", "spc_result", "defect/tool alm")),
+                    None,
+                )
+                dd_log_col = find_defect_desc_col(step_logs.columns)
 
                 df_r_all_for_hist, _ = fetch_route_data_via_csv("route_template")
                 tpl_rec_fallback = lookup_lot_or_builtin_default_recipe(
@@ -4796,21 +5133,34 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     else:
                         last_post_rw_co_idx = i_pos
 
-                html_parts = ['<div class="rwd-table-scroll" style="font-size: 14px;"><table style="width: 100%; min-width: 860px; border-collapse: collapse; border: 1px solid #ddd;">']
+                html_parts = ['<div class="rwd-table-scroll" style="font-size: 13.5px;"><table style="width: 100%; min-width: 1040px; border-collapse: collapse; border: 1px solid #ddd;">']
                 html_parts.append(
                     '<tr style="background-color: #f8f9fa; color: #333;">'
-                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 11%;">動作 (Action)</th>'
-                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 15%;">日期與時間</th>'
-                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 18%;">Process Tool / Recipe</th>'
-                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 22%;">Action Record</th>'
-                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 8%;">Rework次數</th>'
-                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 10%;">SPC data</th>'
-                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 16%;">Result (當輪檢驗圖片)</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 9%;">動作 (Action)</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 13%;">日期與時間</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 15%;">Process Tool / Recipe</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 18%;">Action Record</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 7%;">Rework次數</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 8%;">SPC data</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 9%;">SPC/Defect Result</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 14%;">Defect Description</th>'
+                    '<th style="padding: 10px; border: 1px solid #ddd; text-align: center; width: 14%;">Result (當輪檢驗圖片)</th>'
                     '</tr>'
                 )
 
                 running_rw_stage = 0
                 last_seen_recipe = None
+
+                def _fmt_res_badge_html(res_str):
+                    ru = str(res_str or "").strip().upper()
+                    if ru == "PASS":
+                        return "<span style='background:#d3f9d8; color:#2b8a3e; padding:2px 8px; border-radius:10px; font-weight:700; font-size:12px;'>Pass</span>"
+                    if ru in ("DEFECT", "OOC"):
+                        lbl_r = "OOC" if ru == "OOC" else "Defect"
+                        return f"<span style='background:#ffe3e3; color:#c92a2a; padding:2px 8px; border-radius:10px; font-weight:700; font-size:12px;'>{lbl_r}</span>"
+                    if str(res_str or "").strip():
+                        return html_lib.escape(str(res_str).strip())
+                    return "<span style='color:#adb5bd;'>—</span>"
 
                 for row_pos_i, log_row in enumerate(step_log_records):
                     is_rw_here = is_rw_flags[row_pos_i]
@@ -4850,6 +5200,9 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     arch_info = archived_run_info_map.get(row_run_idx, {})
                     log_direct_tool = str(log_row.get(tool_log_col, "")).strip() if tool_log_col else ""
                     log_direct_rec = str(log_row.get(recipe_log_col, "")).strip() if recipe_log_col else ""
+                    log_direct_img = str(log_row.get(res_img_log_col, "")).strip() if res_img_log_col else ""
+                    log_direct_sres = str(log_row.get(spc_res_log_col, "")).strip() if spc_res_log_col else ""
+                    log_direct_dd = str(log_row.get(dd_log_col, "")).strip() if dd_log_col else ""
 
                     if act_u_row in ("REWORK", "TOOL LOG"):
                         tool_rec_html = "<span style='color:#adb5bd;'>—</span>"
@@ -4897,11 +5250,13 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                     elif is_latest_run_row and not is_legacy_prerework_abn_here:
                         spc_val = mother_spc_val
                     elif is_legacy_prerework_abn_here and row_pos_i == last_pre_rw_co_idx:
-                        spc_val = mother_spc_val
+                        spc_val = str(raw_mother_row.get("SPC data", "")).strip()
                     else:
                         spc_val = ""
 
                     if act_u_row == "TOOL LOG":
+                        row_sres_html = "<span style='color:#adb5bd;'>—</span>"
+                        row_dd_html = "<span style='color:#adb5bd;'>—</span>"
                         row_result_html = "<span style='color:#adb5bd;'>—</span>"
                     elif act_u_row == "REWORK":
                         prev_run_arch = archived_run_info_map.get(max(0, row_run_idx - 1), {})
@@ -4910,26 +5265,61 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                             and str(step_log_records[p_chk].get(act_log_col, "")).strip().upper() not in ("TOOL LOG", "HOLD", "UNHOLD", "BANK", "SKIP")
                             for p_chk in range(row_pos_i)
                         )
-                        if (not has_prior_co_for_run) and prev_run_arch.get("imgs"):
-                            row_result_html = render_multi_images_gallery_html(
-                                join_result_image_urls(prev_run_arch["imgs"]), max_w=115, max_h=80
+                        if (not has_prior_co_for_run) and (prev_run_arch.get("res") or prev_run_arch.get("dd") or prev_run_arch.get("imgs")):
+                            row_sres_html = (
+                                "<div style='font-size:11px; color:#868e96; margin-bottom:2px;'>重工前 (Run #0)</div>"
+                                + _fmt_res_badge_html(prev_run_arch.get("res", ""))
                             )
+                            p_dd_s = str(prev_run_arch.get("dd", "")).strip()
+                            row_dd_html = html_lib.escape(p_dd_s) if p_dd_s else "<span style='color:#adb5bd;'>—</span>"
+                            if prev_run_arch.get("imgs"):
+                                row_result_html = render_multi_images_gallery_html(
+                                    join_result_image_urls(prev_run_arch["imgs"]), max_w=110, max_h=78
+                                )
+                            else:
+                                row_result_html = "<span style='color:#adb5bd;'>—</span>"
                         else:
+                            row_sres_html = "<span style='color:#adb5bd;'>—</span>"
+                            row_dd_html = "<span style='color:#adb5bd;'>—</span>"
                             row_result_html = "<span style='color:#adb5bd;'>—</span>"
                     else:
-                        if row_stsnap.get("imgs_set") or row_stsnap.get("imgs"):
+                        if log_direct_sres:
+                            row_sres_val = log_direct_sres
+                        elif row_stsnap.get("res"):
+                            row_sres_val = str(row_stsnap["res"]).strip()
+                        elif not is_latest_run_row:
+                            row_sres_val = str(arch_info.get("res") or "Pass").strip()
+                        elif is_latest_run_row and (last_post_rw_co_idx is None or row_pos_i == last_post_rw_co_idx):
+                            row_sres_val = curr_mother_spc_res
+                        else:
+                            row_sres_val = ""
+
+                        if log_direct_dd:
+                            row_dd_val = log_direct_dd
+                        elif row_stsnap.get("dd"):
+                            row_dd_val = str(row_stsnap["dd"]).strip()
+                        elif not is_latest_run_row:
+                            row_dd_val = str(arch_info.get("dd") or "").strip()
+                        elif is_latest_run_row and (last_post_rw_co_idx is None or row_pos_i == last_post_rw_co_idx):
+                            row_dd_val = curr_mother_dd
+                        else:
+                            row_dd_val = ""
+
+                        if log_direct_img:
+                            row_imgs_str = log_direct_img
+                        elif row_stsnap.get("imgs_set") or row_stsnap.get("imgs"):
                             row_imgs_str = str(row_stsnap.get("imgs") or "").strip()
-                        elif arch_info.get("imgs"):
+                        elif not is_latest_run_row and arch_info.get("imgs"):
                             row_imgs_str = join_result_image_urls(arch_info["imgs"])
-                        elif is_legacy_prerework_abn_here:
-                            row_imgs_str = mother_result_val if (row_pos_i == last_pre_rw_co_idx) else ""
                         elif is_latest_run_row and (last_post_rw_co_idx is None or row_pos_i == last_post_rw_co_idx):
                             row_imgs_str = mother_result_val
                         else:
                             row_imgs_str = ""
 
+                        row_sres_html = _fmt_res_badge_html(row_sres_val)
+                        row_dd_html = html_lib.escape(row_dd_val) if row_dd_val else "<span style='color:#adb5bd;'>—</span>"
                         if parse_result_image_urls(row_imgs_str):
-                            row_result_html = render_multi_images_gallery_html(row_imgs_str, max_w=115, max_h=80)
+                            row_result_html = render_multi_images_gallery_html(row_imgs_str, max_w=110, max_h=78)
                         elif row_imgs_str:
                             row_result_html = html_lib.escape(row_imgs_str)
                         else:
@@ -4962,6 +5352,8 @@ def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, ha
                         f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center; color: {text_color}; font-weight: bold;">{action_rec_html}</td>'
                         f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{rw_disp_html}</td>'
                         f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{html_lib.escape(spc_val)}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{row_sres_html}</td>'
+                        f'<td style="padding: 10px; border: 1px solid #ddd; text-align: left; font-size: 12.5px;">{row_dd_html}</td>'
                         f'<td style="padding: 10px; border: 1px solid #ddd; text-align: center;">{row_result_html}</td>'
                         f'</tr>'
                     )
@@ -18943,7 +19335,14 @@ with all_tabs[0]:
         og_desc_q = requests.utils.quote(str(pa["orig_row"].get("Step description", pa["orig_row"].get("Step Description", ""))).strip())
         og_tool_q = requests.utils.quote(str(pa.get("tool", "")).strip())
         og_rec_q = requests.utils.quote(str(pa.get("recipe", "")).strip())
-        og_meta_qs = f"&module={og_mod_q}&step_desc={og_desc_q}&tool={og_tool_q}&recipe={og_rec_q}"
+        og_resimg_clean = "" if eff_res_img_for_snap == "__EMPTY__" else eff_res_img_for_snap
+        og_sres_q = requests.utils.quote(str(desired_spc_res_og or "").strip())
+        og_dd_q = requests.utils.quote(str(eff_def_desc_og or "").strip())
+        og_rimg_q = requests.utils.quote(str(og_resimg_clean or "").strip())
+        og_meta_qs = (
+            f"&module={og_mod_q}&step_desc={og_desc_q}&tool={og_tool_q}&recipe={og_rec_q}"
+            f"&spc_result={og_sres_q}&defect_desc={og_dd_q}&result_img={og_rimg_q}&rework_count={curr_rw_run_og}"
+        )
 
         if act == "Check out":
             urls_to_send.append(f"{MY_ORGANIZATION_GAS_URL}?wafer_id={enc_w_id}&step_no={enc_s_no}&action=Check%20out&comment={enc_comment}&time={enc_time}{og_meta_qs}")
@@ -19127,7 +19526,10 @@ with all_tabs[0]:
             jump_step=pa.get("jump_step", ""),
             avail_steps=pa.get("avail_steps", []),
             spc_val=new_spc_val,
-            rework_count_val=locals().get("expected_rw_cnt_str", ""),
+            rework_count_val=(locals().get("expected_rw_cnt_str", "") or (str(curr_rw_run_og) if curr_rw_run_og > 0 else "")),
+            log_result_imgs=local_col_updates.get("Result", orig_res_cell_og) if act == "Check out" else "",
+            log_spc_result=desired_spc_res_og if act == "Check out" else "",
+            log_defect_desc=eff_def_desc_og if act == "Check out" else "",
         )
         if tool_log_payloads_og:
             tf_o, sf_o, lf_o, wf_o = resolve_tool_log_folder_path(pa["tool"], pa["s_no"], pa["w_id"])
@@ -19213,7 +19615,10 @@ with all_tabs[0]:
                         upd_co_cmt = requests.utils.quote(append_step_snapshot_to_comment(raw_cmt_base, upd_tag))
                         final_urls = [
                             (
-                                f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&action=Check%20out&comment={upd_co_cmt}&time={enc_t_snap}&tool={requests.utils.quote(tool_snap_co)}&recipe={requests.utils.quote(rec_snap_co)}"
+                                f"{MY_ORGANIZATION_GAS_URL}?wafer_id={ew}&step_no={es}&action=Check%20out&comment={upd_co_cmt}&time={enc_t_snap}"
+                                f"&tool={requests.utils.quote(tool_snap_co)}&recipe={requests.utils.quote(rec_snap_co)}"
+                                f"&spc_result={requests.utils.quote(res_snap_co)}&defect_desc={requests.utils.quote(dd_snap_co)}"
+                                f"&result_img={requests.utils.quote(cloud_imgs_for_co)}&rework_count={run_snap_co}"
                                 if "&action=Check%20out&" in u_item else u_item
                             )
                             for u_item in final_urls
@@ -19228,6 +19633,32 @@ with all_tabs[0]:
                     u_err = _run_sequential_gas_urls(final_urls)
                     if u_err:
                         err_parts.append(u_err)
+                if co_tm_curr:
+                    cloud_curr_imgs = (
+                        locals().get("merged_tagged_h")
+                        if mdef_plan is not None
+                        else (locals().get("merged_str") if img_pls else opt_imgs_curr_s)
+                    )
+                    try:
+                        requests.post(
+                            MY_ORGANIZATION_GAS_URL,
+                            json={
+                                "action": "update_wafer_status_run_log",
+                                "wafer_id": w_str_snap,
+                                "step_no": gas_safe_step(s_str_snap),
+                                "target_run": curr_run_snap,
+                                "match_time": co_tm_curr,
+                                "spc_result": sres_curr_s,
+                                "defect_desc": dd_curr_s,
+                                "result_img": str(cloud_curr_imgs or ""),
+                                "spc_data": spc_curr_s,
+                                "tool": t_str_snap,
+                                "recipe": rec_curr_s,
+                            },
+                            timeout=25,
+                        )
+                    except Exception:
+                        pass
                 if spc_pl is not None:
                     r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
                     if not (r_spc.status_code == 200 and "Success" in r_spc.text):
@@ -19388,6 +19819,219 @@ with all_tabs[0]:
 with all_tabs[1]:
     st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Wafer History</div>", unsafe_allow_html=True)
     
+    def _patch_wafer_status_run_row_local(w_id_p, s_no_p, target_run_p, spc_res_p, def_desc_p, res_imgs_p, spc_data_p="", tool_p="", rec_p=""):
+        """在本地記憶體 wafer_status 中針對指定重工輪次 (target_run_p) 的過站列更新 J(Result)、M(SPC/Defect Result)、N(Defect Description) 與 [STSNAP:...]"""
+        df_l_c, _ = fetch_route_data_via_csv("wafer_status")
+        if df_l_c is None or df_l_c.empty:
+            return None
+        df_l_m = df_l_c.copy()
+        lw_c = [c for c in df_l_m.columns if "wafer" in str(c).lower() or "晶圓" in str(c)]
+        ls_c = next((c for c in df_l_m.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+        la_c = next((c for c in df_l_m.columns if str(c).strip().lower() == "action"), "Action")
+        lr_c = find_log_record_col(df_l_m.columns)
+        lrw_c = find_rework_col(df_l_m.columns)
+        limg_c = next((c for c in df_l_m.columns if str(c).strip().lower() == "result"), None)
+        lsres_c = next((c for c in df_l_m.columns if str(c).strip().lower() in ("spc/defect result", "spc result", "spc_result", "defect/tool alm")), None)
+        ldd_c = find_defect_desc_col(df_l_m.columns)
+        lt_c = next((c for c in df_l_m.columns if "check out" in str(c).lower()), "Check out Time")
+        if not lw_c or ls_c not in df_l_m.columns:
+            return None
+
+        wid_u = str(w_id_p).strip().upper()
+        st_c = clean_step(s_no_p)
+        sub_idx_list = df_l_m.index[df_l_m[lw_c[0]].astype(str).str.strip().str.upper() == wid_u].tolist()
+        if not sub_idx_list:
+            return None
+
+        running_rw = 0
+        matched_row_idx = None
+        for r_i in sub_idx_list:
+            sc_i = clean_step(df_l_m.at[r_i, ls_c])
+            act_i = str(df_l_m.at[r_i, la_c]).strip().upper() if la_c in df_l_m.columns else ""
+            ar_i = str(df_l_m.at[r_i, lr_c]).strip() if lr_c in df_l_m.columns else ""
+            cl_ar_i, snap_i = unpack_step_run_snapshot_from_record(ar_i)
+            is_rw_i = (act_i == "REWORK") or bool(re.search(r"^\s*\[Rework", cl_ar_i, flags=re.IGNORECASE))
+            rw_v_i = parse_rework_int(df_l_m.at[r_i, lrw_c]) if (lrw_c and lrw_c in df_l_m.columns) else 0
+            if is_rw_i:
+                if rw_v_i <= 0:
+                    m_rn_i = re.search(r"Rework\s*#(\d+)", cl_ar_i, flags=re.IGNORECASE)
+                    rw_v_i = int(m_rn_i.group(1)) if m_rn_i else (running_rw + 1)
+                if sc_i == st_c or f"Step {st_c}" in cl_ar_i:
+                    running_rw = max(running_rw, rw_v_i)
+                continue
+            if sc_i != st_c or act_i in ("TOOL LOG", "HOLD", "UNHOLD", "BANK", "SKIP"):
+                continue
+            row_run_here = rw_v_i if (lrw_c and str(df_l_m.at[r_i, lrw_c]).strip() != "") else int(snap_i.get("run", running_rw) or 0)
+            if row_run_here == int(target_run_p):
+                matched_row_idx = r_i
+
+        if matched_row_idx is None:
+            return None
+
+        if limg_c:
+            df_l_m.at[matched_row_idx, limg_c] = str(res_imgs_p or "").strip()
+        if lsres_c:
+            df_l_m.at[matched_row_idx, lsres_c] = str(spc_res_p or "").strip()
+        if ldd_c:
+            df_l_m.at[matched_row_idx, ldd_c] = str(def_desc_p or "").strip()
+        if spc_data_p != "" and "SPC data" in df_l_m.columns:
+            df_l_m.at[matched_row_idx, "SPC data"] = str(spc_data_p).strip()
+        if lr_c in df_l_m.columns:
+            old_ar = str(df_l_m.at[matched_row_idx, lr_c])
+            cl_old, old_sn = unpack_step_run_snapshot_from_record(old_ar)
+            new_tag = pack_step_run_snapshot_tag(
+                tool=tool_p or old_sn.get("tool", ""),
+                recipe=rec_p or old_sn.get("rec", ""),
+                imgs_raw=(str(res_imgs_p).strip() if str(res_imgs_p or "").strip() else "__EMPTY__"),
+                spc_result=spc_res_p,
+                defect_desc=def_desc_p,
+                spc_data=(spc_data_p if spc_data_p != "" else old_sn.get("spc", "")),
+                rework_run=int(target_run_p),
+            )
+            df_l_m.at[matched_row_idx, lr_c] = append_step_snapshot_to_comment(cl_old, new_tag)
+        set_optimistic_sheet_df("wafer_status", df_l_m)
+        return str(df_l_m.at[matched_row_idx, lt_c]).strip() if lt_c in df_l_m.columns else ""
+
+    if "history_past_run_edit_action" in st.session_state:
+        ppa = st.session_state.pop("history_past_run_edit_action")
+        tw_tz_pr = datetime.timezone(datetime.timedelta(hours=8))
+        now_pr_str = datetime.datetime.now(tw_tz_pr).strftime("%Y-%m-%d %H:%M:%S")
+        wid_pr = str(ppa["w_id"]).strip()
+        sno_pr = clean_step(ppa["s_no"])
+        trun_pr = int(ppa.get("target_run", 0) or 0)
+        res_pick_pr = str(ppa.get("res_pick") or "Pass").strip()
+
+        mdefs_pr = ppa.get("multi_defects")
+        mdef_plan_pr = None
+        img_pls_pr = []
+        ex_imgs_pr = list(ppa.get("existing_imgs") or [])
+        img_mode_pr = str(ppa.get("img_mode") or "append")
+
+        if mdefs_pr and res_pick_pr == "Defect":
+            eff_dd_pr, opt_res_pr, mdef_plan_pr, has_up_pr = prepare_multi_defect_submission(mdefs_pr)
+            if not has_up_pr:
+                mdef_plan_pr = None
+        else:
+            eff_dd_pr = str(ppa.get("defect_desc") or "").strip()
+            opt_durls_pr = []
+            if img_mode_pr != "clear":
+                for f_p in (ppa.get("imgs") or []):
+                    if f_p is not None:
+                        rb_p = f_p.getvalue()
+                        if rb_p:
+                            mt_p = getattr(f_p, "type", "") or "image/png"
+                            img_pls_pr.append((rb_p, mt_p))
+                            opt_durls_pr.append(f"data:{mt_p};base64,{base64.b64encode(rb_p).decode('ascii')}")
+            if img_mode_pr == "clear":
+                opt_res_pr = ""
+            elif opt_durls_pr:
+                opt_res_pr = join_result_image_urls((ex_imgs_pr + opt_durls_pr) if img_mode_pr == "append" else opt_durls_pr)
+            else:
+                opt_res_pr = join_result_image_urls(ex_imgs_pr)
+
+        matched_co_time_pr = _patch_wafer_status_run_row_local(
+            wid_pr, sno_pr, trun_pr, res_pick_pr, eff_dd_pr, opt_res_pr,
+            spc_data_p=ppa.get("spc", ""), tool_p=ppa.get("tool", ""), rec_p=ppa.get("recipe", ""),
+        )
+
+        arch_pls_pr = []
+        df_r_pr, _ = fetch_route_data_via_csv("route_template")
+        if res_pick_pr in ("Defect", "OOC") and df_r_pr is not None and not df_r_pr.empty:
+            wc_pr = next((c for c in df_r_pr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+            sc_pr = next((c for c in df_r_pr.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+            spcr_pr = next((c for c in df_r_pr.columns if str(c).strip().lower() in ("spc result", "spc_result")), "SPC Result")
+            ddc_pr = find_defect_desc_col(df_r_pr.columns) or "Defect Description"
+            w_sub_pr = df_r_pr[df_r_pr[wc_pr].astype(str).str.strip().str.upper() == wid_pr.upper()].copy()
+            if not w_sub_pr.empty:
+                w_rows_pr = w_sub_pr.reset_index(drop=True).to_dict("records")
+                for r_d_p in w_rows_pr:
+                    if clean_step(r_d_p.get(sc_pr, "")) == sno_pr:
+                        r_d_p["Process Tool"] = ppa.get("tool") or r_d_p.get("Process Tool", "")
+                        r_d_p["Recipe"] = ppa.get("recipe") or r_d_p.get("Recipe", "")
+                        r_d_p["SPC data"] = ppa.get("spc") or r_d_p.get("SPC data", "")
+                        r_d_p[spcr_pr] = res_pick_pr
+                        r_d_p[ddc_pr] = eff_dd_pr
+                        r_d_p["Result"] = opt_res_pr
+                arch_pls_pr = build_and_apply_archived_station_cases(
+                    wafer_id=wid_pr,
+                    w_rows_list=w_rows_pr,
+                    target_step_set={sno_pr},
+                    now_str=now_pr_str,
+                    override_recipe_by_step={sno_pr: str(ppa.get("recipe") or "").strip()},
+                    override_rework_run_by_step={sno_pr: trun_pr},
+                )
+
+        def _bg_past_run_job(
+            wid_s_j=wid_pr,
+            sno_s_j=sno_pr,
+            trun_j=trun_pr,
+            res_j=res_pick_pr,
+            dd_j=eff_dd_pr,
+            opt_r_j=opt_res_pr,
+            mdef_p_j=mdef_plan_pr,
+            img_p_j=list(img_pls_pr),
+            imode_j=img_mode_pr,
+            ex_i_j=list(ex_imgs_pr),
+            spc_j=str(ppa.get("spc") or ""),
+            tool_j=str(ppa.get("tool") or ""),
+            rec_j=str(ppa.get("recipe") or ""),
+            co_tm_j=str(matched_co_time_pr or ""),
+            arch_list_j=list(arch_pls_pr),
+            now_j=now_pr_str,
+        ):
+            cloud_res_str = opt_r_j
+            if mdef_p_j is not None:
+                cloud_res_str = resolve_multi_defect_cloud_result_str(mdef_p_j)
+            elif img_p_j:
+                up_u = upload_image_bytes_list_to_freeimage(img_p_j)
+                keep_h = [u for u in ex_i_j if u.lower().startswith(("http://", "https://"))]
+                cloud_res_str = join_result_image_urls((keep_h + up_u) if imode_j == "append" else (up_u or keep_h))
+
+            errs_j = []
+            for apl in arch_list_j:
+                if "data:image/" in str(apl.get("tool_record", "")) and cloud_res_str:
+                    st_c_a, dt_c_a, fb_c_a, cr_c_a, ft_c_a, sn_c_a = unpack_abnormal_case_record_with_snap(apl["tool_record"])
+                    if isinstance(sn_c_a, dict):
+                        sn_c_a["imgs"] = parse_result_image_urls(cloud_res_str)
+                        apl = dict(apl)
+                        apl["tool_record"] = pack_abnormal_case_record(
+                            st_c_a, fb_c_a, defect_type=dt_c_a, closure_meta=cr_c_a, filed_time=ft_c_a, snapshot_meta=sn_c_a
+                        )
+                r_a = requests.post(MY_ORGANIZATION_GAS_URL, json=apl, timeout=30)
+                if not (r_a.status_code == 200 and "Success" in r_a.text):
+                    errs_j.append(f"歷史輪次 Case 封存失敗 ({r_a.status_code})")
+
+            if co_tm_j:
+                try:
+                    requests.post(
+                        MY_ORGANIZATION_GAS_URL,
+                        json={
+                            "action": "update_wafer_status_run_log",
+                            "wafer_id": wid_s_j,
+                            "step_no": gas_safe_step(sno_s_j),
+                            "target_run": trun_j,
+                            "match_time": co_tm_j,
+                            "spc_result": res_j,
+                            "defect_desc": dd_j,
+                            "result_img": cloud_res_str,
+                            "spc_data": spc_j,
+                            "tool": tool_j,
+                            "recipe": rec_j,
+                        },
+                        timeout=25,
+                    )
+                except Exception:
+                    pass
+            return " | ".join(errs_j)
+
+        enqueue_background_cloud_job(
+            f"History Past Run #{trun_pr} {wid_pr} S{sno_pr}",
+            _bg_past_run_job,
+            affected_sheets=("case_center", "wafer_status"),
+        )
+        st.session_state._instant_toast_msg = f"已獨立更新 {wid_pr} Step {sno_pr} 歷史輪次 (Run #{trun_pr}) 判定與描述（不影響重工後母表）"
+        st.rerun()
+
     if "history_edit_action" in st.session_state:
         pa = st.session_state.history_edit_action
         del st.session_state["history_edit_action"]
@@ -19556,6 +20200,9 @@ with all_tabs[1]:
                         tb,
                     ))
 
+        curr_rw_for_log_sync = parse_rework_int(pa.get("rework_cnt") if "rework_cnt" in pa else pa["orig_row"].get(find_rework_col(pa["orig_row"].keys()) or "Rework次數", ""))
+        opt_curr_res_imgs = local_col_updates.get("Result", orig_res_cell_h)
+        matched_curr_co_time = None
         if urls_to_send or img_payloads_h or mdef_bg_plan_h is not None or spc_payload_hist is not None or tool_log_payloads_h:
             if local_col_updates:
                 _apply_optimistic_route_and_log_patch(
@@ -19563,6 +20210,17 @@ with all_tabs[1]:
                     s_no=pa["s_no"],
                     col_updates=local_col_updates,
                 )
+            matched_curr_co_time = _patch_wafer_status_run_row_local(
+                pa["w_id"],
+                pa["s_no"],
+                curr_rw_for_log_sync,
+                desired_spc_res_h,
+                eff_def_desc_h,
+                opt_curr_res_imgs,
+                spc_data_p=new_spc,
+                tool_p=pa["tool"],
+                rec_p=pa["recipe"],
+            )
             if tool_log_payloads_h:
                 tf_h, sf_h, lf_h, wf_h = resolve_tool_log_folder_path(pa["tool"], pa["s_no"], pa["w_id"])
                 names_preview_h = "、".join(x[0] for x in tool_log_payloads_h)
@@ -19585,9 +20243,16 @@ with all_tabs[1]:
                 spc_pl=spc_payload_hist,
                 tlog_pls=list(tool_log_payloads_h),
                 t_str_snap=str(pa["tool"]),
+                rec_curr_s=str(pa["recipe"]),
                 s_str_snap=str(pa["s_no"]),
                 w_str_snap=str(pa["w_id"]),
                 now_snap=now_h_str,
+                co_tm_curr=str(matched_curr_co_time or ""),
+                curr_run_snap=int(curr_rw_for_log_sync),
+                sres_curr_s=str(desired_spc_res_h or ""),
+                dd_curr_s=str(eff_def_desc_h or ""),
+                opt_imgs_curr_s=str(opt_curr_res_imgs or ""),
+                spc_curr_s=str(new_spc or ""),
             ):
                 final_urls = list(u_list)
                 if mdef_plan is not None:
@@ -19683,8 +20348,8 @@ with all_tabs[1]:
             if step_col_hist in display_route.columns:
                 display_route[step_col_hist] = display_route[step_col_hist].apply(clean_step)
             display_route = enrich_route_df_spc_results(display_route)
-
             original_display_route = display_route.copy()
+            display_route = mask_prerework_residual_on_display_route(display_route, search_id, df_logs)
 
             hn_col_main = find_mother_record_col(display_route.columns)
             if not hn_col_main:
@@ -21660,7 +22325,24 @@ with all_tabs[6]:
                 opt_imgs_final_ab = ex_cimgs_ab
             prev_snap_meta_ab["imgs"] = opt_imgs_final_ab
 
-            # 若該案件仍為線上當輪未重工案件 (非 archived)，同步即時更新母表當站照片與描述
+            # 檢查母表該站目前的 Rework次數：若母表已進入重工後新一輪 (mother_rw_here > case_rw_here)，此案必為歷史封存案件，絕不把舊照片寫回母表！
+            mother_rw_here_ab = 0
+            if df_route_cc is not None and not df_route_cc.empty and abn.get("wafer_id") and abn.get("step"):
+                wc_ab = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+                sc_ab = next((c for c in df_route_cc.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+                rwc_ab = find_rework_col(df_route_cc.columns)
+                if rwc_ab and wc_ab in df_route_cc.columns and sc_ab in df_route_cc.columns:
+                    hit_m_ab = df_route_cc[
+                        (df_route_cc[wc_ab].astype(str).str.strip().str.upper() == str(abn["wafer_id"]).strip().upper())
+                        & (df_route_cc[sc_ab].apply(clean_step) == clean_step(abn["step"]))
+                    ]
+                    if not hit_m_ab.empty:
+                        mother_rw_here_ab = parse_rework_int(hit_m_ab.iloc[0].get(rwc_ab, ""))
+            case_rw_here_ab = int(prev_snap_meta_ab.get("rework_run", 0) or 0)
+            if mother_rw_here_ab > case_rw_here_ab:
+                prev_snap_meta_ab["archived"] = True
+
+            # 僅當該案件確屬線上最新一輪未重工案件 (非 archived 且輪次與母表相同) 時，才同步更新母表當站照片與描述
             if has_photo_or_dd_edit and not prev_snap_meta_ab.get("archived"):
                 _apply_optimistic_route_and_log_patch(
                     w_id=abn.get("wafer_id", ""),
