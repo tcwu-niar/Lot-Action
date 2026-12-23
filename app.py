@@ -5800,12 +5800,25 @@ def _ppt_set_cell_border(cell, border_color="DEE2E6", border_width="12700"):
 
 PPT_DEFAULT_FONT = "Microsoft JhengHei"
 
-def _ppt_set_run_font(run, font_size=10, bold=False, color=(33, 37, 41), typeface=PPT_DEFAULT_FONT):
+def _ppt_set_run_font(run, font_size=10, bold=False, color=(33, 37, 41), typeface=PPT_DEFAULT_FONT, highlight_hex=""):
     run.font.name = typeface
     run.font.size = Pt(font_size)
     run.font.bold = bold
     run.font.color.rgb = RGBColor(*color)
     rPr = run._r.get_or_add_rPr()
+    old_hl = rPr.find(qn("a:highlight"))
+    if old_hl is not None:
+        rPr.remove(old_hl)
+    if highlight_hex:
+        hl_el = OxmlElement("a:highlight")
+        srgb_el = OxmlElement("a:srgbClr")
+        srgb_el.set("val", str(highlight_hex).lstrip("#").upper())
+        hl_el.append(srgb_el)
+        anchor_el = next((rPr.find(qn(t)) for t in ("a:latin", "a:ea", "a:cs") if rPr.find(qn(t)) is not None), None)
+        if anchor_el is not None:
+            rPr.insert(list(rPr).index(anchor_el), hl_el)
+        else:
+            rPr.append(hl_el)
     for tag in ("a:ea", "a:cs"):
         el = rPr.find(qn(tag))
         if el is None:
@@ -6489,13 +6502,13 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     s1 = prs.slides.add_slide(blank_layout)
     _ppt_add_tsri_logo(s1)
 
-    leg1 = s1.shapes.add_textbox(Inches(0.08), Inches(0.06), Inches(2.2), Inches(0.92))
+    leg1 = s1.shapes.add_textbox(Inches(0.08), Inches(0.05), Inches(2.75), Inches(0.95))
     tf_l1 = leg1.text_frame
+    tf_l1.word_wrap = False
     tf_l1.margin_left = tf_l1.margin_top = 0
     for idx, (l_txt, l_col) in enumerate([
         ("綠: Normal Run", (0, 153, 68)),
         ("紫: Hold Wafer", (146, 39, 143)),
-        ("紅: Super Hot Run", (220, 0, 0)),
     ]):
         p = tf_l1.paragraphs[0] if idx == 0 else tf_l1.add_paragraph()
         p.space_after = Pt(2)
@@ -6503,12 +6516,25 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         r.text = l_txt
         _ppt_set_run_font(r, font_size=11, bold=True, color=l_col)
 
-    tb_t1 = s1.shapes.add_textbox(Inches(2.80), Inches(0.20), Inches(7.73), Inches(0.65))
+    p_l3 = tf_l1.add_paragraph()
+    p_l3.space_after = Pt(2)
+    r_l3_hl = p_l3.add_run()
+    r_l3_hl.text = "黃底紅字"
+    _ppt_set_run_font(r_l3_hl, font_size=11, bold=True, color=(220, 0, 0), highlight_hex="FFFF00")
+    r_l3_rest = p_l3.add_run()
+    r_l3_rest.text = ": 已超過預估出貨日"
+    _ppt_set_run_font(r_l3_rest, font_size=11, bold=True, color=(220, 0, 0))
+
+    tb_t1 = s1.shapes.add_textbox(Inches(2.85), Inches(0.20), Inches(7.63), Inches(0.65))
     p_t1 = tb_t1.text_frame.paragraphs[0]
     p_t1.alignment = PP_ALIGN.CENTER
     r_t1 = p_t1.add_run()
     r_t1.text = "CMOS Active Interposer Status"
     _ppt_set_run_font(r_t1, font_size=28, bold=True, color=(192, 0, 0))
+
+    div1 = s1.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.02), Inches(13.333), Inches(1.02))
+    div1.line.color.rgb = RGBColor(184, 134, 11)
+    div1.line.width = Pt(2.6)
 
     # 整理 Slide 1 欲顯示的 Shuttle / Team / Wafers 階層結構
     s1_shuttle_blocks = []
@@ -11151,14 +11177,9 @@ def generate_defect_report_pptx_bytes(case_item):
         ],
     )
 
-    # 5. Section 3: Action Item | 異常追蹤與結案 (若有結案報告自動標示 EVD-(模組代號)-(issue編號號碼))
+    # 5. Section 3: Action Item | 異常追蹤與結案 (匯出 Report 時自動預先編好 EVD-(模組代號)-(issue編號號碼))
     ACTION_DEFAULT_STATUS_RGB = (155, 55, 25)
-    cr_meta_rpt = case_item.get("closure_meta") or {}
-    evd_cell_txt = (
-        derive_evd_id_from_issue_id(issue_id, case_item.get("Module", ""))
-        if has_valid_closure_report(cr_meta_rpt)
-        else ""
-    )
+    evd_cell_txt = derive_evd_id_from_issue_id(issue_id, case_item.get("Module", ""))
     _add_sec_heading(5.34, "Action Item | 異常追蹤與結案")
     _build_report_table(
         top_y=5.70,
