@@ -20101,32 +20101,6 @@ with all_tabs[0]:
                     u_err = _run_sequential_gas_urls(final_urls)
                     if u_err:
                         err_parts.append(u_err)
-                if co_tm_curr:
-                    cloud_curr_imgs = (
-                        locals().get("merged_tagged_h")
-                        if mdef_plan is not None
-                        else (locals().get("merged_str") if img_pls else opt_imgs_curr_s)
-                    )
-                    try:
-                        requests.post(
-                            MY_ORGANIZATION_GAS_URL,
-                            json={
-                                "action": "update_wafer_status_run_log",
-                                "wafer_id": w_str_snap,
-                                "step_no": gas_safe_step(s_str_snap),
-                                "target_run": curr_run_snap,
-                                "match_time": co_tm_curr,
-                                "spc_result": sres_curr_s,
-                                "defect_desc": dd_curr_s,
-                                "result_img": str(cloud_curr_imgs or ""),
-                                "spc_data": spc_curr_s,
-                                "tool": t_str_snap,
-                                "recipe": rec_curr_s,
-                            },
-                            timeout=25,
-                        )
-                    except Exception:
-                        pass
                 if spc_pl is not None:
                     r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
                     if not (r_spc.status_code == 200 and "Success" in r_spc.text):
@@ -20782,6 +20756,37 @@ with all_tabs[1]:
                     u_err = _run_sequential_gas_urls(final_urls)
                     if u_err:
                         err_parts.append(u_err)
+                if co_tm_curr:
+                    if mdef_plan is not None:
+                        cloud_curr_imgs = locals().get("merged_tagged_h", "")
+                    elif img_pls:
+                        cloud_curr_imgs = locals().get("merged_str", "")
+                    else:
+                        safe_opt_cur = [
+                            u for u in parse_result_image_urls(opt_imgs_curr_s)
+                            if not (u.lower().startswith("data:image/") and len(u) > 10000)
+                        ]
+                        cloud_curr_imgs = join_result_image_urls(safe_opt_cur)
+                    try:
+                        requests.post(
+                            MY_ORGANIZATION_GAS_URL,
+                            json={
+                                "action": "update_wafer_status_run_log",
+                                "wafer_id": w_str_snap,
+                                "step_no": gas_safe_step(s_str_snap),
+                                "target_run": curr_run_snap,
+                                "match_time": co_tm_curr,
+                                "spc_result": sres_curr_s,
+                                "defect_desc": dd_curr_s,
+                                "result_img": str(cloud_curr_imgs or ""),
+                                "spc_data": spc_curr_s,
+                                "tool": t_str_snap,
+                                "recipe": rec_curr_s,
+                            },
+                            timeout=25,
+                        )
+                    except Exception:
+                        pass
                 if spc_pl is not None:
                     r_spc = requests.post(MY_ORGANIZATION_GAS_URL, json=spc_pl, timeout=30)
                     if not (r_spc.status_code == 200 and "Success" in r_spc.text):
@@ -20791,7 +20796,7 @@ with all_tabs[1]:
             aff_list_h = ["route_template"]
             if spc_payload_hist is not None:
                 aff_list_h.append("SPC Viewer")
-            if tool_log_payloads_h:
+            if tool_log_payloads_h or matched_curr_co_time:
                 aff_list_h.append("wafer_status")
             enqueue_background_cloud_job(
                 f"History Edit {pa['w_id']} Step {pa['s_no']}",
