@@ -1605,7 +1605,7 @@ components.html(
 )
 
 if "search_wafer_id_history" not in st.session_state:
-    st.session_state.search_wafer_id_history = ""
+    st.session_state.search_wafer_id_history = "LOT4-11F0"
 
 if "_pending_sync_history_wid" not in st.session_state:
     st.session_state._pending_sync_history_wid = None
@@ -1677,13 +1677,27 @@ def get_optimistic_sheet_df(sheet_name):
     _, df_ov = entry
     return df_ov
 
+_ALL_TAB_CACHE_KEYS = (
+    "_cc_assembled_cache",
+    "_tab1_og_cache",
+    "_tab2_hist_cache",
+    "_tab4_bank_cache",
+    "_tab5_ov_cache",
+    "_tab6_ksr_cache",
+    "_spc_specs_recs_cache",
+    "_cc_defect_xlsx_cache",
+)
+
+def _clear_derived_tab_caches():
+    for _ck in _ALL_TAB_CACHE_KEYS:
+        st.session_state.pop(_ck, None)
+
 def set_optimistic_sheet_df(sheet_name, df_new):
     mgr = _get_bg_sync_manager()
     cp = df_new.copy()
     with mgr["lock"]:
         mgr["sheet_overrides"][sheet_name] = (time.time(), cp)
     st.session_state[f"_last_good_df_{sheet_name}"] = cp
-    st.session_state.pop("_cc_assembled_cache", None)
 
 def clear_all_caches_and_overrides():
     """使用者手動點擊 Refresh Data 時強制清空本地暫存與快取，重新從 Google Sheets 拉取最新狀態"""
@@ -1691,7 +1705,8 @@ def clear_all_caches_and_overrides():
     with mgr["lock"]:
         mgr["sheet_overrides"].clear()
         mgr["dirty_sheets"].clear()
-    st.session_state.pop("_cc_assembled_cache", None)
+    _clear_derived_tab_caches()
+    st.session_state.pop("_sheets_prefetched_ok", None)
     st.cache_data.clear()
 
 def _trigger_silent_sheet_revalidation(sheet_name):
@@ -2058,21 +2073,27 @@ def _download_sheet_from_google(sheet_name="route_template"):
     raise RuntimeError(last_err)
 
 def prefetch_all_sheets_parallel():
-    """首次載入或按下 Refresh 時，使用多執行緒同時平行下載尚未有本地即時快取的分頁"""
+    """首次載入或按下 Refresh 時，使用多執行緒同時平行下載尚未快取的分頁；已預載過則 0 毫秒直接跳過執行緒池建立"""
+    if st.session_state.get("_sheets_prefetched_ok"):
+        return
     _discover_sheet_gid_map()
     targets = [
         sh for sh in ("route_template", "wafer_status", "case_center", "SPC Viewer")
-        if get_optimistic_sheet_df(sh) is None
+        if get_optimistic_sheet_df(sh) is None and f"_last_good_df_{sh}" not in st.session_state
     ]
     if not targets:
+        st.session_state["_sheets_prefetched_ok"] = True
         return
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as ex:
-        futs = [ex.submit(_download_sheet_from_google, sh) for sh in targets]
-        for f in futs:
+        futs = {sh: ex.submit(_download_sheet_from_google, sh) for sh in targets}
+        for sh, f in futs.items():
             try:
-                f.result()
+                res_df = f.result()
+                if res_df is not None:
+                    st.session_state[f"_last_good_df_{sh}"] = res_df
             except Exception:
                 pass
+    st.session_state["_sheets_prefetched_ok"] = True
 
 def fetch_route_data_via_csv(sheet_name="route_template"):
     ov_df = get_optimistic_sheet_df(sheet_name)
@@ -3398,7 +3419,7 @@ def resolve_row_spc_result(row_dict, spc_data_override=None, wafer_check_choice=
     return existing_res
 
 def enrich_route_df_spc_results(df_in):
-    """於顯示母表前自動對符合條件的站點填入即時計算之 SPC Result (Pass / OOC)，並統一大小寫顯示"""
+    """於顯示母表前自動對符合條件的站點填入即時計算之 SPC Result (Pass / OOC)，並統一大小寫顯示（高速批次版）"""
     if df_in is None or df_in.empty:
         return df_in
     df_out = df_in.copy()
@@ -3406,11 +3427,7 @@ def enrich_route_df_spc_results(df_in):
     if not res_col:
         df_out["SPC Result"] = ""
         res_col = "SPC Result"
-    for idx in df_out.index:
-        r_dict = df_out.loc[idx].to_dict()
-        computed = resolve_row_spc_result(r_dict)
-        if computed != str(df_out.at[idx, res_col]).strip():
-            df_out.at[idx, res_col] = computed
+    df_out[res_col] = [resolve_row_spc_result(rd) for rd in df_out.to_dict("records")]
     return df_out
 
 def parse_tagged_result_images(raw_val):
@@ -5875,7 +5892,11 @@ def format_spc_time_str(raw_val):
     return str(raw_val or "").strip()
 
 def build_spc_group_specs_and_records(df_route, df_spc):
-    """彙整母表 (route_template) 與 SPC Viewer 工作表之所有 SPC Group 規格、前一站製程機台/Recipe 與量測紀錄"""
+    """彙整母表 (route_template) 與 SPC Viewer 工作表之所有 SPC Group 規格、前一站製程機台/Recipe 與量測紀錄（自動記憶快取避免跨分頁重複計算）"""
+    _spc_sig = (id(df_route), id(df_spc))
+    _spc_cached = st.session_state.get("_spc_specs_recs_cache")
+    if _spc_cached and _spc_cached.get("sig") == _spc_sig:
+        return _spc_cached["specs"], _spc_cached["recs"]
     group_specs = {}
     wafer_prev_proc_map = {}
 
@@ -6096,6 +6117,11 @@ def build_spc_group_specs_and_records(df_route, df_spc):
             if distinct_r:
                 group_specs[gk]["prev_recipe"] = " / ".join(distinct_r[-2:])
 
+    st.session_state["_spc_specs_recs_cache"] = {
+        "sig": _spc_sig,
+        "specs": group_specs,
+        "recs": records_by_group,
+    }
     return group_specs, records_by_group
 
 SPC_BIAS_CONFIG_MAP = {
@@ -6728,6 +6754,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     stalled_wafers_list = []
     overdue_wafers_list = []
     next_tool_watch = {}
+    ppt_shuttle_stock_agg = {}
+    ppt_all_shipped_list = []
 
     for wid, w_grp in df_work.groupby(wafer_col, sort=False):
         wid_s = str(wid).strip()
@@ -6775,6 +6803,32 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                         is_banked = True
                     break
 
+        # 同步彙整非報廢晶圓至 Shuttle Wafer Status 統計 (供第 3 頁 Shuttle Wafer Status 表格與庫存直條圖使用)
+        if not has_scrap:
+            if shuttle not in ppt_shuttle_stock_agg:
+                ppt_shuttle_stock_agg[shuttle] = {
+                    "owner": owner,
+                    "team": team,
+                    "lots": [],
+                    "inpr": 0,
+                    "bank": 0,
+                    "shipped": 0,
+                }
+            else:
+                if not ppt_shuttle_stock_agg[shuttle]["owner"] and owner:
+                    ppt_shuttle_stock_agg[shuttle]["owner"] = owner
+                if not ppt_shuttle_stock_agg[shuttle]["team"] and team:
+                    ppt_shuttle_stock_agg[shuttle]["team"] = team
+            l_tag_stk = extract_lot_id_tag(wid_s)
+            if l_tag_stk and l_tag_stk not in ppt_shuttle_stock_agg[shuttle]["lots"]:
+                ppt_shuttle_stock_agg[shuttle]["lots"].append(l_tag_stk)
+            if is_banked:
+                ppt_shuttle_stock_agg[shuttle]["bank"] += 1
+            elif wip_idx == total_rows:
+                ppt_shuttle_stock_agg[shuttle]["shipped"] += 1
+            else:
+                ppt_shuttle_stock_agg[shuttle]["inpr"] += 1
+
         if is_banked:
             continue
 
@@ -6784,11 +6838,18 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
 
         actual_ship_dt = None
+        actual_ship_date_str = ""
         for rev_i in range(total_rows - 1, -1, -1):
-            dt_cand = _ppt_parse_dt(w_grp.iloc[rev_i].get(fco_col, ""))
+            raw_rev_v = w_grp.iloc[rev_i].get(fco_col, "")
+            dt_cand = _ppt_parse_dt(raw_rev_v)
             if dt_cand is not None:
                 actual_ship_dt = dt_cand
+                actual_ship_date_str = dt_cand.strftime("%Y-%m-%d")
                 break
+            if not actual_ship_date_str:
+                cand_d_s = normalize_date_str(raw_rev_v, allow_fallback_text=False)
+                if cand_d_s:
+                    actual_ship_date_str = cand_d_s
 
         # 判斷本週出貨 (比較基準日之後完成出貨)
         shipped_this_week = bool(is_shipped and actual_ship_dt is not None and actual_ship_dt > cutoff_dt)
@@ -6810,6 +6871,37 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 valid_shuttles[shuttle]["teams"].append(t_obj)
                 team_map_per_shuttle[shuttle][team] = t_obj
             team_map_per_shuttle[shuttle][team]["shipped_cnt"] += 1
+
+            elapsed_days_ppt = None
+            if kickoff_date_str and actual_ship_date_str:
+                try:
+                    ko_d_obj = pd.to_datetime(kickoff_date_str).date()
+                    sh_d_obj = pd.to_datetime(actual_ship_date_str).date()
+                    elapsed_days_ppt = int((sh_d_obj - ko_d_obj).days)
+                except Exception:
+                    elapsed_days_ppt = None
+
+            l_tag_sh = extract_lot_id_tag(wid_s)
+            l_sort_sh = int(re.findall(r"\d+", l_tag_sh)[0]) if re.findall(r"\d+", l_tag_sh) else 999999
+            tail_w = wid_s.split("-", 1)[1] if "-" in wid_s else wid_s
+            m_wseq = re.match(r"(\d+)", tail_w)
+            w_seq_sh = int(m_wseq.group(1)) if m_wseq else 999999
+            tech_raw_disp = str(tech_raw).strip() if str(tech_raw).strip() else tech_disp_label
+
+            ppt_all_shipped_list.append({
+                "shuttle": shuttle,
+                "owner": owner,
+                "team": team,
+                "wid": wid_s,
+                "tech": tech_raw_disp,
+                "ko_date": kickoff_date_str,
+                "ko_sort": kickoff_date_str if kickoff_date_str else "9999-99-99",
+                "ship_date": actual_ship_date_str,
+                "elapsed_days": elapsed_days_ppt,
+                "this_week": shipped_this_week,
+                "lot_sort": l_sort_sh,
+                "wafer_seq": w_seq_sh,
+            })
 
             if shipped_this_week:
                 sub_steps_sh = [clean_step(x) for x in w_grp[step_col] if "." in clean_step(x)]
@@ -8024,7 +8116,506 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     )
 
     # =====================================================================
-    # Slide 3+: 自動帶出本週有新進點 (Time > cutoff_dt) 的 SPC Group 專頁
+    # Slide 3: Shuttle Stock & Shipped Wafers Summary (上下雙區塊並排)
+    #   上方：Shuttle Wafer Status (左 8 欄統計表 + 右 Active interposer Lot wafer stock 群組直條圖)
+    #   下方：Shipped Wafers (左 8 欄已出貨明細表 + 右 Shipped Wafers 經過時間折線圖與平均虛線)
+    # =====================================================================
+    s3 = prs.slides.add_slide(blank_layout)
+    _ppt_add_tsri_logo(s3)
+
+    leg3 = s3.shapes.add_textbox(Inches(0.08), Inches(0.05), Inches(3.25), Inches(0.95))
+    tf_l3 = leg3.text_frame
+    tf_l3.word_wrap = False
+    tf_l3.margin_left = tf_l3.margin_top = 0
+    for idx_l3, (l3_txt, l3_col) in enumerate([
+        ("■ Stock (入庫): 淺紫  /  ■ WIP (在製): 綠  /  ■ Ship (出貨): 黃", (89, 89, 89)),
+        ("● 藍線圓點: 已出貨經過時間 (天)", (13, 110, 253)),
+        ("- - 綠虛線: 已出貨平均經過時間", (25, 135, 84)),
+    ]):
+        pl3 = tf_l3.paragraphs[0] if idx_l3 == 0 else tf_l3.add_paragraph()
+        pl3.space_after = Pt(2)
+        rl3 = pl3.add_run()
+        rl3.text = l3_txt
+        _ppt_set_run_font(rl3, font_size=9.2, bold=True, color=l3_col)
+
+    tb_t3 = s3.shapes.add_textbox(Inches(2.80), Inches(0.20), Inches(7.73), Inches(0.65))
+    p_t3 = tb_t3.text_frame.paragraphs[0]
+    p_t3.alignment = PP_ALIGN.CENTER
+    r_t3 = p_t3.add_run()
+    r_t3.text = "Shuttle Stock & Shipped Wafers"
+    _ppt_set_run_font(r_t3, font_size=27, bold=True, color=(192, 0, 0))
+
+    div3 = s3.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.04), Inches(13.333), Inches(1.04))
+    div3.line.color.rgb = RGBColor(184, 134, 11)
+    div3.line.width = Pt(2.6)
+
+    # -----------------------------------------------------------------
+    # Slide 3 上半部：Shuttle Wafer Status (y = 1.09" ~ 4.14")
+    # -----------------------------------------------------------------
+    s3_top_hdr_y = 1.09
+    s3_top_content_y = 1.37
+    s3_top_panel_h = 2.74
+
+    tb_s3_sw_hdr = s3.shapes.add_textbox(Inches(0.14), Inches(s3_top_hdr_y), Inches(6.20), Inches(0.26))
+    tb_s3_sw_hdr.text_frame.margin_left = tb_s3_sw_hdr.text_frame.margin_top = 0
+    r_s3_sw_hdr = tb_s3_sw_hdr.text_frame.paragraphs[0].add_run()
+    r_s3_sw_hdr.text = "Shuttle Wafer Status"
+    _ppt_set_run_font(r_s3_sw_hdr, font_size=13.0, bold=True, color=(33, 37, 41))
+
+    sw_summary_rows_ppt = []
+    for sh_nm_k, st_inf_k in ppt_shuttle_stock_agg.items():
+        tot_k = st_inf_k["inpr"] + st_inf_k["bank"] + st_inf_k["shipped"]
+        if tot_k > 0:
+            sw_summary_rows_ppt.append({
+                "shuttle": sh_nm_k,
+                "lot_id": " / ".join(st_inf_k["lots"]),
+                "owner": st_inf_k["owner"],
+                "team": st_inf_k["team"],
+                "inpr": st_inf_k["inpr"],
+                "bank": st_inf_k["bank"],
+                "shipped": st_inf_k["shipped"],
+                "total": tot_k,
+            })
+
+    sw_col_ws_s3 = [0.98, 0.56, 0.54, 1.66, 0.64, 0.64, 0.72, 0.58]  # 總寬 6.32"
+    sw_hdrs_s3 = ["Shuttle Name", "Lot ID", "Owner", "團隊", "INPR\n(在製中)", "Bank\n(入庫)", "Shipped\n(已出貨)", "Total\n(總計)"]
+    sw_show_s3 = sw_summary_rows_ppt[:11]
+    n_sw_r = 1 + max(len(sw_show_s3), 1)
+    sw_hdr_h = 0.34
+    sw_data_r_h = min(0.28, max(0.18, (s3_top_panel_h - sw_hdr_h) / float(max(1, n_sw_r - 1))))
+    sw_f_sz = 8.0 if n_sw_r <= 8 else 7.3
+
+    sw_t_sh = s3.shapes.add_table(
+        n_sw_r,
+        len(sw_col_ws_s3),
+        Inches(0.14),
+        Inches(s3_top_content_y),
+        Inches(sum(sw_col_ws_s3)),
+        Inches(sw_hdr_h + sw_data_r_h * (n_sw_r - 1)),
+    )
+    sw_tbl_s3 = sw_t_sh.table
+    sw_pr_s3 = sw_tbl_s3._tbl.tblPr
+    sw_st_el = sw_pr_s3.find(qn("a:tableStyleId"))
+    if sw_st_el is not None:
+        sw_pr_s3.remove(sw_st_el)
+
+    for ci, cw in enumerate(sw_col_ws_s3):
+        sw_tbl_s3.columns[ci].width = Inches(cw)
+    sw_tbl_s3.rows[0].height = Inches(sw_hdr_h)
+    for ri in range(1, n_sw_r):
+        sw_tbl_s3.rows[ri].height = Inches(sw_data_r_h)
+
+    for ci, h_txt in enumerate(sw_hdrs_s3):
+        hc = sw_tbl_s3.cell(0, ci)
+        hc.fill.solid()
+        hc.fill.fore_color.rgb = RGBColor(246, 248, 250)
+        _ppt_set_cell_border(hc, "DEE2E6", border_width="9525")
+        h_al = PP_ALIGN.LEFT if ci in (0, 3) else PP_ALIGN.CENTER
+        _ppt_set_cell_text(hc, h_txt, font_size=7.6, bold=True, color=(73, 80, 87), align=h_al)
+
+    if not sw_show_s3:
+        for ci in range(len(sw_col_ws_s3)):
+            ec = sw_tbl_s3.cell(1, ci)
+            ec.fill.solid()
+            ec.fill.fore_color.rgb = RGBColor(255, 255, 255)
+            _ppt_set_cell_border(ec, "DEE2E6", border_width="9525")
+        sw_tbl_s3.cell(1, 0).merge(sw_tbl_s3.cell(1, len(sw_col_ws_s3) - 1))
+        _ppt_set_cell_text(sw_tbl_s3.cell(1, 0), "NA", font_size=8.5, color=(150, 150, 150), align=PP_ALIGN.CENTER)
+    else:
+        for ri_d, s_it in enumerate(sw_show_s3, start=1):
+            row_vals_sw = [
+                (s_it["shuttle"], PP_ALIGN.LEFT, False),
+                (s_it["lot_id"], PP_ALIGN.LEFT, False),
+                (s_it["owner"], PP_ALIGN.CENTER, False),
+                (s_it["team"], PP_ALIGN.LEFT, False),
+                (str(s_it["inpr"]), PP_ALIGN.RIGHT, False),
+                (str(s_it["bank"]), PP_ALIGN.RIGHT, False),
+                (str(s_it["shipped"]), PP_ALIGN.RIGHT, False),
+                (str(s_it["total"]), PP_ALIGN.RIGHT, True),
+            ]
+            for ci, (v_txt, v_aln, v_bld) in enumerate(row_vals_sw):
+                dc = sw_tbl_s3.cell(ri_d, ci)
+                dc.fill.solid()
+                dc.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                _ppt_set_cell_border(dc, "DEE2E6", border_width="9525")
+                _ppt_set_cell_text(dc, v_txt, font_size=sw_f_sz, bold=v_bld, color=(33, 37, 41), align=v_aln)
+
+    # 右上：Active interposer  Lot wafer stock 原生群組直條圖卡片
+    s3_ch_l = 6.58
+    s3_ch_w = 6.61
+    stk_card = s3.shapes.add_shape(
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        Inches(s3_ch_l),
+        Inches(s3_top_content_y),
+        Inches(s3_ch_w),
+        Inches(s3_top_panel_h),
+    )
+    stk_card.adjustments[0] = 0.025
+    stk_card.fill.solid()
+    stk_card.fill.fore_color.rgb = RGBColor(255, 255, 255)
+    stk_card.line.color.rgb = RGBColor(222, 226, 230)
+    stk_card.line.width = Pt(1.0)
+
+    tb_stk_t = s3.shapes.add_textbox(
+        Inches(s3_ch_l + 0.12),
+        Inches(s3_top_content_y + 0.05),
+        Inches(s3_ch_w - 0.24),
+        Inches(0.26),
+    )
+    tb_stk_t.text_frame.margin_left = tb_stk_t.text_frame.margin_top = 0
+    p_stk_t = tb_stk_t.text_frame.paragraphs[0]
+    p_stk_t.alignment = PP_ALIGN.CENTER
+    r_stk_t = p_stk_t.add_run()
+    r_stk_t.text = "Active interposer  Lot wafer stock"
+    _ppt_set_run_font(r_stk_t, font_size=11.5, bold=False, color=(89, 89, 89))
+
+    if sw_summary_rows_ppt:
+        cd_stk = CategoryChartData()
+        stk_cats = [
+            f"{it['shuttle']}\n({it['lot_id']})" if it["lot_id"] else it["shuttle"]
+            for it in sw_summary_rows_ppt
+        ]
+        stk_vals = tuple(int(it["bank"]) for it in sw_summary_rows_ppt)
+        wip_vals = tuple(int(it["inpr"]) for it in sw_summary_rows_ppt)
+        shp_vals = tuple(int(it["shipped"]) for it in sw_summary_rows_ppt)
+        cd_stk.categories = stk_cats
+        cd_stk.add_series("Stock", stk_vals)
+        cd_stk.add_series("WIP", wip_vals)
+        cd_stk.add_series("Ship", shp_vals)
+
+        stk_ch_sh = s3.shapes.add_chart(
+            XL_CHART_TYPE.COLUMN_CLUSTERED,
+            Inches(s3_ch_l + 0.08),
+            Inches(s3_top_content_y + 0.29),
+            Inches(s3_ch_w - 0.16),
+            Inches(s3_top_panel_h - 0.34),
+            cd_stk,
+        )
+        stk_ch = stk_ch_sh.chart
+        stk_ch.has_title = False
+        stk_ch.has_legend = True
+        try:
+            from pptx.enum.chart import XL_LEGEND_POSITION
+            stk_ch.legend.position = XL_LEGEND_POSITION.BOTTOM
+            stk_ch.legend.include_in_layout = False
+            stk_ch.legend.font.size = Pt(8.5)
+            stk_ch.legend.font.name = PPT_DEFAULT_FONT
+        except Exception:
+            pass
+
+        try:
+            stk_plot = stk_ch.plots[0]
+            stk_plot.gap_width = 95
+            stk_plot.overlap = -15
+        except Exception:
+            pass
+
+        for s_i_stk, rgb_stk in enumerate([(153, 153, 255), (0, 176, 80), (255, 192, 0)]):
+            if s_i_stk < len(stk_ch.series):
+                ser_s = stk_ch.series[s_i_stk]
+                ser_s.format.fill.solid()
+                ser_s.format.fill.fore_color.rgb = RGBColor(*rgb_stk)
+                ser_s.format.line.color.rgb = RGBColor(*rgb_stk)
+
+        max_stk_bar = max(list(stk_vals) + list(wip_vals) + list(shp_vals) + [1])
+        y_top_stk = max(12, ((max_stk_bar // 2) + 1) * 2)
+        vax_stk = stk_ch.value_axis
+        vax_stk.minimum_scale = 0
+        vax_stk.maximum_scale = y_top_stk
+        vax_stk.major_unit = 2 if y_top_stk <= 16 else 4
+        vax_stk.tick_labels.font.size = Pt(8.0)
+        vax_stk.tick_labels.font.name = PPT_DEFAULT_FONT
+        if vax_stk.has_major_gridlines:
+            vax_stk.major_gridlines.format.line.color.rgb = RGBColor(226, 230, 234)
+            vax_stk.major_gridlines.format.line.width = Pt(0.75)
+
+        cax_stk = stk_ch.category_axis
+        cax_stk.tick_labels.font.size = Pt(7.8 if len(stk_cats) <= 6 else 7.0)
+        cax_stk.tick_labels.font.name = PPT_DEFAULT_FONT
+    else:
+        tb_no_stk = s3.shapes.add_textbox(
+            Inches(s3_ch_l + 0.2),
+            Inches(s3_top_content_y + 1.15),
+            Inches(s3_ch_w - 0.4),
+            Inches(0.4),
+        )
+        p_ns = tb_no_stk.text_frame.paragraphs[0]
+        p_ns.alignment = PP_ALIGN.CENTER
+        r_ns = p_ns.add_run()
+        r_ns.text = "目前尚無 Shuttle 庫存統計數據"
+        _ppt_set_run_font(r_ns, font_size=10.0, color=(150, 150, 150))
+
+    # -----------------------------------------------------------------
+    # Slide 3 下半部：Shipped Wafers (y = 4.22" ~ 7.36")
+    # -----------------------------------------------------------------
+    s3_bot_hdr_y = 4.22
+    s3_bot_content_y = 4.50
+    s3_bot_panel_h = 2.86
+
+    tb_s3_sh_hdr = s3.shapes.add_textbox(Inches(0.14), Inches(s3_bot_hdr_y), Inches(6.20), Inches(0.26))
+    tb_s3_sh_hdr.text_frame.margin_left = tb_s3_sh_hdr.text_frame.margin_top = 0
+    r_s3_sh_hdr = tb_s3_sh_hdr.text_frame.paragraphs[0].add_run()
+    r_s3_sh_hdr.text = "Shipped Wafers"
+    _ppt_set_run_font(r_s3_sh_hdr, font_size=13.0, bold=True, color=(33, 37, 41))
+
+    # 依「下線日期」由早到晚排序；相同則依 Lot 數字順序與片號排序（與網頁版 Shipped Wafers 完全一致）
+    ppt_sorted_shipped = sorted(
+        ppt_all_shipped_list,
+        key=lambda x: (x["ko_sort"], x["lot_sort"], x["wafer_seq"], x["wid"]),
+    )
+
+    sh_col_ws_s3 = [0.96, 0.50, 1.56, 0.78, 0.60, 0.72, 0.72, 0.48]  # 總寬 6.32"
+    sh_hdrs_s3 = ["Shuttle Name", "Owner", "團隊", "ID (Wafer)", "Tech.", "下線日期", "出貨日", "經過\n時間"]
+    max_sh_rows_s3 = 12
+    sh_show_s3 = (
+        ppt_sorted_shipped[-max_sh_rows_s3:]
+        if len(ppt_sorted_shipped) > max_sh_rows_s3
+        else ppt_sorted_shipped
+    )
+    n_sh_r = 1 + max(len(sh_show_s3), 1)
+    sh_hdr_h = 0.32
+    sh_data_r_h = min(0.27, max(0.175, (s3_bot_panel_h - sh_hdr_h) / float(max(1, n_sh_r - 1))))
+    sh_f_sz = 7.8 if n_sh_r <= 8 else (7.2 if n_sh_r <= 10 else 6.8)
+
+    sh_t_sh = s3.shapes.add_table(
+        n_sh_r,
+        len(sh_col_ws_s3),
+        Inches(0.14),
+        Inches(s3_bot_content_y),
+        Inches(sum(sh_col_ws_s3)),
+        Inches(sh_hdr_h + sh_data_r_h * (n_sh_r - 1)),
+    )
+    sh_tbl_s3 = sh_t_sh.table
+    sh_pr_s3 = sh_tbl_s3._tbl.tblPr
+    sh_st_el = sh_pr_s3.find(qn("a:tableStyleId"))
+    if sh_st_el is not None:
+        sh_pr_s3.remove(sh_st_el)
+
+    for ci, cw in enumerate(sh_col_ws_s3):
+        sh_tbl_s3.columns[ci].width = Inches(cw)
+    sh_tbl_s3.rows[0].height = Inches(sh_hdr_h)
+    for ri in range(1, n_sh_r):
+        sh_tbl_s3.rows[ri].height = Inches(sh_data_r_h)
+
+    for ci, h_txt in enumerate(sh_hdrs_s3):
+        hc = sh_tbl_s3.cell(0, ci)
+        hc.fill.solid()
+        hc.fill.fore_color.rgb = RGBColor(246, 248, 250)
+        _ppt_set_cell_border(hc, "DEE2E6", border_width="9525")
+        h_al = PP_ALIGN.LEFT if ci in (0, 2, 3) else PP_ALIGN.CENTER
+        _ppt_set_cell_text(hc, h_txt, font_size=7.5, bold=True, color=(73, 80, 87), align=h_al)
+
+    if not sh_show_s3:
+        for ci in range(len(sh_col_ws_s3)):
+            ec = sh_tbl_s3.cell(1, ci)
+            ec.fill.solid()
+            ec.fill.fore_color.rgb = RGBColor(255, 255, 255)
+            _ppt_set_cell_border(ec, "DEE2E6", border_width="9525")
+        sh_tbl_s3.cell(1, 0).merge(sh_tbl_s3.cell(1, len(sh_col_ws_s3) - 1))
+        _ppt_set_cell_text(sh_tbl_s3.cell(1, 0), "目前尚無已出貨 (Shipped) 晶圓紀錄", font_size=8.5, color=(150, 150, 150), align=PP_ALIGN.CENTER)
+    else:
+        for ri_d, sh_it in enumerate(sh_show_s3, start=1):
+            is_tw_sh = bool(sh_it.get("this_week"))
+            row_col_sh = (13, 110, 253) if is_tw_sh else (33, 37, 41)
+            el_txt = f"{sh_it['elapsed_days']} 天" if sh_it.get("elapsed_days") is not None else "—"
+            row_vals_sh = [
+                (sh_it["shuttle"], PP_ALIGN.LEFT),
+                (sh_it["owner"], PP_ALIGN.CENTER),
+                (sh_it["team"], PP_ALIGN.LEFT),
+                (sh_it["wid"], PP_ALIGN.LEFT),
+                (sh_it["tech"], PP_ALIGN.CENTER),
+                (sh_it["ko_date"], PP_ALIGN.CENTER),
+                (sh_it["ship_date"], PP_ALIGN.CENTER),
+                (el_txt, PP_ALIGN.RIGHT),
+            ]
+            for ci, (v_txt, v_aln) in enumerate(row_vals_sh):
+                dc = sh_tbl_s3.cell(ri_d, ci)
+                dc.fill.solid()
+                dc.fill.fore_color.rgb = RGBColor(255, 255, 255)
+                _ppt_set_cell_border(dc, "DEE2E6", border_width="9525")
+                _ppt_set_cell_text(dc, v_txt, font_size=sh_f_sz, bold=is_tw_sh, color=row_col_sh, align=v_aln)
+
+    # 右下：Shipped Wafers 經過時間 原生折線圖卡片 (含平均經過時間綠色虛線與右上角統計膠囊)
+    sh_chart_card = s3.shapes.add_shape(
+        MSO_SHAPE.ROUNDED_RECTANGLE,
+        Inches(s3_ch_l),
+        Inches(s3_bot_content_y),
+        Inches(s3_ch_w),
+        Inches(s3_bot_panel_h),
+    )
+    sh_chart_card.adjustments[0] = 0.025
+    sh_chart_card.fill.solid()
+    sh_chart_card.fill.fore_color.rgb = RGBColor(255, 255, 255)
+    sh_chart_card.line.color.rgb = RGBColor(222, 226, 230)
+    sh_chart_card.line.width = Pt(1.0)
+
+    tb_sh_ct = s3.shapes.add_textbox(
+        Inches(s3_ch_l + 0.14),
+        Inches(s3_bot_content_y + 0.06),
+        Inches(3.20),
+        Inches(0.26),
+    )
+    tb_sh_ct.text_frame.margin_left = tb_sh_ct.text_frame.margin_top = 0
+    r_sh_ct = tb_sh_ct.text_frame.paragraphs[0].add_run()
+    r_sh_ct.text = "📈 Shipped Wafers 經過時間"
+    _ppt_set_run_font(r_sh_ct, font_size=10.5, bold=True, color=(33, 37, 41))
+
+    sh_chart_pts = [x for x in ppt_sorted_shipped if x.get("elapsed_days") is not None]
+    if sh_chart_pts:
+        avg_el_days = round(sum(x["elapsed_days"] for x in sh_chart_pts) / float(len(sh_chart_pts)), 1)
+
+        badge_sh = s3.shapes.add_shape(
+            MSO_SHAPE.ROUNDED_RECTANGLE,
+            Inches(s3_ch_l + s3_ch_w - 2.48),
+            Inches(s3_bot_content_y + 0.06),
+            Inches(2.36),
+            Inches(0.24),
+        )
+        badge_sh.adjustments[0] = 0.45
+        badge_sh.fill.solid()
+        badge_sh.fill.fore_color.rgb = RGBColor(248, 249, 250)
+        badge_sh.line.color.rgb = RGBColor(222, 226, 230)
+        badge_sh.line.width = Pt(0.8)
+        badge_sh.vertical_anchor = MSO_ANCHOR.MIDDLE
+        tf_bg_sh = badge_sh.text_frame
+        tf_bg_sh.word_wrap = False
+        tf_bg_sh.margin_left = tf_bg_sh.margin_right = 0
+        tf_bg_sh.margin_top = tf_bg_sh.margin_bottom = 0
+        p_bg_sh = tf_bg_sh.paragraphs[0]
+        p_bg_sh.alignment = PP_ALIGN.CENTER
+        r_bg1 = p_bg_sh.add_run()
+        r_bg1.text = f"共 {len(sh_chart_pts)} 片 ｜ 平均經過時間: "
+        _ppt_set_run_font(r_bg1, font_size=8.0, bold=False, color=(73, 80, 87))
+        r_bg2 = p_bg_sh.add_run()
+        r_bg2.text = f"{avg_el_days:g} 天"
+        _ppt_set_run_font(r_bg2, font_size=8.0, bold=True, color=(25, 135, 84))
+
+        cd_sh_ln = CategoryChartData()
+        sh_ln_cats = [x["wid"] for x in sh_chart_pts]
+        sh_ln_vals = tuple(int(x["elapsed_days"]) for x in sh_chart_pts)
+        cd_sh_ln.categories = sh_ln_cats
+        cd_sh_ln.add_series("經過時間 (天)", sh_ln_vals)
+        cd_sh_ln.add_series("平均經過時間", tuple([float(avg_el_days)] * len(sh_chart_pts)))
+
+        sh_ln_shape = s3.shapes.add_chart(
+            XL_CHART_TYPE.LINE_MARKERS,
+            Inches(s3_ch_l + 0.24),
+            Inches(s3_bot_content_y + 0.32),
+            Inches(s3_ch_w - 0.34),
+            Inches(s3_bot_panel_h - 0.50),
+            cd_sh_ln,
+        )
+        sh_ln_ch = sh_ln_shape.chart
+        sh_ln_ch.has_legend = False
+        sh_ln_ch.has_title = False
+        c_sh_xml = sh_ln_ch._chartSpace.find(qn("c:chart"))
+        if c_sh_xml is not None:
+            old_t_el = c_sh_xml.find(qn("c:title"))
+            if old_t_el is not None:
+                c_sh_xml.remove(old_t_el)
+            atd_s3 = c_sh_xml.find(qn("c:autoTitleDeleted"))
+            if atd_s3 is None:
+                atd_s3 = OxmlElement("c:autoTitleDeleted")
+                c_sh_xml.insert(0, atd_s3)
+            atd_s3.set("val", "1")
+
+        ser_main_sh = sh_ln_ch.series[0]
+        ser_main_sh.format.line.color.rgb = RGBColor(13, 110, 253)
+        ser_main_sh.format.line.width = Pt(1.8)
+        ser_main_sh.marker.style = XL_MARKER_STYLE.CIRCLE
+        ser_main_sh.marker.size = 6
+        ser_main_sh.marker.format.fill.solid()
+        ser_main_sh.marker.format.fill.fore_color.rgb = RGBColor(13, 110, 253)
+        ser_main_sh.marker.format.line.color.rgb = RGBColor(13, 110, 253)
+        for pt_i_s, pt_rec_s in enumerate(sh_chart_pts):
+            if pt_rec_s.get("this_week"):
+                pt_m = ser_main_sh.points[pt_i_s]
+                pt_m.marker.style = XL_MARKER_STYLE.CIRCLE
+                pt_m.marker.size = 8
+                pt_m.marker.format.fill.solid()
+                pt_m.marker.format.fill.fore_color.rgb = RGBColor(255, 140, 0)
+                pt_m.marker.format.line.color.rgb = RGBColor(217, 72, 15)
+
+        if len(sh_ln_ch.series) > 1:
+            ser_avg_sh = sh_ln_ch.series[1]
+            ser_avg_sh.format.line.color.rgb = RGBColor(25, 135, 84)
+            ser_avg_sh.format.line.width = Pt(1.4)
+            ser_avg_sh.format.line.dash_style = MSO_LINE_DASH_STYLE.DASH
+            ser_avg_sh.marker.style = XL_MARKER_STYLE.NONE
+
+        max_el_v = max(list(sh_ln_vals) + [int(round(avg_el_days)), 50])
+        y_top_el = max(100, ((max_el_v // 50) + 1) * 50)
+        vax_sh = sh_ln_ch.value_axis
+        vax_sh.minimum_scale = 0
+        vax_sh.maximum_scale = y_top_el
+        vax_sh.major_unit = 100 if y_top_el >= 250 else 50
+        vax_sh.tick_labels.font.size = Pt(8.0)
+        vax_sh.tick_labels.font.name = PPT_DEFAULT_FONT
+        if vax_sh.has_major_gridlines:
+            vax_sh.major_gridlines.format.line.color.rgb = RGBColor(233, 236, 239)
+            vax_sh.major_gridlines.format.line.width = Pt(0.75)
+
+        cax_sh = sh_ln_ch.category_axis
+        cax_sh.tick_labels.font.size = Pt(7.8 if len(sh_ln_cats) <= 10 else 7.0)
+        cax_sh.tick_labels.font.name = PPT_DEFAULT_FONT
+        txPr_sh = cax_sh._element.find(qn("c:txPr"))
+        if txPr_sh is None:
+            txPr_sh = OxmlElement("c:txPr")
+            bPr_sh = OxmlElement("a:bodyPr")
+            bPr_sh.set("rot", str(-35 * 60000))
+            txPr_sh.append(bPr_sh)
+            txPr_sh.append(OxmlElement("a:lstStyle"))
+            p_el_sh = OxmlElement("a:p")
+            pPr_sh = OxmlElement("a:pPr")
+            pPr_sh.append(OxmlElement("a:defRPr"))
+            p_el_sh.append(pPr_sh)
+            txPr_sh.append(p_el_sh)
+            cax_sh._element.append(txPr_sh)
+
+        # Y 軸標題「經過時間 (天)」與 X 軸標題「Wafer ID」
+        tb_y_lbl = s3.shapes.add_textbox(
+            Inches(s3_ch_l - 0.14),
+            Inches(s3_bot_content_y + 1.15),
+            Inches(0.78),
+            Inches(0.22),
+        )
+        tb_y_lbl.rotation = 270
+        tb_y_lbl.text_frame.word_wrap = False
+        tb_y_lbl.text_frame.margin_left = tb_y_lbl.text_frame.margin_right = 0
+        tb_y_lbl.text_frame.margin_top = tb_y_lbl.text_frame.margin_bottom = 0
+        p_yl = tb_y_lbl.text_frame.paragraphs[0]
+        p_yl.alignment = PP_ALIGN.CENTER
+        r_yl = p_yl.add_run()
+        r_yl.text = "經過時間 (天)"
+        _ppt_set_run_font(r_yl, font_size=8.0, bold=False, color=(73, 80, 87))
+
+        tb_x_lbl = s3.shapes.add_textbox(
+            Inches(s3_ch_l + (s3_ch_w - 1.20) / 2.0),
+            Inches(s3_bot_content_y + s3_bot_panel_h - 0.21),
+            Inches(1.20),
+            Inches(0.19),
+        )
+        tb_x_lbl.text_frame.margin_left = tb_x_lbl.text_frame.margin_top = 0
+        p_xl = tb_x_lbl.text_frame.paragraphs[0]
+        p_xl.alignment = PP_ALIGN.CENTER
+        r_xl = p_xl.add_run()
+        r_xl.text = "Wafer ID"
+        _ppt_set_run_font(r_xl, font_size=8.0, bold=False, color=(73, 80, 87))
+    else:
+        tb_no_sh = s3.shapes.add_textbox(
+            Inches(s3_ch_l + 0.2),
+            Inches(s3_bot_content_y + 1.20),
+            Inches(s3_ch_w - 0.4),
+            Inches(0.4),
+        )
+        p_nsh = tb_no_sh.text_frame.paragraphs[0]
+        p_nsh.alignment = PP_ALIGN.CENTER
+        r_nsh = p_nsh.add_run()
+        r_nsh.text = "目前尚無可繪圖的已出貨晶圓經過時間數據"
+        _ppt_set_run_font(r_nsh, font_size=10.0, color=(150, 150, 150))
+
+    # =====================================================================
+    # Slide 4+: 自動帶出本週有新進點 (Time > cutoff_dt) 的 SPC Group 專頁
     #           左側上下擺放 Mean Chart 與 Range Chart (Max-Min, 無上下限)；右側放置 Comment
     # =====================================================================
     if df_spc is not None and not df_spc.empty:
@@ -8599,7 +9190,7 @@ def show_weekly_report_dialog():
     today_tw_dlg = datetime.datetime.now(tw_tz_dlg).date()
     default_cutoff = today_tw_dlg - datetime.timedelta(days=7)
 
-    st.markdown("自動擷取雲端最新數據（含母表、歷史紀錄、Case Center 機況與本週新進點 SPC Chart），產出 **可編輯 PowerPoint 週報**（若本週有新進 SPC 量測點將自動貼於第 3 頁）。")
+    st.markdown("自動擷取雲端最新數據（含母表、歷史紀錄、Shuttle 庫存與已出貨統計、Case Center 機況與本週新進點 SPC Chart），產出 **可編輯 PowerPoint 週報**（第 3 頁為 Shuttle Wafer Status 與 Shipped Wafers 統計；若本週有新進 SPC 量測點將自動續貼於第 4 頁起）。")
 
     cutoff_picked = st.date_input(
         "上週比較基準日 (以此日 23:59 前的紀錄回推上週站點、出貨、未前進晶圓與本週新進 SPC 點位)",
@@ -16713,19 +17304,34 @@ def render_case_center_fragment(
                 clicked_from_pill = (m_nm_p, t_it_p)
 
         active_mod_for_btns = st.session_state.case_selected_module
+        prematched_tool_issues_by_row = {}
         if view_mode == "機況" and active_mod_for_btns:
-            for b_idx, t_it_b in enumerate(tool_detail_map.get(active_mod_for_btns, [])):
+            active_tools_list = tool_detail_map.get(active_mod_for_btns, [])
+            req_def_idxs = {}
+            req_ooc_idxs = {}
+            for b_idx, t_it_b in enumerate(active_tools_list):
                 if st.button(f"CCTOOL-{b_idx}", key=f"cc_hid_tool_{b_idx}_{ver_cur}"):
                     clicked_from_pill = (active_mod_for_btns, t_it_b)
-            mod_tids_u = {str(it["Tool ID"]).strip().upper() for it in tool_detail_map.get(active_mod_for_btns, [])}
-            for d_idx, d_case in enumerate(defect_cases_list):
-                if d_case.get("Module") == active_mod_for_btns or str(d_case.get("Tool ID", "")).strip().upper() in mod_tids_u:
-                    if st.button(f"CCDEF-{d_idx}", key=f"cc_hid_def_{d_idx}_{ver_cur}"):
-                        clicked_abnormal_case = d_case
-            for o_idx, o_case in enumerate(ooc_cases_list):
-                if o_case.get("Module") == active_mod_for_btns or str(o_case.get("Tool ID", "")).strip().upper() in mod_tids_u:
-                    if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
-                        clicked_abnormal_case = o_case
+                tid_b = t_it_b["Tool ID"]
+                tname_b = t_it_b["Tool Name"]
+                row_issues_b = []
+                for d_i_b, dc_b in enumerate(defect_cases_list):
+                    if _does_case_belong_to_tool_row(dc_b, tid_b, tname_b):
+                        row_issues_b.append((_case_occurrence_sort_timestamp(dc_b), "DEF", d_i_b, dc_b))
+                        req_def_idxs[d_i_b] = dc_b
+                for o_i_b, oc_b in enumerate(ooc_cases_list):
+                    if _does_case_belong_to_tool_row(oc_b, tid_b, tname_b):
+                        row_issues_b.append((_case_occurrence_sort_timestamp(oc_b), "OOC", o_i_b, oc_b))
+                        req_ooc_idxs[o_i_b] = oc_b
+                row_issues_b.sort(key=lambda x: (-x[0], str(x[3].get("wafer_id", "")), str(x[3].get("issue_id", ""))))
+                prematched_tool_issues_by_row[b_idx] = row_issues_b
+
+            for d_idx, d_case in req_def_idxs.items():
+                if st.button(f"CCDEF-{d_idx}", key=f"cc_hid_def_{d_idx}_{ver_cur}"):
+                    clicked_abnormal_case = d_case
+            for o_idx, o_case in req_ooc_idxs.items():
+                if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
+                    clicked_abnormal_case = o_case
         elif view_mode == "SPC OOC Case":
             for o_idx, o_case in enumerate(ooc_cases_list):
                 if st.button(f"CCOOC-{o_idx}", key=f"cc_hid_ooc_{o_idx}_{ver_cur}"):
@@ -17245,25 +17851,8 @@ def render_case_center_fragment(
 
                         others_html = render_case_rich_html(raw_oth)
 
-                        # 自動彙整各 Wafer 在此機台上發生的所有歷史 Issue (格式：Wafer ID - Issue編號)，點擊可直接檢視/編輯該案件
-                        matched_tool_issues = []
-                        for d_i_t, dc_t in enumerate(defect_cases_list):
-                            if _does_case_belong_to_tool_row(dc_t, tid_c, tname_c):
-                                matched_tool_issues.append((
-                                    _case_occurrence_sort_timestamp(dc_t),
-                                    "DEF",
-                                    d_i_t,
-                                    dc_t,
-                                ))
-                        for o_i_t, oc_t in enumerate(ooc_cases_list):
-                            if _does_case_belong_to_tool_row(oc_t, tid_c, tname_c):
-                                matched_tool_issues.append((
-                                    _case_occurrence_sort_timestamp(oc_t),
-                                    "OOC",
-                                    o_i_t,
-                                    oc_t,
-                                ))
-                        matched_tool_issues.sort(key=lambda x: (-x[0], str(x[3].get("wafer_id", "")), str(x[3].get("issue_id", ""))))
+                        # 直接取用上方已預先比對排序好的機台歷史 Issue 清單 (O(1) 讀取不重複掃描)
+                        matched_tool_issues = prematched_tool_issues_by_row.get(abs_sub_idx, [])
 
                         if matched_tool_issues:
                             issue_badges_list = []
@@ -17577,7 +18166,13 @@ def render_case_center_fragment(
         with dc_h_export:
             tw_tz_xl = datetime.timezone(datetime.timedelta(hours=8))
             xl_dt_tag = datetime.datetime.now(tw_tz_xl).strftime("%Y%m%d")
-            xlsx_total_bytes = generate_total_defect_cases_excel_bytes(defect_cases_list)
+            _xl_sig = (id(defect_cases_list), len(defect_cases_list))
+            _xl_cached = st.session_state.get("_cc_defect_xlsx_cache")
+            if _xl_cached and _xl_cached.get("sig") == _xl_sig:
+                xlsx_total_bytes = _xl_cached["bytes"]
+            else:
+                xlsx_total_bytes = generate_total_defect_cases_excel_bytes(defect_cases_list)
+                st.session_state["_cc_defect_xlsx_cache"] = {"sig": _xl_sig, "bytes": xlsx_total_bytes}
             st.download_button(
                 label="📊 輸出總 Defect Excel",
                 data=xlsx_total_bytes,
@@ -20131,118 +20726,124 @@ with all_tabs[0]:
             st.session_state._instant_toast_msg = f"已即時更新 {pa['w_id']} (Step {pa['s_no']}) 貨況（背景同步試算表中）"
         st.rerun()
 
-    df_route, conn_status = fetch_route_data_via_csv("route_template")
+    df_route_og_src, conn_status = fetch_route_data_via_csv("route_template")
     df_ongoing_logs, _ = fetch_route_data_via_csv("wafer_status")
-    ongoing_hold_map = build_log_hold_note_map(df_ongoing_logs) if not df_ongoing_logs.empty else {}
-    
-    if not df_route.empty:
-        wafer_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-        step_col = next((c for c in df_route.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-        owner_col = next((c for c in df_route.columns if "owner" in str(c).lower()), "Stage Owner")
-        desc_col = next((c for c in df_route.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
-        fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
-        tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
-        recipe_col = next((c for c in df_route.columns if "recipe" in str(c).lower()), "Recipe")
-        module_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
-        hold_note_col = find_mother_record_col(df_route.columns) or "Hold Note"
-        tech_col_og = find_tech_col(df_route.columns)
-        
-        if wafer_col in df_route.columns:
-            def get_lot_number(wid):
-                match = re.search(r'lot(\d+)', str(wid).lower())
-                return int(match.group(1)) if match else 999999
-                
-            df_route['_lot_num'] = df_route[wafer_col].apply(get_lot_number)
-            df_route = df_route.sort_values(by=['_lot_num', wafer_col])
-            wip_data_list = []
 
-            for wid, w_group in df_route.groupby(wafer_col, sort=False):
-                if not str(wid).strip():
-                    continue
-                w_group = w_group.reset_index(drop=True)
-                total_steps = len(w_group)
-                has_scrap, is_banked = False, False
-                wip_idx = total_steps
-                active_row = None
-                lot_owner = ""
-                
-                for _, row in w_group.iterrows():
-                    raw_s = clean_step(row.get(step_col, ""))
-                    if raw_s == "1":
-                        lot_owner = str(row.get(owner_col, ""))
-                        break
-                if not lot_owner and not w_group.empty:
-                    lot_owner = extract_first_non_empty(w_group, owner_col)
-                
-                for idx, row in w_group.iterrows():
-                    fco = str(row.get(fco_col, "")).strip().upper()
-                    if fco == "SCRP":
-                        has_scrap = True
-                        wip_idx = idx
-                        active_row = row
-                        break
-                        
-                if not has_scrap:
-                    for idx, row in w_group.iterrows():
+    if not df_route_og_src.empty:
+        wafer_col = next((c for c in df_route_og_src.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+        if wafer_col in df_route_og_src.columns:
+            _og_sig = (id(df_route_og_src), id(df_ongoing_logs))
+            _og_cached = st.session_state.get("_tab1_og_cache")
+            if _og_cached and _og_cached.get("sig") == _og_sig:
+                wip_data_list = _og_cached["wip_data_list"]
+            else:
+                ongoing_hold_map = build_log_hold_note_map(df_ongoing_logs) if not df_ongoing_logs.empty else {}
+                step_col = next((c for c in df_route_og_src.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+                owner_col = next((c for c in df_route_og_src.columns if "owner" in str(c).lower()), "Stage Owner")
+                desc_col = next((c for c in df_route_og_src.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
+                fco_col = next((c for c in df_route_og_src.columns if "check out" in str(c).lower()), "Check out Time")
+                tool_col = next((c for c in df_route_og_src.columns if "tool" in str(c).lower()), "Process Tool")
+                recipe_col = next((c for c in df_route_og_src.columns if "recipe" in str(c).lower()), "Recipe")
+                module_col = next((c for c in df_route_og_src.columns if "module" in str(c).lower()), "Module")
+                hold_note_col = find_mother_record_col(df_route_og_src.columns) or "Hold Note"
+                tech_col_og = find_tech_col(df_route_og_src.columns)
+
+                def get_lot_number(wid):
+                    match = re.search(r'lot(\d+)', str(wid).lower())
+                    return int(match.group(1)) if match else 999999
+
+                df_route = df_route_og_src.copy()
+                df_route['_lot_num'] = df_route[wafer_col].apply(get_lot_number)
+                df_route = df_route.sort_values(by=['_lot_num', wafer_col])
+                wip_data_list = []
+
+                for wid, w_group in df_route.groupby(wafer_col, sort=False):
+                    if not str(wid).strip():
+                        continue
+                    rows_rec = w_group.to_dict("records")
+                    total_steps = len(rows_rec)
+                    has_scrap, is_banked = False, False
+                    wip_idx = total_steps
+                    active_row = None
+                    lot_owner = ""
+
+                    for row in rows_rec:
+                        if clean_step(row.get(step_col, "")) == "1":
+                            lot_owner = str(row.get(owner_col, ""))
+                            break
+                    if not lot_owner and rows_rec:
+                        lot_owner = next((str(r.get(owner_col, "")).strip() for r in rows_rec if str(r.get(owner_col, "")).strip()), "")
+
+                    for idx, row in enumerate(rows_rec):
                         fco = str(row.get(fco_col, "")).strip().upper()
-                        if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                        if fco == "SCRP":
+                            has_scrap = True
                             wip_idx = idx
                             active_row = row
-                            if fco == "BANK":
-                                is_banked = True
                             break
-                
-                if is_banked:
-                    continue
-                if wip_idx == total_steps and not has_scrap:
-                    continue
-                
-                if active_row is not None:
-                    raw_step = clean_step(active_row.get(step_col, ""))
-                    active_fco = str(active_row.get(fco_col, "")).strip().upper()
-                    
-                    s_hold_note = ""
-                    if active_fco in ["HOLD", "SCRP"]:
-                        s_hold_note = str(active_row.get(hold_note_col, "")).strip()
-                        if not s_hold_note:
-                            s_hold_note = ongoing_hold_map.get((str(wid).strip().upper(), raw_step), "")
-                    
-                    w_tech_str = extract_wafer_tech(w_group, tech_col_og)
-                    target_denom = get_total_target_steps(w_tech_str, w_group, step_col)
 
-                    sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
-                    has_sub_route = len(sub_steps) > 0
-                    
-                    if "." in raw_step:
-                        parts = raw_step.split(".")
-                        curr_main_val = int(re.findall(r'\d+', parts[0])[0]) if re.findall(r'\d+', parts[0]) else 0
-                        wip_step_no = f"{curr_main_val}/92 (Sub: {parts[1]}/{len(sub_steps)})"
-                    elif has_sub_route:
-                        curr_main_val = int(re.findall(r'\d+', raw_step)[0]) if re.findall(r'\d+', raw_step) else 0
-                        sub_main_str = sub_steps[0].split(".")[0]
-                        sub_main_val = int(re.findall(r'\d+', sub_main_str)[0]) if re.findall(r'\d+', sub_main_str) else 0
-                        curr_sub_val = len(sub_steps) if curr_main_val > sub_main_val else 0
-                        wip_step_no = f"{curr_main_val}/92 (Sub: {curr_sub_val}/{len(sub_steps)})"
-                    else:
-                        curr_main_val = int(re.findall(r'\d+', raw_step)[0]) if re.findall(r'\d+', raw_step) else 0
-                        wip_step_no = f"{curr_main_val}/{target_denom}"
-                    
-                    wip_data_list.append({
-                        "Lot Owner": lot_owner,
-                        "ID (Wafer)": wid,
-                        "Step": wip_step_no,
-                        "Stage Owner": str(active_row.get(owner_col, "")),
-                        "Module": str(active_row.get(module_col, "")),
-                        "Step Description": str(active_row.get(desc_col, "")),
-                        "Process Tool": str(active_row.get(tool_col, active_row.get("Process Tool", ""))),
-                        "Recipe": str(active_row.get(recipe_col, active_row.get("Recipe", ""))),
-                        "Hold Note": s_hold_note,
-                        "_is_hold": (active_fco == "HOLD"),
-                        "_raw_step": raw_step,
-                        "_avail_steps": [clean_step(x) for x in w_group[step_col].tolist()],
-                        "_row_dict": active_row.to_dict()
-                    })
-            
+                    if not has_scrap:
+                        for idx, row in enumerate(rows_rec):
+                            fco = str(row.get(fco_col, "")).strip().upper()
+                            if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                                wip_idx = idx
+                                active_row = row
+                                if fco == "BANK":
+                                    is_banked = True
+                                break
+
+                    if is_banked or (wip_idx == total_steps and not has_scrap):
+                        continue
+
+                    if active_row is not None:
+                        raw_step = clean_step(active_row.get(step_col, ""))
+                        active_fco = str(active_row.get(fco_col, "")).strip().upper()
+
+                        s_hold_note = ""
+                        if active_fco in ["HOLD", "SCRP"]:
+                            s_hold_note = str(active_row.get(hold_note_col, "")).strip()
+                            if not s_hold_note:
+                                s_hold_note = ongoing_hold_map.get((str(wid).strip().upper(), raw_step), "")
+
+                        w_tech_str = next((str(r.get(tech_col_og, "")).strip() for r in rows_rec if tech_col_og and str(r.get(tech_col_og, "")).strip()), "")
+                        target_denom = get_total_target_steps(w_tech_str, w_group, step_col)
+
+                        avail_steps_list = [clean_step(r.get(step_col, "")) for r in rows_rec]
+                        sub_steps = [s for s in avail_steps_list if "." in s]
+                        has_sub_route = len(sub_steps) > 0
+
+                        if "." in raw_step:
+                            parts = raw_step.split(".")
+                            curr_main_val = int(re.findall(r'\d+', parts[0])[0]) if re.findall(r'\d+', parts[0]) else 0
+                            wip_step_no = f"{curr_main_val}/92 (Sub: {parts[1]}/{len(sub_steps)})"
+                        elif has_sub_route:
+                            curr_main_val = int(re.findall(r'\d+', raw_step)[0]) if re.findall(r'\d+', raw_step) else 0
+                            sub_main_str = sub_steps[0].split(".")[0]
+                            sub_main_val = int(re.findall(r'\d+', sub_main_str)[0]) if re.findall(r'\d+', sub_main_str) else 0
+                            curr_sub_val = len(sub_steps) if curr_main_val > sub_main_val else 0
+                            wip_step_no = f"{curr_main_val}/92 (Sub: {curr_sub_val}/{len(sub_steps)})"
+                        else:
+                            curr_main_val = int(re.findall(r'\d+', raw_step)[0]) if re.findall(r'\d+', raw_step) else 0
+                            wip_step_no = f"{curr_main_val}/{target_denom}"
+
+                        row_dict_clean = {k: v for k, v in active_row.items() if k != "_lot_num"}
+                        wip_data_list.append({
+                            "Lot Owner": lot_owner,
+                            "ID (Wafer)": wid,
+                            "Step": wip_step_no,
+                            "Stage Owner": str(active_row.get(owner_col, "")),
+                            "Module": str(active_row.get(module_col, "")),
+                            "Step Description": str(active_row.get(desc_col, "")),
+                            "Process Tool": str(active_row.get(tool_col, active_row.get("Process Tool", ""))),
+                            "Recipe": str(active_row.get(recipe_col, active_row.get("Recipe", ""))),
+                            "Hold Note": s_hold_note,
+                            "_is_hold": (active_fco == "HOLD"),
+                            "_raw_step": raw_step,
+                            "_avail_steps": avail_steps_list,
+                            "_row_dict": row_dict_clean,
+                        })
+                st.session_state["_tab1_og_cache"] = {"sig": _og_sig, "wip_data_list": wip_data_list}
+
             if wip_data_list:
                 render_ongoing_table_fragment(wip_data_list)
             else:
@@ -20829,131 +21430,158 @@ with all_tabs[1]:
     if df_route.empty:
         st.error(f"⚠️ 無法連線讀取雲端母表：{route_status}")
     elif search_id:
-        wafer_col_list = [c for c in df_route.columns if "Wafer" in c or "wafer" in c]
-        if wafer_col_list:
-            actual_string_col = wafer_col_list[0]
-            filtered_route = df_route[df_route[actual_string_col].astype(str).str.strip().str.upper() == search_id.strip().upper()]
+        df_cc_h_chk, _ = fetch_route_data_via_csv("case_center")
+        _hist_sig = (id(df_route), id(df_logs), id(df_cc_h_chk), str(search_id).strip().upper())
+        _hist_cached = st.session_state.get("_tab2_hist_cache")
+        if _hist_cached and _hist_cached.get("sig") == _hist_sig:
+            _h_found = _hist_cached["found"]
+            if _h_found:
+                display_route_show = _hist_cached["display_route_show"]
+                wip_row_idx = _hist_cached["wip_row_idx"]
+                has_scrap = _hist_cached["has_scrap"]
+                wip_is_hold = _hist_cached["wip_is_hold"]
+                original_display_route = _hist_cached["original_display_route"]
+                display_route = _hist_cached["display_route"]
+                hn_col_main = _hist_cached["hn_col_main"]
+                rw_banner_html = _hist_cached["rw_banner_html"]
         else:
-            filtered_route = df_route
-            
-        if not filtered_route.empty:
-            display_route = filtered_route.copy().reset_index(drop=True)
-            step_col_hist = next((c for c in display_route.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
-            if step_col_hist in display_route.columns:
-                display_route[step_col_hist] = display_route[step_col_hist].apply(clean_step)
-            display_route = enrich_route_df_spc_results(display_route)
-            original_display_route = display_route.copy()
-            display_route = mask_prerework_residual_on_display_route(display_route, search_id, df_logs)
+            wafer_col_list = [c for c in df_route.columns if "Wafer" in c or "wafer" in c]
+            if wafer_col_list:
+                actual_string_col = wafer_col_list[0]
+                filtered_route = df_route[df_route[actual_string_col].astype(str).str.strip().str.upper() == search_id.strip().upper()]
+            else:
+                filtered_route = df_route
 
-            hn_col_main = find_mother_record_col(display_route.columns)
-            if not hn_col_main:
-                display_route["Action Record"] = ""
-                hn_col_main = "Action Record"
+            if filtered_route.empty:
+                _h_found = False
+                st.session_state["_tab2_hist_cache"] = {"sig": _hist_sig, "found": False}
+            else:
+                _h_found = True
+                display_route = filtered_route.copy().reset_index(drop=True)
+                step_col_hist = next((c for c in display_route.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+                if step_col_hist in display_route.columns:
+                    display_route[step_col_hist] = display_route[step_col_hist].apply(clean_step)
+                display_route = enrich_route_df_spc_results(display_route)
+                original_display_route = display_route.copy()
+                display_route = mask_prerework_residual_on_display_route(display_route, search_id, df_logs, df_cc=df_cc_h_chk)
 
-            # 依 Step 號碼從 wafer_status 讀取所有最新 Action Record (包含 SKIP 備註、HOLD 原因等)
-            if not df_logs.empty:
-                step_rec_map = build_step_action_record_map(df_logs, search_id)
-                for idx, r in display_route.iterrows():
-                    s_clean = clean_step(r.get(step_col_hist, ""))
-                    if s_clean in step_rec_map:
-                        display_route.at[idx, hn_col_main] = step_rec_map[s_clean]
-            
-            wip_row_idx = 0
-            wip_is_hold = False
-            fco_col_hist = next((c for c in display_route.columns if "check out" in str(c).lower()), "Check out Time")
-            has_scrap = False
-            for idx, row in display_route.iterrows():
-                co_val = str(row.get(fco_col_hist, "")).strip().upper()
-                if co_val == "SCRP":
-                    has_scrap = True
-                    break
-            
-            if not has_scrap:
-                for idx, row in display_route.iterrows():
-                    co_val = str(row.get(fco_col_hist, "")).strip().upper()
-                    if co_val in ["", "NAN", "INPR", "HOLD", "BANK"]:
-                        wip_row_idx = idx
-                        if co_val == "HOLD":
-                            wip_is_hold = True
-                        break
+                hn_col_main = find_mother_record_col(display_route.columns)
+                if not hn_col_main:
+                    display_route["Action Record"] = ""
+                    hn_col_main = "Action Record"
 
-            target_cols_order = [
-                "step", "stage owner", "step description", "process tool", "recipe", 
-                "check point", "spc data", "result", "check out time", "rework次數", "q time", 
-                "spc group", "target", "ucl", "lcl", "spc result", "defect description"
-            ]
-            final_cols = []
-            for tgt in target_cols_order:
-                for c in display_route.columns:
-                    if str(c).strip().lower() == tgt:
-                        final_cols.append(c)
-                        break
+                if not df_logs.empty:
+                    step_rec_map = build_step_action_record_map(df_logs, search_id)
+                    if step_rec_map and step_col_hist in display_route.columns:
+                        display_route[hn_col_main] = [
+                            step_rec_map.get(clean_step(sv), cur_hn)
+                            for sv, cur_hn in zip(display_route[step_col_hist].tolist(), display_route[hn_col_main].tolist())
+                        ]
 
-            rw_col_hist_main = find_rework_col(display_route.columns)
-            if rw_col_hist_main and rw_col_hist_main not in final_cols:
-                if "Check out Time" in final_cols:
-                    final_cols.insert(final_cols.index("Check out Time") + 1, rw_col_hist_main)
-                else:
-                    final_cols.append(rw_col_hist_main)
+                wip_row_idx = 0
+                wip_is_hold = False
+                fco_col_hist = next((c for c in display_route.columns if "check out" in str(c).lower()), "Check out Time")
+                fco_vals_u = [str(v).strip().upper() for v in display_route[fco_col_hist].tolist()] if fco_col_hist in display_route.columns else []
+                has_scrap = ("SCRP" in fco_vals_u)
+                if not has_scrap:
+                    for idx_f, co_val in enumerate(fco_vals_u):
+                        if co_val in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                            wip_row_idx = idx_f
+                            if co_val == "HOLD":
+                                wip_is_hold = True
+                            break
 
-            if hn_col_main and hn_col_main not in final_cols:
-                final_cols.append(hn_col_main)
+                target_cols_order = [
+                    "step", "stage owner", "step description", "process tool", "recipe",
+                    "check point", "spc data", "result", "check out time", "rework次數", "q time",
+                    "spc group", "target", "ucl", "lcl", "spc result", "defect description"
+                ]
+                final_cols = []
+                for tgt in target_cols_order:
+                    for c in display_route.columns:
+                        if str(c).strip().lower() == tgt:
+                            final_cols.append(c)
+                            break
 
-            # 若該晶圓曾發生 Rework，於 Wafer History 頂部自動呈現 Rework 歷史紀錄摘要卡
-            rw_events_banner = []
-            if not df_logs.empty:
-                lw_c_b = [c for c in df_logs.columns if "Wafer" in c or "wafer" in c or "晶圓" in c]
-                ls_c_b = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
-                la_c_b = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
-                lt_c_b = next((c for c in df_logs.columns if "check out" in str(c).lower()), "Check out Time")
-                lr_c_b = find_log_record_col(df_logs.columns)
-                lrw_c_b = find_rework_col(df_logs.columns)
-                if lw_c_b and la_c_b in df_logs.columns:
-                    sub_rw_logs = df_logs[
-                        (df_logs[lw_c_b[0]].astype(str).str.strip().str.upper() == search_id.strip().upper())
-                        & (df_logs[la_c_b].astype(str).str.strip().str.upper() == "REWORK")
-                    ]
-                    for _, rwl in sub_rw_logs.iterrows():
-                        st_b = clean_step(rwl.get(ls_c_b, ""))
-                        tm_b = str(rwl.get(lt_c_b, "")).strip()
-                        rc_b = strip_tool_log_tags_for_plain_table(rwl.get(lr_c_b, ""))
-                        cnt_b = str(rwl.get(lrw_c_b, "")).strip() if lrw_c_b else ""
-                        cnt_badge = f" (Rework次數: {html_lib.escape(cnt_b)})" if cnt_b else ""
-                        rw_events_banner.append(
-                            f"<div style='margin:3px 0; font-size:13.5px;'>"
-                            f"<span style='color:#d9480f; font-weight:bold;'>🔄 Step {html_lib.escape(st_b)}</span>"
-                            f" ｜ <span style='color:#495057;'>{html_lib.escape(tm_b)}</span>"
-                            f"{cnt_badge} — <b>{html_lib.escape(rc_b)}</b></div>"
-                        )
-            max_mother_rw = (
-                max([parse_rework_int(v) for v in display_route[rw_col_hist_main].tolist()] or [0])
-                if rw_col_hist_main and rw_col_hist_main in display_route.columns
-                else 0
-            )
-            if rw_events_banner or max_mother_rw > 0:
-                hdr_stat = (
-                    f"共 {len(rw_events_banner)} 筆 Rework 紀錄 ｜ 單站最高 Rework次數: {max_mother_rw}"
-                    if rw_events_banner
-                    else f"單站最高 Rework次數: {max_mother_rw}"
+                rw_col_hist_main = find_rework_col(display_route.columns)
+                if rw_col_hist_main and rw_col_hist_main not in final_cols:
+                    if "Check out Time" in final_cols:
+                        final_cols.insert(final_cols.index("Check out Time") + 1, rw_col_hist_main)
+                    else:
+                        final_cols.append(rw_col_hist_main)
+
+                if hn_col_main and hn_col_main not in final_cols:
+                    final_cols.append(hn_col_main)
+
+                rw_events_banner = []
+                if not df_logs.empty:
+                    lw_c_b = [c for c in df_logs.columns if "Wafer" in c or "wafer" in c or "晶圓" in c]
+                    ls_c_b = next((c for c in df_logs.columns if str(c).strip().lower() in ["step", "step no", "step no."]), "Step")
+                    la_c_b = next((c for c in df_logs.columns if str(c).strip().lower() == "action"), "Action")
+                    lt_c_b = next((c for c in df_logs.columns if "check out" in str(c).lower()), "Check out Time")
+                    lr_c_b = find_log_record_col(df_logs.columns)
+                    lrw_c_b = find_rework_col(df_logs.columns)
+                    if lw_c_b and la_c_b in df_logs.columns:
+                        sub_rw_logs = df_logs[
+                            (df_logs[lw_c_b[0]].astype(str).str.strip().str.upper() == search_id.strip().upper())
+                            & (df_logs[la_c_b].astype(str).str.strip().str.upper() == "REWORK")
+                        ]
+                        for rwl in sub_rw_logs.to_dict("records"):
+                            st_b = clean_step(rwl.get(ls_c_b, ""))
+                            tm_b = str(rwl.get(lt_c_b, "")).strip()
+                            rc_b = strip_tool_log_tags_for_plain_table(rwl.get(lr_c_b, ""))
+                            cnt_b = str(rwl.get(lrw_c_b, "")).strip() if lrw_c_b else ""
+                            cnt_badge = f" (Rework次數: {html_lib.escape(cnt_b)})" if cnt_b else ""
+                            rw_events_banner.append(
+                                f"<div style='margin:3px 0; font-size:13.5px;'>"
+                                f"<span style='color:#d9480f; font-weight:bold;'>🔄 Step {html_lib.escape(st_b)}</span>"
+                                f" ｜ <span style='color:#495057;'>{html_lib.escape(tm_b)}</span>"
+                                f"{cnt_badge} — <b>{html_lib.escape(rc_b)}</b></div>"
+                            )
+                max_mother_rw = (
+                    max([parse_rework_int(v) for v in display_route[rw_col_hist_main].tolist()] or [0])
+                    if rw_col_hist_main and rw_col_hist_main in display_route.columns
+                    else 0
                 )
-                st.markdown(
-                    f"<div style='background-color:#fff4e6; border-left:4px solid #fd7e14; padding:10px 15px; border-radius:5px; margin-bottom:10px;'>"
-                    f"<div style='font-weight:bold; color:#d9480f; font-size:14.5px; margin-bottom:3px;'>🔄 Wafer Rework 歷史總覽 ({html_lib.escape(hdr_stat)})</div>"
-                    f"{''.join(rw_events_banner)}"
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
+                rw_banner_html = ""
+                if rw_events_banner or max_mother_rw > 0:
+                    hdr_stat = (
+                        f"共 {len(rw_events_banner)} 筆 Rework 紀錄 ｜ 單站最高 Rework次數: {max_mother_rw}"
+                        if rw_events_banner
+                        else f"單站最高 Rework次數: {max_mother_rw}"
+                    )
+                    rw_banner_html = (
+                        f"<div style='background-color:#fff4e6; border-left:4px solid #fd7e14; padding:10px 15px; border-radius:5px; margin-bottom:10px;'>"
+                        f"<div style='font-weight:bold; color:#d9480f; font-size:14.5px; margin-bottom:3px;'>🔄 Wafer Rework 歷史總覽 ({html_lib.escape(hdr_stat)})</div>"
+                        f"{''.join(rw_events_banner)}"
+                        f"</div>"
+                    )
 
-            tech_col_hist = find_tech_col(display_route.columns)
-            if tech_col_hist and tech_col_hist not in final_cols:
-                final_cols.append(tech_col_hist)
+                tech_col_hist = find_tech_col(display_route.columns)
+                if tech_col_hist and tech_col_hist not in final_cols:
+                    final_cols.append(tech_col_hist)
 
-            est_col_hist = find_est_ship_col(display_route.columns)
-            if est_col_hist and est_col_hist not in final_cols:
-                final_cols.append(est_col_hist)
-                        
-            display_route_show = normalize_df_result_col_for_preview(display_route[final_cols])
+                est_col_hist = find_est_ship_col(display_route.columns)
+                if est_col_hist and est_col_hist not in final_cols:
+                    final_cols.append(est_col_hist)
 
+                display_route_show = normalize_df_result_col_for_preview(display_route[final_cols])
+                st.session_state["_tab2_hist_cache"] = {
+                    "sig": _hist_sig,
+                    "found": True,
+                    "display_route_show": display_route_show,
+                    "wip_row_idx": wip_row_idx,
+                    "has_scrap": has_scrap,
+                    "wip_is_hold": wip_is_hold,
+                    "original_display_route": original_display_route,
+                    "display_route": display_route,
+                    "hn_col_main": hn_col_main,
+                    "rw_banner_html": rw_banner_html,
+                }
+
+        if _h_found:
+            if rw_banner_html:
+                st.markdown(rw_banner_html, unsafe_allow_html=True)
             render_wafer_history_fragment(
                 search_id,
                 display_route_show,
@@ -20963,7 +21591,7 @@ with all_tabs[1]:
                 original_display_route,
                 display_route,
                 hn_col_main,
-                df_logs
+                df_logs,
             )
         else:
             st.warning(f"找不到 Wafer ID `{search_id}` 的歷史資料。")
@@ -21162,165 +21790,162 @@ with all_tabs[2]:
 # 📦 頁籤 4: Bank Wafers
 # =========================================================================
 with all_tabs[3]:
-    df_route_bank, conn_status_bank = fetch_route_data_via_csv("route_template")
-    
-    if not df_route_bank.empty:
-        wafer_col = next((c for c in df_route_bank.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-        step_col = next((c for c in df_route_bank.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-        shuttle_col = next((c for c in df_route_bank.columns if "shuttle" in str(c).lower()), "Shuttle Name")
-        owner_col = next((c for c in df_route_bank.columns if "owner" in str(c).lower()), "Stage Owner")
-        team_col = next((c for c in df_route_bank.columns if "customer" in str(c).lower()), "Customer")
-        fco_col = next((c for c in df_route_bank.columns if "check out" in str(c).lower()), "Check out Time")
-        comment_col = next((c for c in df_route_bank.columns if str(c).strip().lower() in ["comments", "備註", "comment"]), "Comments")
-        
-        if wafer_col in df_route_bank.columns:
-            banked_wafers = []
-            for wid, w_group in df_route_bank.groupby(wafer_col, sort=False):
-                if not str(wid).strip():
-                    continue
-                w_group = w_group.reset_index(drop=True)
-                has_scrap = False
-                is_banked = False
-                bank_step_no, bank_comment = "", ""
-                
-                rep_owner = ""
-                rep_team = ""
-                for _, r in w_group.iterrows():
-                    raw_s = clean_step(r.get(step_col, ""))
-                    if raw_s == "1":
-                        rep_owner = str(r.get(owner_col, "")).strip()
-                        rep_team = str(r.get(team_col, "")).strip()
-                        break
-                if not rep_owner:
-                    rep_owner = extract_first_non_empty(w_group, owner_col)
-                if not rep_team:
-                    rep_team = extract_first_non_empty(w_group, team_col)
-                
-                for _, row in w_group.iterrows():
-                    fco = str(row.get(fco_col, "")).strip().upper()
-                    if fco == "SCRP":
-                        has_scrap = True
-                        break
-                        
-                if not has_scrap:
-                    for _, row in w_group.iterrows():
-                        fco = str(row.get(fco_col, "")).strip().upper()
-                        if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
-                            if fco == "BANK":
-                                is_banked = True
-                                bank_step_no = clean_step(row.get(step_col, ""))
-                                bank_comment = str(row.get(comment_col, ""))
-                            break
-                            
-                if is_banked:
-                    sh_val = extract_first_non_empty(w_group, shuttle_col)
-                    sh_disp = sh_val if sh_val else "No Shuttle"
-                    lot_tag = extract_lot_id_tag(wid)
-                    lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
+    df_route_bank_src, conn_status_bank = fetch_route_data_via_csv("route_template")
 
-                    banked_wafers.append({
-                        "Select": False, 
-                        "Shuttle Name": sh_val, 
-                        "_Shuttle_Key": sh_disp,
-                        "_Lot_Tag": lot_tag,
-                        "_Lot_Sort": lot_sort,
-                        "Owner": rep_owner, 
-                        "團隊": rep_team, 
-                        "ID (Wafer)": str(wid).strip(),
-                        "Bank 停留站點": f"第 {bank_step_no} 步", 
-                        "_Raw_Step": bank_step_no, 
-                        "備註": bank_comment
-                    })
+    if not df_route_bank_src.empty:
+        wafer_col = next((c for c in df_route_bank_src.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+        if wafer_col in df_route_bank_src.columns:
+            _bk_sig = id(df_route_bank_src)
+            _bk_cached = st.session_state.get("_tab4_bank_cache")
+            if _bk_cached and _bk_cached.get("sig") == _bk_sig:
+                banked_wafers = _bk_cached["banked_wafers"]
+                summary_data = _bk_cached["summary_data"]
+            else:
+                step_col = next((c for c in df_route_bank_src.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+                shuttle_col = next((c for c in df_route_bank_src.columns if "shuttle" in str(c).lower()), "Shuttle Name")
+                owner_col = next((c for c in df_route_bank_src.columns if "owner" in str(c).lower()), "Stage Owner")
+                team_col = next((c for c in df_route_bank_src.columns if "customer" in str(c).lower()), "Customer")
+                fco_col = next((c for c in df_route_bank_src.columns if "check out" in str(c).lower()), "Check out Time")
+                comment_col = next((c for c in df_route_bank_src.columns if str(c).strip().lower() in ["comments", "備註", "comment"]), "Comments")
 
-            render_bank_wafers_top_fragment(banked_wafers)
-                
-            st.markdown("---")
-            st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Shuttle Wafer Status</div>", unsafe_allow_html=True)
-            
-            def get_lot_number(wid):
-                match = re.search(r'lot(\d+)', str(wid).lower())
-                return int(match.group(1)) if match else 999999
-                
-            df_route_bank['_lot_num'] = df_route_bank[wafer_col].apply(get_lot_number)
-            df_route_bank = df_route_bank.sort_values(by=['_lot_num', wafer_col])
-
-            shuttle_agg = {}
-            for wid, w_group in df_route_bank.groupby(wafer_col, sort=False):
-                if not str(wid).strip():
-                    continue
-                w_group = w_group.reset_index(drop=True)
-                sh_name = extract_first_non_empty(w_group, shuttle_col)
-                if not sh_name:
-                    continue
-
-                total_steps = len(w_group)
-                has_scrap = False
-                is_banked = False
-                wip_idx = total_steps
-
-                for _, row in w_group.iterrows():
-                    if str(row.get(fco_col, "")).strip().upper() == "SCRP":
-                        has_scrap = True
-                        break
-                if has_scrap:
-                    continue
-
-                for idx, row in w_group.iterrows():
-                    fco = str(row.get(fco_col, "")).strip().upper()
-                    if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
-                        wip_idx = idx
-                        if fco == "BANK":
-                            is_banked = True
-                        break
-
-                if sh_name not in shuttle_agg:
+                banked_wafers = []
+                for wid, w_group in df_route_bank_src.groupby(wafer_col, sort=False):
+                    if not str(wid).strip():
+                        continue
+                    rows_rec = w_group.to_dict("records")
+                    has_scrap = False
+                    is_banked = False
+                    bank_step_no, bank_comment = "", ""
                     rep_owner, rep_team = "", ""
-                    for _, r in w_group.iterrows():
+                    for r in rows_rec:
                         if clean_step(r.get(step_col, "")) == "1":
                             rep_owner = str(r.get(owner_col, "")).strip()
                             rep_team = str(r.get(team_col, "")).strip()
                             break
                     if not rep_owner:
-                        rep_owner = extract_first_non_empty(w_group, owner_col)
+                        rep_owner = next((str(r.get(owner_col, "")).strip() for r in rows_rec if str(r.get(owner_col, "")).strip()), "")
                     if not rep_team:
-                        rep_team = extract_first_non_empty(w_group, team_col)
-                    shuttle_agg[sh_name] = {
-                        "owner": rep_owner,
-                        "team": rep_team,
-                        "lots": [],
-                        "inpr": 0,
-                        "bank": 0,
-                        "shipped": 0
-                    }
-                else:
-                    if not shuttle_agg[sh_name]["team"]:
-                        shuttle_agg[sh_name]["team"] = extract_first_non_empty(w_group, team_col)
+                        rep_team = next((str(r.get(team_col, "")).strip() for r in rows_rec if str(r.get(team_col, "")).strip()), "")
 
-                l_tag = extract_lot_id_tag(wid)
-                if l_tag and l_tag not in shuttle_agg[sh_name]["lots"]:
-                    shuttle_agg[sh_name]["lots"].append(l_tag)
+                    for row in rows_rec:
+                        if str(row.get(fco_col, "")).strip().upper() == "SCRP":
+                            has_scrap = True
+                            break
 
-                if is_banked:
-                    shuttle_agg[sh_name]["bank"] += 1
-                elif wip_idx == total_steps:
-                    shuttle_agg[sh_name]["shipped"] += 1
-                else:
-                    shuttle_agg[sh_name]["inpr"] += 1
+                    if not has_scrap:
+                        for row in rows_rec:
+                            fco = str(row.get(fco_col, "")).strip().upper()
+                            if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                                if fco == "BANK":
+                                    is_banked = True
+                                    bank_step_no = clean_step(row.get(step_col, ""))
+                                    bank_comment = str(row.get(comment_col, ""))
+                                break
 
-            summary_data = []
-            for sh_name, st_info in shuttle_agg.items():
-                tot_c = st_info["inpr"] + st_info["bank"] + st_info["shipped"]
-                if tot_c > 0:
-                    summary_data.append({
-                        "Shuttle Name": sh_name,
-                        "Lot ID": " / ".join(st_info["lots"]),
-                        "Owner": st_info["owner"],
-                        "團隊": st_info["team"],
-                        "INPR (在製中)": st_info["inpr"],
-                        "Bank (入庫)": st_info["bank"],
-                        "Shipped (已出貨)": st_info["shipped"],
-                        "Total (總計)": tot_c
-                    })
+                    if is_banked:
+                        sh_val = next((str(r.get(shuttle_col, "")).strip() for r in rows_rec if str(r.get(shuttle_col, "")).strip()), "")
+                        sh_disp = sh_val if sh_val else "No Shuttle"
+                        lot_tag = extract_lot_id_tag(wid)
+                        lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
+                        banked_wafers.append({
+                            "Select": False,
+                            "Shuttle Name": sh_val,
+                            "_Shuttle_Key": sh_disp,
+                            "_Lot_Tag": lot_tag,
+                            "_Lot_Sort": lot_sort,
+                            "Owner": rep_owner,
+                            "團隊": rep_team,
+                            "ID (Wafer)": str(wid).strip(),
+                            "Bank 停留站點": f"第 {bank_step_no} 步",
+                            "_Raw_Step": bank_step_no,
+                            "備註": bank_comment,
+                        })
+
+                def get_lot_number(wid):
+                    match = re.search(r'lot(\d+)', str(wid).lower())
+                    return int(match.group(1)) if match else 999999
+
+                df_route_bank = df_route_bank_src.copy()
+                df_route_bank['_lot_num'] = df_route_bank[wafer_col].apply(get_lot_number)
+                df_route_bank = df_route_bank.sort_values(by=['_lot_num', wafer_col])
+
+                shuttle_agg = {}
+                for wid, w_group in df_route_bank.groupby(wafer_col, sort=False):
+                    if not str(wid).strip():
+                        continue
+                    rows_rec = w_group.to_dict("records")
+                    sh_name = next((str(r.get(shuttle_col, "")).strip() for r in rows_rec if str(r.get(shuttle_col, "")).strip()), "")
+                    if not sh_name:
+                        continue
+                    total_steps = len(rows_rec)
+                    if any(str(r.get(fco_col, "")).strip().upper() == "SCRP" for r in rows_rec):
+                        continue
+                    is_banked = False
+                    wip_idx = total_steps
+                    for idx, row in enumerate(rows_rec):
+                        fco = str(row.get(fco_col, "")).strip().upper()
+                        if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                            wip_idx = idx
+                            if fco == "BANK":
+                                is_banked = True
+                            break
+
+                    if sh_name not in shuttle_agg:
+                        rep_owner, rep_team = "", ""
+                        for r in rows_rec:
+                            if clean_step(r.get(step_col, "")) == "1":
+                                rep_owner = str(r.get(owner_col, "")).strip()
+                                rep_team = str(r.get(team_col, "")).strip()
+                                break
+                        if not rep_owner:
+                            rep_owner = next((str(r.get(owner_col, "")).strip() for r in rows_rec if str(r.get(owner_col, "")).strip()), "")
+                        if not rep_team:
+                            rep_team = next((str(r.get(team_col, "")).strip() for r in rows_rec if str(r.get(team_col, "")).strip()), "")
+                        shuttle_agg[sh_name] = {
+                            "owner": rep_owner,
+                            "team": rep_team,
+                            "lots": [],
+                            "inpr": 0,
+                            "bank": 0,
+                            "shipped": 0,
+                        }
+                    elif not shuttle_agg[sh_name]["team"]:
+                        shuttle_agg[sh_name]["team"] = next((str(r.get(team_col, "")).strip() for r in rows_rec if str(r.get(team_col, "")).strip()), "")
+
+                    l_tag = extract_lot_id_tag(wid)
+                    if l_tag and l_tag not in shuttle_agg[sh_name]["lots"]:
+                        shuttle_agg[sh_name]["lots"].append(l_tag)
+
+                    if is_banked:
+                        shuttle_agg[sh_name]["bank"] += 1
+                    elif wip_idx == total_steps:
+                        shuttle_agg[sh_name]["shipped"] += 1
+                    else:
+                        shuttle_agg[sh_name]["inpr"] += 1
+
+                summary_data = []
+                for sh_name, st_info in shuttle_agg.items():
+                    tot_c = st_info["inpr"] + st_info["bank"] + st_info["shipped"]
+                    if tot_c > 0:
+                        summary_data.append({
+                            "Shuttle Name": sh_name,
+                            "Lot ID": " / ".join(st_info["lots"]),
+                            "Owner": st_info["owner"],
+                            "團隊": st_info["team"],
+                            "INPR (在製中)": st_info["inpr"],
+                            "Bank (入庫)": st_info["bank"],
+                            "Shipped (已出貨)": st_info["shipped"],
+                            "Total (總計)": tot_c,
+                        })
+                st.session_state["_tab4_bank_cache"] = {
+                    "sig": _bk_sig,
+                    "banked_wafers": banked_wafers,
+                    "summary_data": summary_data,
+                }
+
+            render_bank_wafers_top_fragment(banked_wafers)
+            st.markdown("---")
+            st.markdown("<div style='font-size: 20px; font-weight: bold; padding-bottom: 0.5rem;'>Shuttle Wafer Status</div>", unsafe_allow_html=True)
             
             if summary_data:
                 df_summary = pd.DataFrame(summary_data)
@@ -21600,316 +22225,323 @@ with all_tabs[4]:
         st.session_state._instant_toast_msg = f"已即時更新 {ea['w_id']} 預計出貨日（背景同步試算表中）"
         st.rerun()
 
-    df_route, conn_status = fetch_route_data_via_csv("route_template")
-    
-    if not df_route.empty:
-        wafer_col = next((c for c in df_route.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-        step_col = next((c for c in df_route.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-        shuttle_col = next((c for c in df_route.columns if "shuttle" in str(c).lower()), "Shuttle Name")
-        owner_col = next((c for c in df_route.columns if "owner" in str(c).lower()), "Stage Owner")
-        team_col = next((c for c in df_route.columns if "customer" in str(c).lower()), "Customer")
-        fco_col = next((c for c in df_route.columns if "check out" in str(c).lower()), "Check out Time")
-        desc_col = next((c for c in df_route.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
-        est_ship_col = find_est_ship_col(df_route.columns)
-        tech_col = find_tech_col(df_route.columns)
-        
-        if wafer_col in df_route.columns:
-            html_table = (
-                '<style>'
-                '.overview-table { width: 100%; min-width: 1120px; border-collapse: collapse; font-family: sans-serif; font-size: 14px; }'
-                '.overview-table th { background-color: #f8f9fa; padding: 12px 10px; border: 1px solid #dee2e6; text-align: left; font-weight: bold; color: #495057; white-space: nowrap; }'
-                '.overview-table td { padding: 10px; border: 1px solid #dee2e6; text-align: left; vertical-align: middle; color: #212529; }'
-                '.overview-table .merged-cell { text-align: center; vertical-align: middle; font-weight: bold; background-color: #ffffff; color: #0d6efd; white-space: nowrap; }'
-                '.overview-table .owner-team-cell { text-align: center; vertical-align: middle; background-color: #ffffff; }'
-                '.overview-table td.due-soon-cell { background-color: #fff3cd !important; font-weight: bold !important; }'
-                '.overview-table td.overdue-cell { background-color: #fff3cd !important; color: #cc0000 !important; font-weight: bold !important; }'
-                '.overview-table td.overdue-cell span:not(.status-dot) { color: #cc0000 !important; }'
-                '.prog-wrapper { display: flex; align-items: center; width: 100%; min-width: 180px; }'
-                '.prog-container { background-color: #e9ecef; border-radius: 4px; flex-grow: 1; height: 16px; overflow: hidden; }'
-                '.prog-bar { background-color: #28a745; height: 100%; border-radius: 4px; transition: width 0.4s ease; }'
-                '.prog-text { margin-left: 10px; font-size: 13px; font-weight: 500; min-width: 45px; text-align: right; }'
-                '.status-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }'
-                '</style>'
-                '<div class="rwd-table-scroll"><table class="overview-table">'
-                '<tr>'
-                '<th>Shuttle Name</th><th>Owner</th><th>團隊</th>'
-                '<th style="width: 75px; text-align: center;">已出貨</th>'
-                '<th>ID (Wafer)</th>'
-                '<th style="white-space: nowrap;">Tech.</th>'
-                '<th style="white-space: nowrap;">下線日期</th>'
-                '<th style="white-space: nowrap;">預計出貨日</th>'
-                '<th>Step</th><th>Status</th>'
-                '<th style="width: 220px;">進度條</th>'
-                '</tr>'
-            )
-            df_route[shuttle_col] = df_route[shuttle_col].fillna("")
-            df_route[team_col] = df_route[team_col].fillna("")
-            
-            def get_lot_number(wid):
-                match = re.search(r'lot(\d+)', str(wid).lower())
-                return int(match.group(1)) if match else 999999
-                
-            df_route['_lot_num'] = df_route[wafer_col].apply(get_lot_number)
-            df_route = df_route.sort_values(by=['_lot_num', wafer_col])
-            
+    df_route_ov_src, conn_status = fetch_route_data_via_csv("route_template")
+
+    if not df_route_ov_src.empty:
+        wafer_col = next((c for c in df_route_ov_src.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+        est_ship_col = find_est_ship_col(df_route_ov_src.columns)
+
+        if wafer_col in df_route_ov_src.columns:
             tw_tz_ov = datetime.timezone(datetime.timedelta(hours=8))
             today_tw = datetime.datetime.now(tw_tz_ov).date()
+            _ov_sig = (id(df_route_ov_src), today_tw.isoformat())
+            _ov_cached = st.session_state.get("_tab5_ov_cache")
+            if _ov_cached and _ov_cached.get("sig") == _ov_sig:
+                inpr_for_est_dialog = _ov_cached["inpr_for_est_dialog"]
+                has_inpr_wafers = _ov_cached["has_inpr_wafers"]
+                html_table = _ov_cached["html_table"]
+                all_shipped_data = _ov_cached["all_shipped_data"]
+            else:
+                step_col = next((c for c in df_route_ov_src.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+                shuttle_col = next((c for c in df_route_ov_src.columns if "shuttle" in str(c).lower()), "Shuttle Name")
+                owner_col = next((c for c in df_route_ov_src.columns if "owner" in str(c).lower()), "Stage Owner")
+                team_col = next((c for c in df_route_ov_src.columns if "customer" in str(c).lower()), "Customer")
+                fco_col = next((c for c in df_route_ov_src.columns if "check out" in str(c).lower()), "Check out Time")
+                desc_col = next((c for c in df_route_ov_src.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
+                tech_col = find_tech_col(df_route_ov_src.columns)
 
-            valid_shuttles = {}
-            team_map_per_shuttle = {}
-            all_shipped_data = []
-            inpr_for_est_dialog = []
+                html_table = (
+                    '<style>'
+                    '.overview-table { width: 100%; min-width: 1120px; border-collapse: collapse; font-family: sans-serif; font-size: 14px; }'
+                    '.overview-table th { background-color: #f8f9fa; padding: 12px 10px; border: 1px solid #dee2e6; text-align: left; font-weight: bold; color: #495057; white-space: nowrap; }'
+                    '.overview-table td { padding: 10px; border: 1px solid #dee2e6; text-align: left; vertical-align: middle; color: #212529; }'
+                    '.overview-table .merged-cell { text-align: center; vertical-align: middle; font-weight: bold; background-color: #ffffff; color: #0d6efd; white-space: nowrap; }'
+                    '.overview-table .owner-team-cell { text-align: center; vertical-align: middle; background-color: #ffffff; }'
+                    '.overview-table td.due-soon-cell { background-color: #fff3cd !important; font-weight: bold !important; }'
+                    '.overview-table td.overdue-cell { background-color: #fff3cd !important; color: #cc0000 !important; font-weight: bold !important; }'
+                    '.overview-table td.overdue-cell span:not(.status-dot) { color: #cc0000 !important; }'
+                    '.prog-wrapper { display: flex; align-items: center; width: 100%; min-width: 180px; }'
+                    '.prog-container { background-color: #e9ecef; border-radius: 4px; flex-grow: 1; height: 16px; overflow: hidden; }'
+                    '.prog-bar { background-color: #28a745; height: 100%; border-radius: 4px; transition: width 0.4s ease; }'
+                    '.prog-text { margin-left: 10px; font-size: 13px; font-weight: 500; min-width: 45px; text-align: right; }'
+                    '.status-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }'
+                    '</style>'
+                    '<div class="rwd-table-scroll"><table class="overview-table">'
+                    '<tr>'
+                    '<th>Shuttle Name</th><th>Owner</th><th>團隊</th>'
+                    '<th style="width: 75px; text-align: center;">已出貨</th>'
+                    '<th>ID (Wafer)</th>'
+                    '<th style="white-space: nowrap;">Tech.</th>'
+                    '<th style="white-space: nowrap;">下線日期</th>'
+                    '<th style="white-space: nowrap;">預計出貨日</th>'
+                    '<th>Step</th><th>Status</th>'
+                    '<th style="width: 220px;">進度條</th>'
+                    '</tr>'
+                )
 
-            for wid, w_group in df_route.groupby(wafer_col, sort=False):
-                if not str(wid).strip():
-                    continue
-                w_group = w_group.reset_index(drop=True)
+                def get_lot_number(wid):
+                    match = re.search(r'lot(\d+)', str(wid).lower())
+                    return int(match.group(1)) if match else 999999
 
-                shuttle = extract_first_non_empty(w_group, shuttle_col)
-                if not shuttle:
-                    continue
+                df_route = df_route_ov_src.copy()
+                df_route[shuttle_col] = df_route[shuttle_col].fillna("")
+                df_route[team_col] = df_route[team_col].fillna("")
+                df_route['_lot_num'] = df_route[wafer_col].apply(get_lot_number)
+                df_route = df_route.sort_values(by=['_lot_num', wafer_col])
 
-                rep_owner = ""
-                rep_team = ""
-                for _, r_s1 in w_group.iterrows():
-                    if clean_step(r_s1.get(step_col, "")) == "1":
-                        rep_owner = str(r_s1.get(owner_col, "")).strip()
-                        rep_team = str(r_s1.get(team_col, "")).strip()
-                        break
-                if not rep_owner:
-                    rep_owner = extract_first_non_empty(w_group, owner_col)
-                if not rep_team:
-                    rep_team = extract_first_non_empty(w_group, team_col)
+                valid_shuttles = {}
+                team_map_per_shuttle = {}
+                all_shipped_data = []
+                inpr_for_est_dialog = []
 
-                total_steps = len(w_group)
-                has_scrap, is_banked, wip_idx = False, False, total_steps  
+                for wid, w_group in df_route.groupby(wafer_col, sort=False):
+                    if not str(wid).strip():
+                        continue
+                    rows_rec = w_group.to_dict("records")
+                    shuttle = next((str(r.get(shuttle_col, "")).strip() for r in rows_rec if str(r.get(shuttle_col, "")).strip()), "")
+                    if not shuttle:
+                        continue
 
-                tech_val_str = extract_wafer_tech(w_group, tech_col)
-                target_denom = get_total_target_steps(tech_val_str, w_group, step_col)
-
-                step1_fco_raw = ""
-                for _, r_s1 in w_group.iterrows():
-                    if clean_step(r_s1.get(step_col, "")) == "1":
-                        step1_fco_raw = str(r_s1.get(fco_col, "")).strip()
-                        break
-                if not step1_fco_raw and not w_group.empty:
-                    step1_fco_raw = str(w_group.iloc[0].get(fco_col, "")).strip()
-                kickoff_date_str = normalize_date_str(step1_fco_raw, allow_fallback_text=False)
-
-                last_row = w_group.iloc[-1]
-                last_step_no = clean_step(last_row.get(step_col, ""))
-                raw_est_val = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
-                est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
-
-                actual_ship_date_str = ""
-                actual_ship_ts = float("inf")
-                for rev_idx in range(len(w_group) - 1, -1, -1):
-                    raw_rev_fco = w_group.iloc[rev_idx].get(fco_col, "")
-                    cand_dt = normalize_date_str(raw_rev_fco, allow_fallback_text=False)
-                    if cand_dt:
-                        actual_ship_date_str = cand_dt
-                        dt_p_ship = _ppt_parse_dt(raw_rev_fco)
-                        if dt_p_ship is not None:
-                            actual_ship_ts = dt_p_ship.timestamp()
-                        else:
-                            try:
-                                actual_ship_ts = pd.to_datetime(cand_dt).timestamp()
-                            except Exception:
-                                actual_ship_ts = float("inf")
-                        break
-
-                is_due_soon = False
-                is_overdue = False
-                if est_ship_str:
-                    try:
-                        est_dt_obj = pd.to_datetime(est_ship_str).date()
-                        days_diff_ov = (est_dt_obj - today_tw).days
-                        if days_diff_ov < 0:
-                            is_overdue = True
-                            is_due_soon = True
-                        elif days_diff_ov < 7:
-                            is_due_soon = True
-                    except Exception:
-                        pass
-                
-                for idx, row in w_group.iterrows():
-                    fco = str(row.get(fco_col, "")).strip().upper()
-                    if fco == "SCRP":
-                        has_scrap, wip_idx = True, idx
-                        break
-                        
-                if not has_scrap:
-                    for idx, row in w_group.iterrows():
-                        fco = str(row.get(fco_col, "")).strip().upper()
-                        if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
-                            wip_idx = idx
-                            if fco == "BANK":
-                                is_banked = True
+                    rep_owner, rep_team, step1_fco_raw = "", "", ""
+                    for r_s1 in rows_rec:
+                        if clean_step(r_s1.get(step_col, "")) == "1":
+                            rep_owner = str(r_s1.get(owner_col, "")).strip()
+                            rep_team = str(r_s1.get(team_col, "")).strip()
+                            step1_fco_raw = str(r_s1.get(fco_col, "")).strip()
                             break
-                            
-                if is_banked:
-                    continue
-                is_shipped = True if (wip_idx == total_steps and not has_scrap) else False
-                
-                if wip_idx < total_steps:
-                    active_row = w_group.iloc[wip_idx]
-                    raw_step = clean_step(active_row.get(step_col, ""))
-                    fco_val = str(active_row.get(fco_col, "")).strip().upper()
-                    if fco_val == "SCRP":
-                        status_html = f'<span class="status-dot" style="background-color: #dc3545;"></span> SCRAPPED: {active_row.get(desc_col, "")}'
-                    elif fco_val == "HOLD":
-                        status_html = f'<span class="status-dot" style="background-color: #ffc107;"></span> HOLD: {active_row.get(desc_col, "")}'
-                    else:
-                        status_html = f'<span class="status-dot" style="background-color: #198754;"></span> INPR: {active_row.get(desc_col, "")}'
-                else:
-                    raw_step = clean_step(w_group.iloc[-1].get(step_col, ""))
-                    status_html = '<span class="status-dot" style="background-color: #0d6efd;"></span> Shipped (已出貨)'
-                    
-                wip_step_no = str(wip_idx + 1) if raw_step in ["", "nan", "NaN", "None"] else raw_step
-                sub_steps = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
-                has_sub_route = len(sub_steps) > 0
-                max_main_cap = 100 if is_shipped else 99
-                
-                if "." in wip_step_no:
-                    parts = wip_step_no.split(".")
-                    curr_main_val = int(re.findall(r'\d+', parts[0])[0]) if re.findall(r'\d+', parts[0]) else 0
-                    curr_sub_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 0
-                    sub_total = sum(1 for s in w_group[step_col] if str(s).strip().startswith(f"{curr_main_val}."))
-                    if sub_total == 0:
-                        sub_total = 24
-                    main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
-                    sub_pct = min(int((curr_sub_val / sub_total) * 100), 99)
-                    step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
-                    prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
-                elif has_sub_route:
-                    curr_main_val = int(re.findall(r'\d+', wip_step_no)[0]) if re.findall(r'\d+', wip_step_no) else 0
-                    main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
-                    sub_main_str = sub_steps[0].split(".")[0]
-                    sub_main_val = int(re.findall(r'\d+', sub_main_str)[0]) if re.findall(r'\d+', sub_main_str) else 0
-                    sub_total = len(sub_steps)
-                    if curr_main_val > sub_main_val:
-                        curr_sub_val, sub_pct = sub_total, 100
-                    else:
-                        curr_sub_val, sub_pct = 0, 0
-                    step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
-                    prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
-                else:
-                    curr_main_val = int(re.findall(r'\d+', wip_step_no)[0]) if re.findall(r'\d+', wip_step_no) else 0
-                    main_pct = min(int((curr_main_val / float(target_denom)) * 100), max_main_cap)
-                    step_display = f"{curr_main_val}/{target_denom}"
-                    prog_display = f'<div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div>'
-                
-                w_record = {
-                    "id": str(wid).strip(), 
-                    "tech": tech_val_str,
-                    "shuttle": str(shuttle).strip(),
-                    "kickoff_date": kickoff_date_str,
-                    "est_ship_date": est_ship_str,
-                    "is_due_soon": is_due_soon,
-                    "is_overdue": is_overdue,
-                    "last_step": last_step_no,
-                    "step": step_display, 
-                    "status": status_html, 
-                    "is_shipped": is_shipped, 
-                    "prog_display": prog_display
-                }
+                    if not rep_owner:
+                        rep_owner = next((str(r.get(owner_col, "")).strip() for r in rows_rec if str(r.get(owner_col, "")).strip()), "")
+                    if not rep_team:
+                        rep_team = next((str(r.get(team_col, "")).strip() for r in rows_rec if str(r.get(team_col, "")).strip()), "")
+                    if not step1_fco_raw and rows_rec:
+                        step1_fco_raw = str(rows_rec[0].get(fco_col, "")).strip()
+                    kickoff_date_str = normalize_date_str(step1_fco_raw, allow_fallback_text=False)
 
-                if shuttle not in valid_shuttles:
-                    valid_shuttles[shuttle] = {"owner": rep_owner, "teams": []}
-                    team_map_per_shuttle[shuttle] = {}
-                elif not valid_shuttles[shuttle]["owner"] and rep_owner:
-                    valid_shuttles[shuttle]["owner"] = rep_owner
+                    total_steps = len(rows_rec)
+                    has_scrap, is_banked, wip_idx = False, False, total_steps
 
-                if rep_team not in team_map_per_shuttle[shuttle]:
-                    t_obj = {"team_name": rep_team, "wafers": []}
-                    valid_shuttles[shuttle]["teams"].append(t_obj)
-                    team_map_per_shuttle[shuttle][rep_team] = t_obj
-                team_map_per_shuttle[shuttle][rep_team]["wafers"].append(w_record)
+                    tech_val_str = next((str(r.get(tech_col, "")).strip() for r in rows_rec if tech_col and str(r.get(tech_col, "")).strip()), "")
+                    target_denom = get_total_target_steps(tech_val_str, w_group, step_col)
 
-                if not is_shipped:
-                    inpr_for_est_dialog.append(w_record)
-                else:
-                    sh_clean = str(shuttle).strip()
-                    sh_key = sh_clean if sh_clean else "No Shuttle"
-                    lot_tag = extract_lot_id_tag(wid)
-                    lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
+                    last_row = rows_rec[-1]
+                    last_step_no = clean_step(last_row.get(step_col, ""))
+                    raw_est_val = str(last_row.get(est_ship_col, "")).strip() if est_ship_col else ""
+                    est_ship_str = normalize_date_str(raw_est_val, allow_fallback_text=True)
 
-                    elapsed_days_num = None
-                    if kickoff_date_str and actual_ship_date_str:
+                    actual_ship_date_str = ""
+                    actual_ship_ts = float("inf")
+                    for rev_idx in range(total_steps - 1, -1, -1):
+                        raw_rev_fco = rows_rec[rev_idx].get(fco_col, "")
+                        cand_dt = normalize_date_str(raw_rev_fco, allow_fallback_text=False)
+                        if cand_dt:
+                            actual_ship_date_str = cand_dt
+                            dt_p_ship = _ppt_parse_dt(raw_rev_fco)
+                            if dt_p_ship is not None:
+                                actual_ship_ts = dt_p_ship.timestamp()
+                            else:
+                                try:
+                                    actual_ship_ts = pd.to_datetime(cand_dt).timestamp()
+                                except Exception:
+                                    actual_ship_ts = float("inf")
+                            break
+
+                    is_due_soon = False
+                    is_overdue = False
+                    if est_ship_str:
                         try:
-                            ko_dt = pd.to_datetime(kickoff_date_str).date()
-                            sh_dt = pd.to_datetime(actual_ship_date_str).date()
-                            elapsed_days_num = int((sh_dt - ko_dt).days)
+                            est_dt_obj = pd.to_datetime(est_ship_str).date()
+                            days_diff_ov = (est_dt_obj - today_tw).days
+                            if days_diff_ov < 0:
+                                is_overdue = True
+                                is_due_soon = True
+                            elif days_diff_ov < 7:
+                                is_due_soon = True
                         except Exception:
-                            elapsed_days_num = None
+                            pass
 
-                    all_shipped_data.append({
-                        "Shuttle Name": sh_clean,
-                        "_Shuttle_Key": sh_key,
-                        "_Lot_Tag": lot_tag,
-                        "_Lot_Sort": lot_sort,
-                        "_Ship_TS": actual_ship_ts,
-                        "Owner": rep_owner,
-                        "團隊": rep_team,
-                        "ID (Wafer)": str(wid).strip(),
-                        "Tech.": tech_val_str,
-                        "下線日期": kickoff_date_str,
-                        "出貨日": actual_ship_date_str,
-                        "經過時間": elapsed_days_num
-                    })
+                    for idx, row in enumerate(rows_rec):
+                        if str(row.get(fco_col, "")).strip().upper() == "SCRP":
+                            has_scrap, wip_idx = True, idx
+                            break
+
+                    if not has_scrap:
+                        for idx, row in enumerate(rows_rec):
+                            fco = str(row.get(fco_col, "")).strip().upper()
+                            if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                                wip_idx = idx
+                                if fco == "BANK":
+                                    is_banked = True
+                                break
+
+                    if is_banked:
+                        continue
+                    is_shipped = (wip_idx == total_steps and not has_scrap)
+
+                    if wip_idx < total_steps:
+                        active_row = rows_rec[wip_idx]
+                        raw_step = clean_step(active_row.get(step_col, ""))
+                        fco_val = str(active_row.get(fco_col, "")).strip().upper()
+                        if fco_val == "SCRP":
+                            status_html = f'<span class="status-dot" style="background-color: #dc3545;"></span> SCRAPPED: {active_row.get(desc_col, "")}'
+                        elif fco_val == "HOLD":
+                            status_html = f'<span class="status-dot" style="background-color: #ffc107;"></span> HOLD: {active_row.get(desc_col, "")}'
+                        else:
+                            status_html = f'<span class="status-dot" style="background-color: #198754;"></span> INPR: {active_row.get(desc_col, "")}'
+                    else:
+                        raw_step = clean_step(rows_rec[-1].get(step_col, ""))
+                        status_html = '<span class="status-dot" style="background-color: #0d6efd;"></span> Shipped (已出貨)'
+
+                    wip_step_no = str(wip_idx + 1) if raw_step in ["", "nan", "NaN", "None"] else raw_step
+                    cleaned_steps_all = [clean_step(r.get(step_col, "")) for r in rows_rec]
+                    sub_steps = [s for s in cleaned_steps_all if "." in s]
+                    has_sub_route = len(sub_steps) > 0
+                    max_main_cap = 100 if is_shipped else 99
+
+                    if "." in wip_step_no:
+                        parts = wip_step_no.split(".")
+                        curr_main_val = int(re.findall(r'\d+', parts[0])[0]) if re.findall(r'\d+', parts[0]) else 0
+                        curr_sub_val = int(re.findall(r'\d+', parts[1])[0]) if re.findall(r'\d+', parts[1]) else 0
+                        sub_total = sum(1 for s in cleaned_steps_all if s.startswith(f"{curr_main_val}.")) or 24
+                        main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
+                        sub_pct = min(int((curr_sub_val / sub_total) * 100), 99)
+                        step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
+                        prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
+                    elif has_sub_route:
+                        curr_main_val = int(re.findall(r'\d+', wip_step_no)[0]) if re.findall(r'\d+', wip_step_no) else 0
+                        main_pct = min(int((curr_main_val / 92) * 100), max_main_cap)
+                        sub_main_str = sub_steps[0].split(".")[0]
+                        sub_main_val = int(re.findall(r'\d+', sub_main_str)[0]) if re.findall(r'\d+', sub_main_str) else 0
+                        sub_total = len(sub_steps)
+                        if curr_main_val > sub_main_val:
+                            curr_sub_val, sub_pct = sub_total, 100
+                        else:
+                            curr_sub_val, sub_pct = 0, 0
+                        step_display = f"{curr_main_val}/92<br><span style='color: #17a2b8; font-weight: bold;'>{curr_sub_val}/{sub_total}</span>"
+                        prog_display = f'<div class="prog-wrapper" style="margin-bottom: 4px;"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div><div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {sub_pct}%; background-color: #17a2b8;"></div></div><div class="prog-text" style="color: #17a2b8;">{sub_pct}%</div></div>'
+                    else:
+                        curr_main_val = int(re.findall(r'\d+', wip_step_no)[0]) if re.findall(r'\d+', wip_step_no) else 0
+                        main_pct = min(int((curr_main_val / float(target_denom)) * 100), max_main_cap)
+                        step_display = f"{curr_main_val}/{target_denom}"
+                        prog_display = f'<div class="prog-wrapper"><div class="prog-container"><div class="prog-bar" style="width: {main_pct}%;"></div></div><div class="prog-text">{main_pct}%</div></div>'
+
+                    w_record = {
+                        "id": str(wid).strip(),
+                        "tech": tech_val_str,
+                        "shuttle": str(shuttle).strip(),
+                        "kickoff_date": kickoff_date_str,
+                        "est_ship_date": est_ship_str,
+                        "is_due_soon": is_due_soon,
+                        "is_overdue": is_overdue,
+                        "last_step": last_step_no,
+                        "step": step_display,
+                        "status": status_html,
+                        "is_shipped": is_shipped,
+                        "prog_display": prog_display,
+                    }
+
+                    if shuttle not in valid_shuttles:
+                        valid_shuttles[shuttle] = {"owner": rep_owner, "teams": []}
+                        team_map_per_shuttle[shuttle] = {}
+                    elif not valid_shuttles[shuttle]["owner"] and rep_owner:
+                        valid_shuttles[shuttle]["owner"] = rep_owner
+
+                    if rep_team not in team_map_per_shuttle[shuttle]:
+                        t_obj = {"team_name": rep_team, "wafers": []}
+                        valid_shuttles[shuttle]["teams"].append(t_obj)
+                        team_map_per_shuttle[shuttle][rep_team] = t_obj
+                    team_map_per_shuttle[shuttle][rep_team]["wafers"].append(w_record)
+
+                    if not is_shipped:
+                        inpr_for_est_dialog.append(w_record)
+                    else:
+                        sh_clean = str(shuttle).strip()
+                        sh_key = sh_clean if sh_clean else "No Shuttle"
+                        lot_tag = extract_lot_id_tag(wid)
+                        lot_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
+
+                        elapsed_days_num = None
+                        if kickoff_date_str and actual_ship_date_str:
+                            try:
+                                ko_dt = pd.to_datetime(kickoff_date_str).date()
+                                sh_dt = pd.to_datetime(actual_ship_date_str).date()
+                                elapsed_days_num = int((sh_dt - ko_dt).days)
+                            except Exception:
+                                elapsed_days_num = None
+
+                        all_shipped_data.append({
+                            "Shuttle Name": sh_clean,
+                            "_Shuttle_Key": sh_key,
+                            "_Lot_Tag": lot_tag,
+                            "_Lot_Sort": lot_sort,
+                            "_Ship_TS": actual_ship_ts,
+                            "Owner": rep_owner,
+                            "團隊": rep_team,
+                            "ID (Wafer)": str(wid).strip(),
+                            "Tech.": tech_val_str,
+                            "下線日期": kickoff_date_str,
+                            "出貨日": actual_ship_date_str,
+                            "經過時間": elapsed_days_num,
+                        })
+
+                has_inpr_wafers = False
+                for shuttle, s_data in valid_shuttles.items():
+                    shuttle_inpr_count = sum(1 for t in s_data["teams"] for w in t["wafers"] if not w["is_shipped"])
+                    if shuttle_inpr_count == 0:
+                        continue
+                    has_inpr_wafers = True
+
+                    is_first_in_shuttle = True
+                    for t_data in s_data["teams"]:
+                        inpr_wafers = [w for w in t_data["wafers"] if not w["is_shipped"]]
+                        team_rowspan = len(inpr_wafers)
+                        if team_rowspan == 0:
+                            continue
+
+                        is_first_in_team = True
+                        shipped_count = sum(1 for w in t_data["wafers"] if w["is_shipped"])
+
+                        for w_data in inpr_wafers:
+                            html_table += "<tr>"
+                            if is_first_in_shuttle:
+                                html_table += f'<td class="merged-cell" rowspan="{shuttle_inpr_count}">{html_lib.escape(str(shuttle))}</td><td class="owner-team-cell" rowspan="{shuttle_inpr_count}">{html_lib.escape(str(s_data["owner"]))}</td>'
+                                is_first_in_shuttle = False
+
+                            if is_first_in_team:
+                                html_table += f'<td class="owner-team-cell" rowspan="{team_rowspan}">{html_lib.escape(str(t_data["team_name"]))}</td><td class="merged-cell" rowspan="{team_rowspan}">{shipped_count}</td>'
+                                is_first_in_team = False
+
+                            tech_disp = html_lib.escape(w_data.get("tech", ""))
+                            ko_disp = html_lib.escape(w_data["kickoff_date"])
+                            est_disp = html_lib.escape(w_data["est_ship_date"])
+                            due_cls = ' class="overdue-cell"' if w_data.get("is_overdue") else (' class="due-soon-cell"' if w_data.get("is_due_soon") else "")
+                            html_table += (
+                                f"<td{due_cls} style='white-space: nowrap;'>{html_lib.escape(w_data['id'])}</td>"
+                                f"<td{due_cls} style='white-space: nowrap;'>{tech_disp}</td>"
+                                f"<td{due_cls} style='white-space: nowrap;'>{ko_disp}</td>"
+                                f"<td{due_cls} style='white-space: nowrap;'>{est_disp}</td>"
+                                f"<td{due_cls} style='white-space: nowrap;'>{w_data['step']}</td>"
+                                f"<td{due_cls}>{w_data['status']}</td>"
+                                f"<td>{w_data['prog_display']}</td>"
+                            )
+                            html_table += "</tr>"
+
+                html_table += "</table></div>"
+                st.session_state["_tab5_ov_cache"] = {
+                    "sig": _ov_sig,
+                    "inpr_for_est_dialog": inpr_for_est_dialog,
+                    "has_inpr_wafers": has_inpr_wafers,
+                    "html_table": html_table,
+                    "all_shipped_data": all_shipped_data,
+                }
 
             render_overview_header_fragment(inpr_for_est_dialog, est_ship_col)
             st.markdown("<div class='mobile-swipe-hint'>📱 手機檢視可左右滑動表格以維持最佳比例</div>", unsafe_allow_html=True)
-            
-            has_inpr_wafers = False
-            for shuttle, s_data in valid_shuttles.items():
-                shuttle_inpr_count = sum(1 for t in s_data["teams"] for w in t["wafers"] if not w["is_shipped"])
-                if shuttle_inpr_count == 0:
-                    continue
-                has_inpr_wafers = True
-                
-                is_first_in_shuttle = True
-                for t_data in s_data["teams"]:
-                    inpr_wafers = [w for w in t_data["wafers"] if not w["is_shipped"]]
-                    team_rowspan = len(inpr_wafers)
-                    if team_rowspan == 0:
-                        continue
-                    
-                    is_first_in_team = True
-                    shipped_count = sum(1 for w in t_data["wafers"] if w["is_shipped"])
 
-                    for w_data in inpr_wafers:
-                        html_table += "<tr>"
-                        if is_first_in_shuttle:
-                            html_table += f'<td class="merged-cell" rowspan="{shuttle_inpr_count}">{html_lib.escape(str(shuttle))}</td><td class="owner-team-cell" rowspan="{shuttle_inpr_count}">{html_lib.escape(str(s_data["owner"]))}</td>'
-                            is_first_in_shuttle = False
-                        
-                        if is_first_in_team:
-                            html_table += f'<td class="owner-team-cell" rowspan="{team_rowspan}">{html_lib.escape(str(t_data["team_name"]))}</td><td class="merged-cell" rowspan="{team_rowspan}">{shipped_count}</td>'
-                            is_first_in_team = False
-                        
-                        tech_disp = html_lib.escape(w_data.get("tech", ""))
-                        ko_disp = html_lib.escape(w_data["kickoff_date"])
-                        est_disp = html_lib.escape(w_data["est_ship_date"])
-                        due_cls = ' class="overdue-cell"' if w_data.get("is_overdue") else (' class="due-soon-cell"' if w_data.get("is_due_soon") else "")
-                        html_table += (
-                            f"<td{due_cls} style='white-space: nowrap;'>{html_lib.escape(w_data['id'])}</td>"
-                            f"<td{due_cls} style='white-space: nowrap;'>{tech_disp}</td>"
-                            f"<td{due_cls} style='white-space: nowrap;'>{ko_disp}</td>"
-                            f"<td{due_cls} style='white-space: nowrap;'>{est_disp}</td>"
-                            f"<td{due_cls} style='white-space: nowrap;'>{w_data['step']}</td>"
-                            f"<td{due_cls}>{w_data['status']}</td>"
-                            f"<td>{w_data['prog_display']}</td>"
-                        )
-                        html_table += "</tr>"
-                        
-            html_table += "</table></div>"
-            
             if has_inpr_wafers:
                 st.markdown(html_table, unsafe_allow_html=True)
             else:
                 st.info("目前產線上沒有任何進行中 (INPR) 的晶圓。")
-                
+
             st.markdown("---")
             render_shipped_wafers_fragment(all_shipped_data)
                 
@@ -22021,162 +22653,166 @@ with all_tabs[5]:
             else:
                 return "Dicing Process"
 
-    # 解析 Case Center 中目前處於 DACT 或 PM 之機台清單 (雙腔體如 SE-003-Ti / SE-003-Cu 若任一為 DACT 或 PM 則依嚴重度 DACT > PM 標示)
-    ksr_tool_state_map = {}
-    if df_ksr_case is not None and not df_ksr_case.empty:
-        tid_kc = next((c for c in df_ksr_case.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
-        tname_kc = next((c for c in df_ksr_case.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
-        down_kc = next((c for c in df_ksr_case.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
-        rec_kc = next((c for c in df_ksr_case.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
-        st_kc = next((c for c in df_ksr_case.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
-        chamber_states_per_phys = {}
-        for _, cr_k in df_ksr_case.iterrows():
-            raw_tid_k = str(cr_k.get(tid_kc, "")).strip()
-            if not raw_tid_k or is_abnormal_case_db_key(raw_tid_k) or is_tool_history_db_key(raw_tid_k):
-                continue
-            db_k_u = get_case_tool_db_key(raw_tid_k, str(cr_k.get(tname_kc, ""))).upper()
-            tk_u = map_case_db_key_to_physical_tid(db_k_u).upper()
-            if tk_u in ME_TOOLS_UPPER_SET:
-                continue
-            hd_k = str(cr_k.get(down_kc, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
-            exp_sk = str(cr_k.get(st_kc, "")).strip() if st_kc else ""
-            st_parsed, _ = extract_tool_state_and_record(cr_k.get(rec_kc, ""), exp_sk, hd_k)
-            chamber_states_per_phys.setdefault(tk_u, {})[db_k_u] = st_parsed
-        for tk_u, ch_map in chamber_states_per_phys.items():
-            vals_st = set(ch_map.values())
-            if "DACT" in vals_st:
-                ksr_tool_state_map[tk_u] = "DACT"
-            elif "PM" in vals_st:
-                ksr_tool_state_map[tk_u] = "PM"
-
     if not df_ksr.empty:
-        wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
-        step_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
-        shuttle_col = next((c for c in df_ksr.columns if "shuttle" in str(c).lower()), "Shuttle Name")
-        fco_col = next((c for c in df_ksr.columns if "check out" in str(c).lower()), "Check out Time")
-        desc_col = next((c for c in df_ksr.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
-        mod_col = next((c for c in df_ksr.columns if "module" in str(c).lower()), "Module")
-        tool_col = next((c for c in df_ksr.columns if "tool" in str(c).lower()), "Process Tool")
-        hold_note_col = find_mother_record_col(df_ksr.columns) or "Hold Note"
-        tech_col_ksr = find_tech_col(df_ksr.columns)
+        _ksr_sig = (id(df_ksr), id(df_ksr_logs), id(df_ksr_case))
+        _ksr_cached = st.session_state.get("_tab6_ksr_cache")
+        if _ksr_cached and _ksr_cached.get("sig") == _ksr_sig:
+            ksr_records = _ksr_cached["ksr_records"]
+            has_wafer_col = _ksr_cached["has_wafer_col"]
+        else:
+            ksr_tool_state_map = {}
+            if df_ksr_case is not None and not df_ksr_case.empty:
+                tid_kc = next((c for c in df_ksr_case.columns if str(c).strip().lower() in ["tool id", "tool"]), "Tool ID")
+                tname_kc = next((c for c in df_ksr_case.columns if "tool name" in str(c).lower() or "名稱" in str(c)), "Tool Name")
+                down_kc = next((c for c in df_ksr_case.columns if "had downtime" in str(c).lower() or "停機" in str(c)), "Had Downtime")
+                rec_kc = next((c for c in df_ksr_case.columns if "record" in str(c).lower() or "紀錄" in str(c)), "Tool Record")
+                st_kc = next((c for c in df_ksr_case.columns if "status" in str(c).lower() or "state" in str(c).lower() or "機況" in str(c)), "")
+                chamber_states_per_phys = {}
+                for cr_k in df_ksr_case.to_dict("records"):
+                    raw_tid_k = str(cr_k.get(tid_kc, "")).strip()
+                    if not raw_tid_k or is_abnormal_case_db_key(raw_tid_k) or is_tool_history_db_key(raw_tid_k):
+                        continue
+                    db_k_u = get_case_tool_db_key(raw_tid_k, str(cr_k.get(tname_kc, ""))).upper()
+                    tk_u = map_case_db_key_to_physical_tid(db_k_u).upper()
+                    if tk_u in ME_TOOLS_UPPER_SET:
+                        continue
+                    hd_k = str(cr_k.get(down_kc, "")).strip().upper() in ["TRUE", "1", "YES", "Y", "DOWN"]
+                    exp_sk = str(cr_k.get(st_kc, "")).strip() if st_kc else ""
+                    st_parsed, _ = extract_tool_state_and_record(cr_k.get(rec_kc, ""), exp_sk, hd_k)
+                    chamber_states_per_phys.setdefault(tk_u, {})[db_k_u] = st_parsed
+                for tk_u, ch_map in chamber_states_per_phys.items():
+                    vals_st = set(ch_map.values())
+                    if "DACT" in vals_st:
+                        ksr_tool_state_map[tk_u] = "DACT"
+                    elif "PM" in vals_st:
+                        ksr_tool_state_map[tk_u] = "PM"
 
-        log_hold_map = build_log_hold_note_map(df_ksr_logs)
-        ksr_records = []
-        has_wafer_col = (wafer_col in df_ksr.columns)
+            wafer_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["wafer id", "id", "wafer"]), "Wafer ID")
+            step_col = next((c for c in df_ksr.columns if str(c).strip().lower() in ["step", "step no.", "step no"]), "Step")
+            shuttle_col = next((c for c in df_ksr.columns if "shuttle" in str(c).lower()), "Shuttle Name")
+            fco_col = next((c for c in df_ksr.columns if "check out" in str(c).lower()), "Check out Time")
+            desc_col = next((c for c in df_ksr.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
+            mod_col = next((c for c in df_ksr.columns if "module" in str(c).lower()), "Module")
+            tool_col = next((c for c in df_ksr.columns if "tool" in str(c).lower()), "Process Tool")
+            hold_note_col = find_mother_record_col(df_ksr.columns) or "Hold Note"
+            tech_col_ksr = find_tech_col(df_ksr.columns)
 
-        if has_wafer_col:
-            for wid, w_group in df_ksr.groupby(wafer_col, sort=False):
-                if not str(wid).strip():
-                    continue
-                w_group = w_group.reset_index(drop=True)
-                total_steps = len(w_group)
-                has_scrap, is_banked = False, False
-                wip_idx = total_steps
-                active_row = None
-                
-                shuttle_val = extract_first_non_empty(w_group, shuttle_col)
-                if not shuttle_val:
-                    shuttle_val = "No Shuttle"
+            log_hold_map = build_log_hold_note_map(df_ksr_logs)
+            ksr_records = []
+            has_wafer_col = (wafer_col in df_ksr.columns)
 
-                w_tech_raw = extract_wafer_tech(w_group, tech_col_ksr)
-                is_15 = is_tsv15_wafer(w_tech_raw, w_group, step_col)
-                tech_cat_str = normalize_tech_category(w_tech_raw, is_15)
+            if has_wafer_col:
+                for wid, w_group in df_ksr.groupby(wafer_col, sort=False):
+                    if not str(wid).strip():
+                        continue
+                    rows_rec = w_group.to_dict("records")
+                    total_steps = len(rows_rec)
+                    has_scrap, is_banked = False, False
+                    wip_idx = total_steps
+                    active_row = None
 
-                for idx, row in w_group.iterrows():
-                    fco = str(row.get(fco_col, "")).strip().upper()
-                    if fco == "SCRP":
-                        has_scrap = True
-                        wip_idx = idx
-                        active_row = row
-                        break
+                    shuttle_val = next((str(r.get(shuttle_col, "")).strip() for r in rows_rec if str(r.get(shuttle_col, "")).strip()), "") or "No Shuttle"
+                    w_tech_raw = next((str(r.get(tech_col_ksr, "")).strip() for r in rows_rec if tech_col_ksr and str(r.get(tech_col_ksr, "")).strip()), "")
+                    is_15 = is_tsv15_wafer(w_tech_raw, w_group, step_col)
+                    tech_cat_str = normalize_tech_category(w_tech_raw, is_15)
 
-                if not has_scrap:
-                    for idx, row in w_group.iterrows():
-                        fco = str(row.get(fco_col, "")).strip().upper()
-                        if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                    for idx, row in enumerate(rows_rec):
+                        if str(row.get(fco_col, "")).strip().upper() == "SCRP":
+                            has_scrap = True
                             wip_idx = idx
                             active_row = row
-                            if fco == "BANK":
-                                is_banked = True
                             break
 
-                if is_banked or (wip_idx == total_steps and not has_scrap):
-                    continue
+                    if not has_scrap:
+                        for idx, row in enumerate(rows_rec):
+                            fco = str(row.get(fco_col, "")).strip().upper()
+                            if fco in ["", "NAN", "INPR", "HOLD", "BANK"]:
+                                wip_idx = idx
+                                active_row = row
+                                if fco == "BANK":
+                                    is_banked = True
+                                break
 
-                if active_row is not None:
-                    raw_step = clean_step(active_row.get(step_col, ""))
-                    step_str = str(wip_idx + 1) if raw_step in ["", "nan", "NaN", "None"] else raw_step
-                    sub_steps_ksr = [clean_step(x) for x in w_group[step_col] if "." in clean_step(x)]
-                    is_15_effective = is_15 and (len(sub_steps_ksr) == 0)
+                    if is_banked or (wip_idx == total_steps and not has_scrap):
+                        continue
 
-                    axis_lbl = format_step_label(step_str)
-                    fco_status = str(active_row.get(fco_col, "")).strip().upper()
-                    
-                    hold_note_str = str(active_row.get(hold_note_col, "")).strip()
-                    if not hold_note_str:
-                        hold_note_str = log_hold_map.get((str(wid).strip().upper(), step_str), "")
+                    if active_row is not None:
+                        raw_step = clean_step(active_row.get(step_col, ""))
+                        step_str = str(wip_idx + 1) if raw_step in ["", "nan", "NaN", "None"] else raw_step
+                        sub_steps_ksr = [clean_step(r.get(step_col, "")) for r in rows_rec if "." in clean_step(r.get(step_col, ""))]
+                        is_15_effective = is_15 and (len(sub_steps_ksr) == 0)
 
-                    if fco_status == "SCRP":
-                        status_cat = "Scrap (報廢)"
-                        bar_color = "#d9534f"
-                    elif fco_status == "HOLD":
-                        status_cat = "Hold Wafer"
-                        bar_color = "#92278f"
-                    else:
-                        status_cat = "Normal Run"
-                        bar_color = "#009944"
+                        axis_lbl = format_step_label(step_str)
+                        fco_status = str(active_row.get(fco_col, "")).strip().upper()
 
-                    curr_sec_ksr = get_section_name_by_tech(step_str, is_15_effective)
+                        hold_note_str = str(active_row.get(hold_note_col, "")).strip()
+                        if not hold_note_str:
+                            hold_note_str = log_hold_map.get((str(wid).strip().upper(), step_str), "")
 
-                    # 只要停機/保養機台 (DACT / PM) 位於目前有貨站點的同一個製程 Section 即插旗 (扣除量測站點與 SKIP 站點)
-                    # 優先標示當站及同 Section 後續未過站點；若該機台僅位於同 Section 前段已過站點亦一併插旗
-                    upcoming_flags = []
-                    if fco_status != "SCRP" and ksr_tool_state_map:
-                        seen_fl_tools_web = set()
-                        same_sec_indices_web = list(range(wip_idx, total_steps)) + list(range(wip_idx - 1, -1, -1))
-                        for look_i in same_sec_indices_web:
-                            r_look = w_group.iloc[look_i]
-                            fco_look = str(r_look.get(fco_col, "")).strip().upper()
-                            if look_i != wip_idx and fco_look == "SKIP":
-                                continue
-                            raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
-                            if get_section_name_by_tech(raw_look_step, is_15_effective) != curr_sec_ksr:
-                                continue
-                            canon_t = _match_route_tool_to_canonical(r_look.get(tool_col, ""))
-                            mod_v = str(r_look.get(mod_col, "")).strip()
-                            if is_me_measurement_step(mod_v, canon_t):
-                                continue
-                            if canon_t and canon_t.upper() in ksr_tool_state_map and canon_t.upper() not in seen_fl_tools_web:
-                                seen_fl_tools_web.add(canon_t.upper())
-                                t_st = ksr_tool_state_map[canon_t.upper()]
-                                upcoming_flags.append({
-                                    "tool_id": canon_t,
-                                    "tool_state": t_st,
-                                    "flag_step": raw_look_step,
-                                    "flag_step_label": format_step_label(raw_look_step),
-                                    "flag_x_pos": step_to_x_pos_by_tech(raw_look_step, is_15_effective),
-                                    "section": curr_sec_ksr,
-                                })
+                        if fco_status == "SCRP":
+                            status_cat = "Scrap (報廢)"
+                            bar_color = "#d9534f"
+                        elif fco_status == "HOLD":
+                            status_cat = "Hold Wafer"
+                            bar_color = "#92278f"
+                        else:
+                            status_cat = "Normal Run"
+                            bar_color = "#009944"
 
-                    lot_tag = extract_lot_id_tag(wid)
-                    lot_num_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
+                        curr_sec_ksr = get_section_name_by_tech(step_str, is_15_effective)
 
-                    ksr_records.append({
-                        "Wafer ID": str(wid).strip(),
-                        "Shuttle": shuttle_val,
-                        "Tech_Cat": tech_cat_str,
-                        "Lot_Tag": lot_tag,
-                        "Lot_Sort": lot_num_sort,
-                        "Step": step_str,
-                        "Step_Label": axis_lbl,
-                        "Section": curr_sec_ksr,
-                        "Status": status_cat,
-                        "Color": bar_color,
-                        "Hold_Note": hold_note_str,
-                        "Step Description": str(active_row.get(desc_col, "")).strip(),
-                        "x_pos": step_to_x_pos_by_tech(step_str, is_15_effective),
-                        "Upcoming_Flags": upcoming_flags,
-                    })
+                        upcoming_flags = []
+                        if fco_status != "SCRP" and ksr_tool_state_map:
+                            seen_fl_tools_web = set()
+                            same_sec_indices_web = list(range(wip_idx, total_steps)) + list(range(wip_idx - 1, -1, -1))
+                            for look_i in same_sec_indices_web:
+                                r_look = rows_rec[look_i]
+                                fco_look = str(r_look.get(fco_col, "")).strip().upper()
+                                if look_i != wip_idx and fco_look == "SKIP":
+                                    continue
+                                raw_look_step = clean_step(r_look.get(step_col, "")) or str(look_i + 1)
+                                if get_section_name_by_tech(raw_look_step, is_15_effective) != curr_sec_ksr:
+                                    continue
+                                canon_t = _match_route_tool_to_canonical(r_look.get(tool_col, ""))
+                                mod_v = str(r_look.get(mod_col, "")).strip()
+                                if is_me_measurement_step(mod_v, canon_t):
+                                    continue
+                                if canon_t and canon_t.upper() in ksr_tool_state_map and canon_t.upper() not in seen_fl_tools_web:
+                                    seen_fl_tools_web.add(canon_t.upper())
+                                    t_st = ksr_tool_state_map[canon_t.upper()]
+                                    upcoming_flags.append({
+                                        "tool_id": canon_t,
+                                        "tool_state": t_st,
+                                        "flag_step": raw_look_step,
+                                        "flag_step_label": format_step_label(raw_look_step),
+                                        "flag_x_pos": step_to_x_pos_by_tech(raw_look_step, is_15_effective),
+                                        "section": curr_sec_ksr,
+                                    })
+
+                        lot_tag = extract_lot_id_tag(wid)
+                        lot_num_sort = int(re.findall(r'\d+', lot_tag)[0]) if re.findall(r'\d+', lot_tag) else 999999
+
+                        ksr_records.append({
+                            "Wafer ID": str(wid).strip(),
+                            "Shuttle": shuttle_val,
+                            "Tech_Cat": tech_cat_str,
+                            "Lot_Tag": lot_tag,
+                            "Lot_Sort": lot_num_sort,
+                            "Step": step_str,
+                            "Step_Label": axis_lbl,
+                            "Section": curr_sec_ksr,
+                            "Status": status_cat,
+                            "Color": bar_color,
+                            "Hold_Note": hold_note_str,
+                            "Step Description": str(active_row.get(desc_col, "")).strip(),
+                            "x_pos": step_to_x_pos_by_tech(step_str, is_15_effective),
+                            "Upcoming_Flags": upcoming_flags,
+                        })
+            st.session_state["_tab6_ksr_cache"] = {
+                "sig": _ksr_sig,
+                "ksr_records": ksr_records,
+                "has_wafer_col": has_wafer_col,
+            }
 
         pf_svgs_cached = build_process_flow_svgs()
         render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs_cached)
