@@ -6400,25 +6400,57 @@ def _ppt_add_tsri_logo(slide):
     except Exception:
         pass
 
+_PPT_BULLET_TEXT_INDENT_IN = 0.24
+
+def _ppt_apply_ppr_bullet(p, indent_in=_PPT_BULLET_TEXT_INDENT_IN, has_bullet=True):
+    """使用原生 PowerPoint 段落懸掛縮排 (marL + indent)，確保項目符號後的標題文字、子行與下方表格左邊界 100% 精準對齊同一座標"""
+    pPr = p._p.get_or_add_pPr()
+    indent_emu = int(round(Inches(indent_in)))
+    pPr.set("marL", str(indent_emu))
+    pPr.set("indent", str(-indent_emu if has_bullet else 0))
+    for old_t in ("a:buClrTx", "a:buClr", "a:buSzTx", "a:buSzPct", "a:buSzPts", "a:buFontTx", "a:buFont", "a:buNone", "a:buAutoNum", "a:buChar", "a:buBlip"):
+        old_el = pPr.find(qn(old_t))
+        if old_el is not None:
+            pPr.remove(old_el)
+    tail_anchor = next((pPr.find(qn(t)) for t in ("a:tabLst", "a:defRPr", "a:extLst") if pPr.find(qn(t)) is not None), None)
+    def _ins_ppr_child(el):
+        if tail_anchor is not None:
+            pPr.insert(list(pPr).index(tail_anchor), el)
+        else:
+            pPr.append(el)
+    if has_bullet:
+        bu_clr = OxmlElement("a:buClr")
+        srgb = OxmlElement("a:srgbClr")
+        srgb.set("val", "000000")
+        bu_clr.append(srgb)
+        _ins_ppr_child(bu_clr)
+        bu_font = OxmlElement("a:buFont")
+        bu_font.set("typeface", "Arial")
+        _ins_ppr_child(bu_font)
+        bu_char = OxmlElement("a:buChar")
+        bu_char.set("char", "•")
+        _ins_ppr_child(bu_char)
+    else:
+        _ins_ppr_child(OxmlElement("a:buNone"))
+
 def _ppt_add_bullet_header(tf, is_first, title_text, font_size=13.5):
     p = tf.paragraphs[0] if is_first else tf.add_paragraph()
     p.space_before = Pt(2 if is_first else 8)
     p.space_after = Pt(2)
-    r_b = p.add_run()
-    r_b.text = "•   "
-    _ppt_set_run_font(r_b, font_size=font_size, bold=True, color=(0, 0, 0))
+    _ppt_apply_ppr_bullet(p, indent_in=_PPT_BULLET_TEXT_INDENT_IN, has_bullet=True)
 
     r_t = p.add_run()
     r_t.text = title_text
     _ppt_set_run_font(r_t, font_size=font_size, bold=True, color=(0, 0, 0))
     return p
 
-def _ppt_add_sub_line(tf, text, color=(0, 0, 0), bold=False, font_size=12.5):
+def _ppt_add_sub_line(tf, text, color=(0, 0, 0), bold=False, font_size=12.5, space_before_pt=1):
     p = tf.add_paragraph()
-    p.space_before = Pt(1)
+    p.space_before = Pt(space_before_pt)
     p.space_after = Pt(2)
+    _ppt_apply_ppr_bullet(p, indent_in=_PPT_BULLET_TEXT_INDENT_IN, has_bullet=False)
     r = p.add_run()
-    r.text = f"      {text}"
+    r.text = str(text)
     _ppt_set_run_font(r, font_size=font_size, bold=bold, color=color)
     return p
 
@@ -7001,7 +7033,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     s1 = prs.slides.add_slide(blank_layout)
     _ppt_add_tsri_logo(s1)
 
-    leg1 = s1.shapes.add_textbox(Inches(0.08), Inches(0.05), Inches(2.75), Inches(0.95))
+    leg1 = s1.shapes.add_textbox(Inches(0.08), Inches(0.04), Inches(3.25), Inches(1.00))
     tf_l1 = leg1.text_frame
     tf_l1.word_wrap = False
     tf_l1.margin_left = tf_l1.margin_top = 0
@@ -7010,19 +7042,28 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         ("紫: Hold Wafer", (146, 39, 143)),
     ]):
         p = tf_l1.paragraphs[0] if idx == 0 else tf_l1.add_paragraph()
-        p.space_after = Pt(2)
+        p.space_after = Pt(1.5)
         r = p.add_run()
         r.text = l_txt
-        _ppt_set_run_font(r, font_size=11, bold=True, color=l_col)
+        _ppt_set_run_font(r, font_size=10.5, bold=True, color=l_col)
+
+    p_l2b = tf_l1.add_paragraph()
+    p_l2b.space_after = Pt(1.5)
+    r_l2b_hl = p_l2b.add_run()
+    r_l2b_hl.text = "黃底黑字"
+    _ppt_set_run_font(r_l2b_hl, font_size=10.5, bold=True, color=(0, 0, 0), highlight_hex="FFFF00")
+    r_l2b_rest = p_l2b.add_run()
+    r_l2b_rest.text = ": 距離預估出貨日<1week"
+    _ppt_set_run_font(r_l2b_rest, font_size=10.5, bold=True, color=(0, 0, 0))
 
     p_l3 = tf_l1.add_paragraph()
-    p_l3.space_after = Pt(2)
+    p_l3.space_after = Pt(1.5)
     r_l3_hl = p_l3.add_run()
     r_l3_hl.text = "黃底紅字"
-    _ppt_set_run_font(r_l3_hl, font_size=11, bold=True, color=(220, 0, 0), highlight_hex="FFFF00")
+    _ppt_set_run_font(r_l3_hl, font_size=10.5, bold=True, color=(220, 0, 0), highlight_hex="FFFF00")
     r_l3_rest = p_l3.add_run()
     r_l3_rest.text = ": 已超過預估出貨日"
-    _ppt_set_run_font(r_l3_rest, font_size=11, bold=True, color=(220, 0, 0))
+    _ppt_set_run_font(r_l3_rest, font_size=10.5, bold=True, color=(220, 0, 0))
 
     tb_t1 = s1.shapes.add_textbox(Inches(2.85), Inches(0.20), Inches(7.63), Inches(0.65))
     p_t1 = tb_t1.text_frame.paragraphs[0]
@@ -7031,7 +7072,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     r_t1.text = "CMOS Active Interposer Status"
     _ppt_set_run_font(r_t1, font_size=28, bold=True, color=(192, 0, 0))
 
-    div1 = s1.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.02), Inches(13.333), Inches(1.02))
+    div1 = s1.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Inches(0.0), Inches(1.04), Inches(13.333), Inches(1.04))
     div1.line.color.rgb = RGBColor(184, 134, 11)
     div1.line.width = Pt(2.6)
 
@@ -7287,8 +7328,13 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     stalled_ln_h = 0.24 if n_stalled_ln <= 3 else 0.20
     stalled_box_h = 0.30 + n_stalled_ln * stalled_ln_h
 
-    tb_s1_right = s1.shapes.add_textbox(Inches(5.75), Inches(bottom_y_s1), Inches(7.48), Inches(stalled_box_h))
+    s1_r_box_left = 5.75
+    s1_r_txt_margin_l = 0.10
+    s1_r_tbl_left = s1_r_box_left + s1_r_txt_margin_l + _PPT_BULLET_TEXT_INDENT_IN  # 6.09 in — 與標題文字左緣完全對齊
+
+    tb_s1_right = s1.shapes.add_textbox(Inches(s1_r_box_left), Inches(bottom_y_s1), Inches(7.48), Inches(stalled_box_h))
     tf_s1_r = tb_s1_right.text_frame
+    tf_s1_r.margin_left = Inches(s1_r_txt_margin_l)
     tf_s1_r.word_wrap = True
     _ppt_add_bullet_header(tf_s1_r, True, "超過一週未前進:")
     if stalled_show:
@@ -7303,16 +7349,17 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     else:
         _ppt_add_sub_line(tf_s1_r, "NA", color=(150, 150, 150), font_size=stalled_f_sz)
 
-    # 右下下方: 逾期未出貨&原因 標題 + 5 欄原生表格 (Wafer ID / Delay天數 / 目前Section / 原因 / 新出貨日期)
+    # 右下下方: 逾期未出貨&原因 標題 + 5 欄原生表格 (表格左緣精準對齊「逾期未出貨&原因:」文字起始位置)
     ovd_hdr_y = bottom_y_s1 + stalled_box_h + 0.08
-    tb_s1_ovd = s1.shapes.add_textbox(Inches(5.75), Inches(ovd_hdr_y), Inches(7.48), Inches(0.30))
+    tb_s1_ovd = s1.shapes.add_textbox(Inches(s1_r_box_left), Inches(ovd_hdr_y), Inches(7.48), Inches(0.30))
+    tb_s1_ovd.text_frame.margin_left = Inches(s1_r_txt_margin_l)
     _ppt_add_bullet_header(tb_s1_ovd.text_frame, True, "逾期未出貨&原因:")
 
     ovd_tbl_y = ovd_hdr_y + 0.32
     avail_ovd_h = max(0.50, 7.36 - ovd_tbl_y)
     ovd_show = overdue_wafers_list[:8]
     n_ovd_r = 1 + max(len(ovd_show), 1)
-    ovd_col_ws = [1.16, 0.92, 1.70, 2.45, 1.25]
+    ovd_col_ws = [1.12, 0.88, 1.62, 2.32, 1.20]
     n_ovd_c = len(ovd_col_ws)
     ovd_r_h = min(0.28, max(0.19, avail_ovd_h / float(n_ovd_r)))
     ovd_f_sz = 8.5 if n_ovd_r <= 6 else 7.8
@@ -7320,7 +7367,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     ovd_t_sh = s1.shapes.add_table(
         n_ovd_r,
         n_ovd_c,
-        Inches(5.75),
+        Inches(s1_r_tbl_left),
         Inches(ovd_tbl_y),
         Inches(sum(ovd_col_ws)),
         Inches(ovd_r_h * n_ovd_r),
@@ -7871,8 +7918,12 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                         align=c_inf.get("align", PP_ALIGN.LEFT),
                     )
 
-    # 左下: Processed Wafer 標題 + 3 欄原生表格 (標題皆置中，Wafer ID 與前進步數置中)
-    tb_s2_lh = s2.shapes.add_textbox(Inches(0.16), Inches(hdr_y_s2), Inches(6.25), Inches(0.30))
+    # 左下: Processed Wafer 標題 + 3 欄原生表格 (表格左緣精準對齊「Processed Wafer:」文字起始位置)
+    s2_l_box_left = 0.16
+    s2_txt_margin_l = 0.10
+    s2_l_tbl_left = s2_l_box_left + s2_txt_margin_l + _PPT_BULLET_TEXT_INDENT_IN  # 0.50 in
+    tb_s2_lh = s2.shapes.add_textbox(Inches(s2_l_box_left), Inches(hdr_y_s2), Inches(6.25), Inches(0.30))
+    tb_s2_lh.text_frame.margin_left = Inches(s2_txt_margin_l)
     _ppt_add_bullet_header(tb_s2_lh.text_frame, True, "Processed Wafer:", font_size=13.0)
 
     proc_table_rows = []
@@ -7906,14 +7957,17 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         })
 
     _build_s2_summary_table(
-        0.16,
-        [1.32, 2.53, 2.40],
+        s2_l_tbl_left,
+        [1.26, 2.42, 2.27],
         ["Wafer ID", "前進步數", "目前 Section"],
         proc_table_rows[:12],
     )
 
-    # 右下: 下週需注意機況 標題 + 3 欄原生表格 (標題皆置中，機台與機台狀態置中)
-    tb_s2_rh = s2.shapes.add_textbox(Inches(6.66), Inches(hdr_y_s2), Inches(6.48), Inches(0.30))
+    # 右下: 下週需注意機況 標題 + 3 欄原生表格 (表格左緣精準對齊「下週需注意機況:」文字起始位置)
+    s2_r_box_left = 6.66
+    s2_r_tbl_left = s2_r_box_left + s2_txt_margin_l + _PPT_BULLET_TEXT_INDENT_IN  # 7.00 in
+    tb_s2_rh = s2.shapes.add_textbox(Inches(s2_r_box_left), Inches(hdr_y_s2), Inches(6.48), Inches(0.30))
+    tb_s2_rh.text_frame.margin_left = Inches(s2_txt_margin_l)
     _ppt_add_bullet_header(tb_s2_rh.text_frame, True, "下週需注意機況:", font_size=13.0)
 
     st_rank_map = {"DACT": 0, "PM": 1, "UP": 2}
@@ -7963,8 +8017,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         })
 
     _build_s2_summary_table(
-        6.66,
-        [1.28, 1.05, 4.15],
+        s2_r_tbl_left,
+        [1.22, 1.02, 3.90],
         ["機台", "機台狀態", "對應 Wafer / 備註"],
         watch_table_rows,
     )
@@ -8323,11 +8377,14 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                     font_size=9.5,
                 )
 
-            p_sp = tf_cmt.add_paragraph()
-            p_sp.space_before = Pt(8)
-            r_nt_hdr = p_sp.add_run()
-            r_nt_hdr.text = "      製程說明 / 備註："
-            _ppt_set_run_font(r_nt_hdr, font_size=10.5, bold=True, color=(73, 80, 87))
+            _ppt_add_sub_line(
+                tf_cmt,
+                "製程說明 / 備註：",
+                color=(73, 80, 87),
+                bold=True,
+                font_size=10.5,
+                space_before_pt=8,
+            )
 
             _ppt_add_sub_line(
                 tf_cmt,
@@ -8512,11 +8569,14 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                     font_size=9.0,
                 )
 
-            p_spb = tf_cb.add_paragraph()
-            p_spb.space_before = Pt(8)
-            r_nthb = p_spb.add_run()
-            r_nthb.text = "      製程說明 / 備註："
-            _ppt_set_run_font(r_nthb, font_size=10.5, bold=True, color=(73, 80, 87))
+            _ppt_add_sub_line(
+                tf_cb,
+                "製程說明 / 備註：",
+                color=(73, 80, 87),
+                bold=True,
+                font_size=10.5,
+                space_before_pt=8,
+            )
             _ppt_add_sub_line(
                 tf_cb,
                 "自行填寫",
