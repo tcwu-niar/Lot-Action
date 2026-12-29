@@ -1686,6 +1686,7 @@ _ALL_TAB_CACHE_KEYS = (
     "_tab6_ksr_cache",
     "_spc_specs_recs_cache",
     "_cc_defect_xlsx_cache",
+    "_wafer_ppt_built_cache",
 )
 
 def _clear_derived_tab_caches():
@@ -12041,22 +12042,48 @@ def _open_abnormal_case_dialog_clean(case_item, abnormal_case_db_map):
         abnormal_case_db_map.get(db_key.upper(), {}),
     )
 
-@st.cache_data(show_spinner=False)
-def _download_cached_img_bytes_for_ppt(img_url):
+@st.cache_resource
+def _get_ppt_img_mem_cache():
+    return {"lock": threading.Lock(), "norm_map": {}, "raw_map": {}}
+
+def _fetch_single_http_img_bytes(img_url):
+    u = str(img_url or "").strip()
+    if not u:
+        return b""
+    mem = _get_ppt_img_mem_cache()
+    with mem["lock"]:
+        if u in mem["raw_map"]:
+            return mem["raw_map"][u]
+    content = b""
     try:
         sess = _get_http_session()
-        r = sess.get(img_url, timeout=12)
+        r = sess.get(u, timeout=10)
         if r.status_code == 200 and r.content:
-            return r.content
+            content = r.content
     except Exception:
-        pass
-    return b""
+        content = b""
+    if content:
+        with mem["lock"]:
+            if len(mem["raw_map"]) > 400:
+                mem["raw_map"].clear()
+            mem["raw_map"][u] = content
+    return content
+
+@st.cache_data(show_spinner=False)
+def _download_cached_img_bytes_for_ppt(img_url):
+    return _fetch_single_http_img_bytes(img_url)
 
 def _prepare_normalized_ppt_image(raw_url_or_data):
-    """以 100% 原始解析度保留原圖 bytes 輸出至 PPT（僅在有 EXIF 旋轉標籤時無損轉正，絕不壓縮降解析度）"""
+    """以 100% 原始解析度保留原圖 bytes 輸出至 PPT（僅在有 EXIF 旋轉標籤時無損轉正，絕不壓縮降解析度；內建多執行緒安全快取）"""
     u = str(raw_url_or_data or "").strip()
     if not u:
         return None
+    is_http = u.lower().startswith(("http://", "https://"))
+    mem = _get_ppt_img_mem_cache()
+    if is_http:
+        with mem["lock"]:
+            if u in mem["norm_map"]:
+                return mem["norm_map"][u]
     raw_bytes = b""
     if u.lower().startswith("data:image/"):
         try:
@@ -12064,8 +12091,8 @@ def _prepare_normalized_ppt_image(raw_url_or_data):
             raw_bytes = base64.b64decode(b64_p)
         except Exception:
             raw_bytes = b""
-    elif u.lower().startswith(("http://", "https://")):
-        raw_bytes = _download_cached_img_bytes_for_ppt(u)
+    elif is_http:
+        raw_bytes = _fetch_single_http_img_bytes(u)
     if not raw_bytes:
         return None
     try:
@@ -12081,18 +12108,51 @@ def _prepare_normalized_ppt_image(raw_url_or_data):
                     im_fixed.save(buf, format="JPEG", quality=96, subsampling=0)
                 else:
                     im_fixed.save(buf, format="PNG")
-                return (buf.getvalue(), w_px, h_px)
+                res_tup = (buf.getvalue(), w_px, h_px)
+                if is_http:
+                    with mem["lock"]:
+                        mem["norm_map"][u] = res_tup
+                return res_tup
             w_px, h_px = im.size
             if w_px <= 0 or h_px <= 0:
                 return None
             if fmt in ("PNG", "JPEG", "JPG", "GIF", "BMP", "TIFF") and im.mode in ("RGB", "RGBA", "L", "P"):
-                return (raw_bytes, w_px, h_px)
+                res_tup = (raw_bytes, w_px, h_px)
+                if is_http:
+                    with mem["lock"]:
+                        mem["norm_map"][u] = res_tup
+                return res_tup
             conv = im.convert("RGBA" if "A" in im.mode else "RGB")
             buf = BytesIO()
             conv.save(buf, format="PNG")
-            return (buf.getvalue(), w_px, h_px)
+            res_tup = (buf.getvalue(), w_px, h_px)
+            if is_http:
+                with mem["lock"]:
+                    mem["norm_map"][u] = res_tup
+            return res_tup
     except Exception:
         return (raw_bytes, 4, 3)
+
+def _prefetch_ppt_images_parallel(urls_iterable, max_workers=10):
+    """使用多執行緒同時平行下載並轉正簡報所需的所有 HTTP 檢驗圖片，大幅縮短多片 Wafer 產檔等待時間"""
+    mem = _get_ppt_img_mem_cache()
+    todo_urls = []
+    seen_u = set()
+    with mem["lock"]:
+        cached_keys = set(mem["norm_map"].keys())
+    for raw_u in (urls_iterable or []):
+        u = str(raw_u or "").strip()
+        if u and u.lower().startswith(("http://", "https://")) and u not in seen_u and u not in cached_keys:
+            seen_u.add(u)
+            todo_urls.append(u)
+    if not todo_urls:
+        return
+    workers = min(max_workers, len(todo_urls))
+    if workers <= 1:
+        _prepare_normalized_ppt_image(todo_urls[0])
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(_prepare_normalized_ppt_image, todo_urls))
 
 def _format_issue_time_ampm(raw_time_str):
     """將檢驗時間轉為『YYYY/MM/DD\nAM/PM HH:MM』雙行格式；若無有效日期則回傳 (placeholder_str, False)"""
@@ -13973,33 +14033,33 @@ def _build_wafer_process_units_overview_entry(wid_s, w_grp, wafer_cases, spc_spe
     cmt_col = next((c for c in w_grp.columns if str(c).strip().lower() in ["comments", "備註", "comment"]), None)
     est_ship_col = find_est_ship_col(w_grp.columns)
 
-    w_grp = w_grp.reset_index(drop=True)
-    total_rows = len(w_grp)
-    shuttle_s = extract_first_non_empty(w_grp, sh_col) or extract_lot_id_tag(wid_s) or "—"
-    team_s = extract_first_non_empty(w_grp, team_col) or "—"
-    lot_tag_s = extract_lot_id_tag(wid_s) or extract_first_non_empty(w_grp, prod_col) or "—"
+    rows_rec_ov = w_grp.to_dict("records")
+    total_rows = len(rows_rec_ov)
+    shuttle_s = next((str(r.get(sh_col, "")).strip() for r in rows_rec_ov if sh_col in r and str(r.get(sh_col, "")).strip()), "") or extract_lot_id_tag(wid_s) or "—"
+    team_s = next((str(r.get(team_col, "")).strip() for r in rows_rec_ov if team_col in r and str(r.get(team_col, "")).strip()), "") or "—"
+    lot_tag_s = extract_lot_id_tag(wid_s) or next((str(r.get(prod_col, "")).strip() for r in rows_rec_ov if prod_col in r and str(r.get(prod_col, "")).strip()), "") or "—"
 
     rep_owner = ""
-    for _, r_ow in w_grp.iterrows():
+    for r_ow in rows_rec_ov:
         if clean_step(r_ow.get(step_col, "")) == "1":
             rep_owner = str(r_ow.get(own_col, "")).strip()
             break
     if not rep_owner:
-        rep_owner = extract_first_non_empty(w_grp, own_col) or "—"
+        rep_owner = next((str(r.get(own_col, "")).strip() for r in rows_rec_ov if own_col in r and str(r.get(own_col, "")).strip()), "") or "—"
 
     has_scrap = False
     is_banked = False
     wip_idx = total_rows
     bank_step_no = "1"
     bank_note_s = ""
-    for idx_r, r in w_grp.iterrows():
+    for idx_r, r in enumerate(rows_rec_ov):
         fv_u = str(r.get(fco_col, "")).strip().upper()
         if fv_u == "SCRP":
             has_scrap = True
             wip_idx = idx_r
             break
     if not has_scrap:
-        for idx_r, r in w_grp.iterrows():
+        for idx_r, r in enumerate(rows_rec_ov):
             fv_u = str(r.get(fco_col, "")).strip().upper()
             if fv_u in ("", "NAN", "INPR", "HOLD", "BANK"):
                 wip_idx = idx_r
@@ -14012,14 +14072,35 @@ def _build_wafer_process_units_overview_entry(wid_s, w_grp, wafer_cases, spc_spe
                     )
                 break
 
+    # Bank Wafer 快速通道：不需展開 116 站工序與日期解析，直接回傳精簡清單欄位
+    if is_banked:
+        has_before_bk = any(_ppt_parse_dt(rows_rec_ov[i].get(fco_col, "")) is not None for i in range(wip_idx))
+        st_tag_bk = f"尚未 Kick-off (Bank @ Step {bank_step_no})" if not has_before_bk else f"Bank 暫存 (Step {bank_step_no})"
+        st_cat_bk = "WAIT_KICKOFF" if not has_before_bk else "BANK"
+        open_c_bk = [c for c in (wafer_cases or []) if normalize_case_track_status(c.get("Status", "Open")) == "Open"]
+        return {
+            "wid": wid_s,
+            "shuttle": shuttle_s,
+            "team": team_s,
+            "lot_tag": lot_tag_s,
+            "owner": rep_owner,
+            "bank_step_disp": f"第 {bank_step_no} 步",
+            "bank_note": bank_note_s,
+            "state_tag": st_tag_bk,
+            "state_cat": st_cat_bk,
+            "open_issue_cnt": len(open_c_bk),
+            "open_action_cnt": len(open_c_bk),
+            "rows": [],
+        }
+
     is_shipped = (wip_idx == total_rows and not has_scrap and total_rows > 0)
-    wip_fco_u = str(w_grp.iloc[wip_idx].get(fco_col, "")).strip().upper() if wip_idx < total_rows else "DONE"
+    wip_fco_u = str(rows_rec_ov[wip_idx].get(fco_col, "")).strip().upper() if wip_idx < total_rows else "DONE"
 
     # 讀取原本預估出貨日 (供已出貨 Wafer 第 4 欄『原本預估出貨日 → 最終出貨日』使用)
     orig_est_ship_mmdd = ""
-    if est_ship_col and not w_grp.empty:
+    if est_ship_col and rows_rec_ov:
         for rev_i in range(total_rows - 1, -1, -1):
-            ev_s = str(w_grp.iloc[rev_i].get(est_ship_col, "")).strip()
+            ev_s = str(rows_rec_ov[rev_i].get(est_ship_col, "")).strip()
             if ev_s and ev_s.lower() not in ("nan", "none"):
                 orig_est_ship_mmdd = _fmt_mmdd_from_any(ev_s)
                 if orig_est_ship_mmdd:
@@ -14027,7 +14108,7 @@ def _build_wafer_process_units_overview_entry(wid_s, w_grp, wafer_cases, spc_spe
 
     non_skip_steps = []
     last_major_code = "LI"
-    for idx_r, r in w_grp.iterrows():
+    for idx_r, r in enumerate(rows_rec_ov):
         st_s = clean_step(r.get(step_col, "")) or str(idx_r + 1)
         fco_raw = str(r.get(fco_col, "")).strip()
         fco_u = fco_raw.upper()
@@ -16771,9 +16852,30 @@ def generate_wafer_integration_or_history_pptx_bytes(
     )
     shuttle_rank_map = {sh: idx for idx, sh in enumerate(shuttle_order)}
 
+    res_col_pf = next((c for c in df_route.columns if str(c).strip().lower() == "result"), None)
+
+    def _collect_and_prefetch_wafers_imgs(target_wids_upper_set, only_wip_for_route=False):
+        """平行預載目標晶圓會用到的所有 HTTP 檢驗照片與異常圖片"""
+        if not target_wids_upper_set:
+            return
+        urls_batch = []
+        for wu_pf in target_wids_upper_set:
+            if only_wip_for_route and state_cat_by_wid.get(wu_pf) != "WIP":
+                pass
+            elif res_col_pf and wu_pf in groups_by_wid:
+                _, g_pf = groups_by_wid[wu_pf]
+                for rv_pf in g_pf[res_col_pf].tolist():
+                    if rv_pf:
+                        urls_batch.extend(parse_result_image_urls(rv_pf))
+            for c_pf in cases_by_wid.get(wu_pf, []):
+                if c_pf.get("defect_img_url"):
+                    urls_batch.extend(parse_result_image_urls(c_pf.get("defect_img_url", "")))
+        if urls_batch:
+            _prefetch_ppt_images_parallel(urls_batch, max_workers=10)
+
     pptx_section_groups = []
 
-    # 1. 工程履歷單獨模式 (預設輸出所有『在製品 WIP & 已出貨 SHIPPED』晶圓，並以 `Shuttle/Lot` 建立 PowerPoint 分節)
+    # 1. 工程履歷模式 (預設輸出『在製品 WIP & 已出貨 SHIPPED』晶圓，並以 `Shuttle/Lot` 建立 PowerPoint 分節)
     if template_mode == "history":
         if selected_wafers is not None:
             raw_hist_targets = [w for w in selected_wafers if str(w).strip().upper() in groups_by_wid]
@@ -16791,6 +16893,9 @@ def generate_wafer_integration_or_history_pptx_bytes(
                 _wafer_lot_sort_tuple(w),
             ),
         )
+
+        # 多執行緒平行預載所選工程履歷晶圓的所有檢驗照片
+        _collect_and_prefetch_wafers_imgs({str(w).strip().upper() for w in hist_targets}, only_wip_for_route=False)
 
         df_spc_hist, _ = fetch_route_data_via_csv("SPC Viewer")
         spc_specs_hist, spc_recs_hist = build_spc_group_specs_and_records(df_route, df_spc_hist)
@@ -16821,7 +16926,7 @@ def generate_wafer_integration_or_history_pptx_bytes(
                 sec_lbl = _format_shuttle_lot_section_name(ctx_h.get("shuttle", ""), canon_wid, grp_df=w_grp)
                 pptx_section_groups.append((sec_lbl, added_sids))
 
-    # 2. 製程整合進度總覽 (以 `Shuttle` 分節) 或 兩者皆產生 (`Shuttle` + `Shuttle/Lot` 分節)
+    # 2. 製程整合進度總覽模式 (以 `Shuttle` 分節)
     else:
         allowed_w_set = (
             {str(w).strip().upper() for w in selected_wafers if str(w).strip()}
@@ -16838,12 +16943,14 @@ def generate_wafer_integration_or_history_pptx_bytes(
         else:
             target_shuttles = list(shuttle_order)
 
-        hist_filter_set = (
-            {str(w).strip().upper() for w in history_wafers if str(w).strip()}
-            if history_wafers is not None
-            else None
-        )
-        hist_owner_eff = custom_owner.strip() if str(custom_owner or "").strip() else "明道"
+        # 多執行緒平行預載所選團隊在製中 Wafer 會嵌入的檢驗照片（Bank 與已出貨列不嵌入照片，直接略過下載）
+        ov_target_u_set = set()
+        for sh_pf in target_shuttles:
+            for w_pf in wafers_by_shuttle.get(sh_pf, []):
+                wu_pf = w_pf.upper()
+                if allowed_w_set is None or wu_pf in allowed_w_set:
+                    ov_target_u_set.add(wu_pf)
+        _collect_and_prefetch_wafers_imgs(ov_target_u_set, only_wip_for_route=True)
 
         df_spc_ov, _ = fetch_route_data_via_csv("SPC Viewer")
         spc_specs_ov, spc_recs_ov = build_spc_group_specs_and_records(df_route, df_spc_ov)
@@ -16937,38 +17044,6 @@ def generate_wafer_integration_or_history_pptx_bytes(
                 if ov_sids:
                     pptx_section_groups.append((sh_name, ov_sids))
 
-            if template_mode == "both":
-                for w_id_item in w_list_in_sh:
-                    wu = w_id_item.upper()
-                    if hist_filter_set is not None:
-                        if wu not in hist_filter_set:
-                            continue
-                    else:
-                        if state_cat_by_wid.get(wu) not in ("WIP", "SHIPPED"):
-                            continue
-                    if wu not in groups_by_wid:
-                        continue
-                    canon_wid, w_grp = groups_by_wid[wu]
-                    w_cases = cases_by_wid.get(wu, [])
-                    ctx_h = _build_single_wafer_ppt_context(
-                        canon_wid,
-                        w_grp,
-                        w_cases,
-                        case_db_map=case_db_map,
-                        df_logs=df_logs,
-                        df_case_db=df_case_db,
-                        tool_dact_windows=tool_dact_windows,
-                        df_route_all=df_route,
-                        spc_specs_map=spc_specs_ov,
-                        spc_recs_map=spc_recs_ov,
-                    )
-                    before_h_cnt = len(prs.slides)
-                    _draw_wafer_engineering_history_slides(prs, ctx_h, upd_date_str, custom_owner=hist_owner_eff)
-                    h_sids = [prs.slides[i].slide_id for i in range(before_h_cnt, len(prs.slides))]
-                    if h_sids:
-                        sec_lbl_h = _format_shuttle_lot_section_name(sh_name, canon_wid, grp_df=w_grp)
-                        pptx_section_groups.append((sec_lbl_h, h_sids))
-
     if len(prs.slides) == 0:
         sl_empty = prs.slides.add_slide(prs.slide_layouts[6])
         _add_niar_template_header(
@@ -17026,8 +17101,10 @@ def show_wafer_integration_history_ppt_dialog(
             continue
         wu = ws.upper()
         canon_wid_lookup[wu] = ws
-        sh_s = extract_first_non_empty(grp_df, sh_col) or extract_lot_id_tag(ws) or "未命名Shuttle"
-        tm_s = extract_first_non_empty(grp_df, team_col)
+        sh_vals_nz = [str(v).strip() for v in grp_df[sh_col].tolist() if str(v).strip() and str(v).strip().lower() not in ("nan", "none")] if sh_col in grp_df.columns else []
+        tm_vals_nz = [str(v).strip() for v in grp_df[team_col].tolist() if str(v).strip() and str(v).strip().lower() not in ("nan", "none")] if team_col in grp_df.columns else []
+        sh_s = (sh_vals_nz[0] if sh_vals_nz else "") or extract_lot_id_tag(ws) or "未命名Shuttle"
+        tm_s = tm_vals_nz[0] if tm_vals_nz else ""
         lt_s = extract_lot_id_tag(ws)
         st_cat_w = _classify_wafer_state_cat_fast(grp_df, fco_col)
         wid_to_state_cat[wu] = st_cat_w
@@ -17067,7 +17144,6 @@ def show_wafer_integration_history_ppt_dialog(
         wu = str(w_name).strip().upper()
         return (sh_rank_dlg.get(wid_to_shuttle.get(wu, ""), 9999), _wafer_lot_sort_tuple(w_name))
 
-    # 彙整在製品 (WIP) & 已出貨 (SHIPPED) 及異常案件晶圓清單
     wip_only_wids = sorted(
         [canon_wid_lookup[wu] for wu, sc in wid_to_state_cat.items() if sc == "WIP"],
         key=_shuttle_lot_wafer_sort_key,
@@ -17100,38 +17176,37 @@ def show_wafer_integration_history_ppt_dialog(
 
     top_intro_box = st.container()
 
+    tpl_opts = [
+        "📊 製程整合進度總覽 | 四大模組",
+        "📜 工程履歷 | 證據、版本與結案追溯",
+    ]
+    if st.session_state.get("cc_wafer_ppt_tpl_radio") not in tpl_opts:
+        st.session_state["cc_wafer_ppt_tpl_radio"] = tpl_opts[0]
+
     tpl_choice = st.radio(
         "1️⃣ 選擇簡報範本",
-        options=[
-            "📊 製程整合進度總覽 | 四大模組",
-            "📜 工程履歷 | 證據、版本與結案追溯",
-            "📑 兩者皆產生（團隊製程整合總覽 + 在製&已出貨工程履歷）",
-        ],
+        options=tpl_opts,
         index=0,
         key="cc_wafer_ppt_tpl_radio",
     )
     if tpl_choice.startswith("📊"):
         tpl_mode = "overview"
         file_prefix = "TSRI_製程整合進度總覽"
-    elif tpl_choice.startswith("📜"):
+    else:
         tpl_mode = "history"
         file_prefix = "TSRI_工程履歷"
-    else:
-        tpl_mode = "both"
-        file_prefix = "TSRI_製程整合總覽與工程履歷"
 
     tw_tz_d = datetime.timezone(datetime.timedelta(hours=8))
     today_d = datetime.datetime.now(tw_tz_d).date()
 
     # =========================================================================
-    # 模式 A：選到『📜 工程履歷 | 證據、版本與結案追溯』
-    #         ➔ 預設挑選所有【在製品 (WIP) & 已出貨 (SHIPPED)】晶圓，並以 Shuttle/Lot 分章節
+    # 模式 A：選到『📜 工程履歷 | 證據、版本與結案追溯』（選好範圍 ➔ 按下產生簡報才多執行緒產檔）
     # =========================================================================
     if tpl_mode == "history":
         with top_intro_box:
             st.markdown(
                 "依 **`Shuttle/Lot`** 自動建立 PowerPoint 分節，輸出 **在製品 (WIP) & 已出貨 (Shipped)** 晶圓之工程履歷（單片內容超過一頁時自動分頁）：\n"
-                "- **History & Evidence 精選時間軸**（依時間先後排列，數據與量測項目&Criteria分行，Owner 標示為 Stage Owner）：僅列出 **① 進入下一 Section 前 Wafer check**、**② 有 SPC Group 且有量測 Data 站點**、**③ 有 Issue 發生站點 (Defect / SPC OOC / EQP ALM)**、**④ Rework 重工回報**。"
+                "- **History & Evidence 精選時間軸**（6 欄含純 SPC 管制圖 / 檢驗圖片，Wafer check 標示 `[No defect]` / `[Defect detected]`）：僅列出 **① 進入下一 Section 前 Wafer check**、**② 有 SPC Group 且有量測 Data 站點**、**③ 有 Issue 發生站點 (Defect / SPC OOC / EQP ALM)**、**④ Rework 重工回報**。"
             )
 
         avail_hist_pool = wip_and_shipped_wids if wip_and_shipped_wids else sorted(canon_wid_lookup.values(), key=_shuttle_lot_wafer_sort_key)
@@ -17179,7 +17254,7 @@ def show_wafer_integration_history_ppt_dialog(
 
         ms_pool = list(dict.fromkeys(avail_hist_pool + default_w_list))
         selected_wids = st.multiselect(
-            "確認欲輸出工程履歷之 Wafer ID（可自由增減，簡報將依 Shuttle/Lot 自動分節，超出一頁自動分頁）：",
+            "確認欲輸出工程履歷之 Wafer ID（可自由增減，調整選項不卡頓；選好後點擊下方按鈕開始產檔）：",
             options=ms_pool,
             default=default_w_list,
             format_func=_fmt_hist_wid_opt,
@@ -17201,39 +17276,73 @@ def show_wafer_integration_history_ppt_dialog(
             st.warning("請至少選擇 1 片 Wafer ID 以產生工程履歷簡報。")
             return
 
-        pptx_out_bytes = generate_wafer_integration_or_history_pptx_bytes(
-            df_r_dlg,
-            df_logs=df_l_dlg,
-            df_case_db=df_c_dlg,
-            ooc_cases_list=ooc_cases_list,
-            defect_cases_list=defect_cases_list,
-            case_db_map=case_db_map,
-            selected_wafers=selected_wids,
-            template_mode="history",
-            upd_date_str=picked_upd_date.strftime("%Y/%m/%d"),
-            custom_owner=custom_owner_in,
-        )
-
         dl_dt_str = picked_upd_date.strftime("%Y%m%d")
-        st.download_button(
-            label=f"⬇️ 下載 {file_prefix} ({len(selected_wids)} 片在製/已出貨 Wafer .pptx)",
-            data=pptx_out_bytes,
-            file_name=f"{file_prefix}_{dl_dt_str}.pptx",
-            mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            type="primary",
-            use_container_width=True,
-            key="cc_wafer_ppt_final_dl_btn",
+        req_sig_h = (
+            "history",
+            id(df_r_dlg),
+            id(df_l_dlg),
+            id(df_c_dlg),
+            tuple(selected_wids),
+            picked_upd_date.strftime("%Y/%m/%d"),
+            custom_owner_in.strip(),
         )
+        cached_ppt_h = st.session_state.get("_wafer_ppt_built_cache")
+        is_ready_h = bool(cached_ppt_h and cached_ppt_h.get("sig") == req_sig_h)
+
+        gen_btn_lbl_h = (
+            f"🔄 重新產生 {file_prefix} ({len(selected_wids)} 片 Wafer)"
+            if is_ready_h
+            else f"⚡ 開始產生 {file_prefix} ({len(selected_wids)} 片在製/已出貨 Wafer)"
+        )
+        if st.button(
+            gen_btn_lbl_h,
+            type=("secondary" if is_ready_h else "primary"),
+            use_container_width=True,
+            key="cc_trigger_build_hist_ppt_btn",
+        ):
+            with st.spinner(f"⚡ 正在平行下載檢驗照片並組裝 {len(selected_wids)} 片工程履歷簡報..."):
+                built_b = generate_wafer_integration_or_history_pptx_bytes(
+                    df_r_dlg,
+                    df_logs=df_l_dlg,
+                    df_case_db=df_c_dlg,
+                    ooc_cases_list=ooc_cases_list,
+                    defect_cases_list=defect_cases_list,
+                    case_db_map=case_db_map,
+                    selected_wafers=selected_wids,
+                    template_mode="history",
+                    upd_date_str=picked_upd_date.strftime("%Y/%m/%d"),
+                    custom_owner=custom_owner_in,
+                )
+                st.session_state["_wafer_ppt_built_cache"] = {
+                    "sig": req_sig_h,
+                    "bytes": built_b,
+                    "file_name": f"{file_prefix}_{dl_dt_str}.pptx",
+                    "dl_label": f"⬇️ 下載 {file_prefix} ({len(selected_wids)} 片在製/已出貨 Wafer .pptx)",
+                }
+                cached_ppt_h = st.session_state["_wafer_ppt_built_cache"]
+                is_ready_h = True
+
+        if is_ready_h and cached_ppt_h:
+            st.success("✅ 簡報已組裝完成！請點擊下方按鈕下載檔案：")
+            st.download_button(
+                label=cached_ppt_h["dl_label"],
+                data=cached_ppt_h["bytes"],
+                file_name=cached_ppt_h["file_name"],
+                mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                type="primary",
+                use_container_width=True,
+                key="cc_wafer_ppt_final_dl_btn",
+            )
         return
 
     # =========================================================================
-    # 模式 B：選到『📊 製程整合進度總覽』或『📑 兩者皆產生』➔ 呈現左圖介面，預設挑選有在製中 (WIP) 的型號，並以 Shuttle 分節
+    # 模式 B：選到『📊 製程整合進度總覽 | 四大模組』（選好範圍 ➔ 按下產生簡報才多執行緒產檔）
     # =========================================================================
     with top_intro_box:
         st.markdown(
             "依指定 **『製程整合進度總覽 | 四大模組』** 格式產出原生可編輯 PowerPoint 簡報：\n"
             "- **固定負責人**：整合 Owner `漢鼎` ｜ 黃光 `[育德]`、蝕刻 `[祐名]`、薄膜 `[志鴻]`、封裝 `[沛伶]`\n"
-            "- **分節與分頁配置**：自動以 **`Shuttle`** 建立 PowerPoint 分節（若同時輸出工程履歷則以 **`Shuttle/Lot`** 分節），各 Shuttle 內依序產生 **第 1 頁：在製中 Wafer**、**第 2 頁：已出貨 Wafer**、**第 3 頁：Bank 中 Wafer**。"
+            "- **分節與分頁配置**：自動以 **`Shuttle`** 建立 PowerPoint 分節，各 Shuttle 內依序產生 **第 1 頁：在製中 Wafer**、**第 2 頁：已出貨 Wafer**、**第 3 頁：Bank 中 Wafer**。"
         )
 
     def _fmt_shuttle_opt(sh_k):
@@ -17260,7 +17369,7 @@ def show_wafer_integration_history_ppt_dialog(
         picked_shuttles = list(sorted_shuttles)
     else:
         picked_shuttles = st.multiselect(
-            "選擇團隊 / Shuttle（預設自動挑選目前有在製中 Wafer 的型號）：",
+            "選擇團隊 / Shuttle（預設自動挑選目前有在製中 Wafer 的型號；調整選項不卡頓，選好後點擊下方按鈕產檔）：",
             options=sorted_shuttles,
             default=def_pick_shuttles,
             format_func=_fmt_shuttle_opt,
@@ -17287,63 +17396,75 @@ def show_wafer_integration_history_ppt_dialog(
         st.warning("請至少保留 1 片 Wafer ID 以產生簡報。")
         return
 
-    hist_wids_for_both = None
-    hist_owner_for_both = "明道"
-    if tpl_mode == "both":
-        picked_u_set = {w.upper() for w in selected_wids}
-        wip_ship_in_picked = [w for w in wip_and_shipped_wids if w.upper() in picked_u_set]
-        if wip_ship_in_picked:
-            hist_wids_for_both = st.multiselect(
-                "📜 工程履歷輸出之在製品 & 已出貨 Wafer ID（依 Shuttle/Lot 分節）：",
-                options=wip_ship_in_picked,
-                default=wip_ship_in_picked,
-                key=f"cc_both_hist_wids_{'_'.join(picked_shuttles)[:40]}",
-            )
-        c_opt1, c_opt2, c_opt3 = st.columns(3)
-        with c_opt1:
-            picked_upd_date = st.date_input("📅 簡報更新日", value=today_d, key="cc_wafer_ppt_upd_dt")
-        with c_opt2:
-            st.text_input("👤 整合總覽 Owner（固定）", value=FIXED_INTEGRATION_OWNER, disabled=True, key="cc_wafer_ppt_fixed_owner_disp")
-        with c_opt3:
-            hist_owner_for_both = st.text_input("👤 工程履歷 Owner", value="明道", key="cc_wafer_ppt_owner_both_in")
-    else:
-        c_opt1, c_opt2 = st.columns(2)
-        with c_opt1:
-            picked_upd_date = st.date_input("📅 簡報更新日", value=today_d, key="cc_wafer_ppt_upd_dt")
-        with c_opt2:
-            st.text_input(
-                "👤 整合 Owner（固定為 漢鼎）",
-                value=FIXED_INTEGRATION_OWNER,
-                disabled=True,
-                key="cc_wafer_ppt_fixed_owner_disp",
-            )
-
-    pptx_out_bytes = generate_wafer_integration_or_history_pptx_bytes(
-        df_r_dlg,
-        df_logs=df_l_dlg,
-        df_case_db=df_c_dlg,
-        ooc_cases_list=ooc_cases_list,
-        defect_cases_list=defect_cases_list,
-        case_db_map=case_db_map,
-        selected_shuttles=picked_shuttles,
-        selected_wafers=selected_wids,
-        history_wafers=hist_wids_for_both,
-        template_mode=tpl_mode,
-        upd_date_str=picked_upd_date.strftime("%Y/%m/%d"),
-        custom_owner=hist_owner_for_both,
-    )
+    c_opt1, c_opt2 = st.columns(2)
+    with c_opt1:
+        picked_upd_date = st.date_input("📅 簡報更新日", value=today_d, key="cc_wafer_ppt_upd_dt")
+    with c_opt2:
+        st.text_input(
+            "👤 整合 Owner（固定為 漢鼎）",
+            value=FIXED_INTEGRATION_OWNER,
+            disabled=True,
+            key="cc_wafer_ppt_fixed_owner_disp",
+        )
 
     dl_dt_str = picked_upd_date.strftime("%Y%m%d")
     sh_tag = re.sub(r"[^A-Za-z0-9_-]", "", picked_shuttles[0]) if len(picked_shuttles) == 1 else f"{len(picked_shuttles)}Shuttles"
-    st.download_button(
-        label=f"⬇️ 下載 {file_prefix} ({len(picked_shuttles)} 個團隊 / 共 {len(selected_wids)} 片 Wafer .pptx)",
-        data=pptx_out_bytes,
-        file_name=f"{file_prefix}_{sh_tag}_{dl_dt_str}.pptx",
-        mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        type="primary",
-        use_container_width=True,
-        key="cc_wafer_ppt_final_dl_btn",
+    req_sig_ov = (
+        "overview",
+        id(df_r_dlg),
+        id(df_l_dlg),
+        id(df_c_dlg),
+        tuple(picked_shuttles),
+        tuple(selected_wids),
+        picked_upd_date.strftime("%Y/%m/%d"),
     )
+    cached_ppt_ov = st.session_state.get("_wafer_ppt_built_cache")
+    is_ready_ov = bool(cached_ppt_ov and cached_ppt_ov.get("sig") == req_sig_ov)
+
+    gen_btn_lbl_ov = (
+        f"🔄 重新產生 {file_prefix} ({len(picked_shuttles)} 個團隊 / 共 {len(selected_wids)} 片)"
+        if is_ready_ov
+        else f"⚡ 開始產生 {file_prefix} ({len(picked_shuttles)} 個團隊 / 共 {len(selected_wids)} 片 Wafer)"
+    )
+    if st.button(
+        gen_btn_lbl_ov,
+        type=("secondary" if is_ready_ov else "primary"),
+        use_container_width=True,
+        key="cc_trigger_build_ov_ppt_btn",
+    ):
+        with st.spinner(f"⚡ 正在平行下載檢驗照片並組裝 {len(picked_shuttles)} 個團隊 ({len(selected_wids)} 片 Wafer) 簡報..."):
+            built_b_ov = generate_wafer_integration_or_history_pptx_bytes(
+                df_r_dlg,
+                df_logs=df_l_dlg,
+                df_case_db=df_c_dlg,
+                ooc_cases_list=ooc_cases_list,
+                defect_cases_list=defect_cases_list,
+                case_db_map=case_db_map,
+                selected_shuttles=picked_shuttles,
+                selected_wafers=selected_wids,
+                template_mode="overview",
+                upd_date_str=picked_upd_date.strftime("%Y/%m/%d"),
+            )
+            st.session_state["_wafer_ppt_built_cache"] = {
+                "sig": req_sig_ov,
+                "bytes": built_b_ov,
+                "file_name": f"{file_prefix}_{sh_tag}_{dl_dt_str}.pptx",
+                "dl_label": f"⬇️ 下載 {file_prefix} ({len(picked_shuttles)} 個團隊 / 共 {len(selected_wids)} 片 Wafer .pptx)",
+            }
+            cached_ppt_ov = st.session_state["_wafer_ppt_built_cache"]
+            is_ready_ov = True
+
+    if is_ready_ov and cached_ppt_ov:
+        st.success("✅ 簡報已組裝完成！請點擊下方按鈕下載檔案：")
+        st.download_button(
+            label=cached_ppt_ov["dl_label"],
+            data=cached_ppt_ov["bytes"],
+            file_name=cached_ppt_ov["file_name"],
+            mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            type="primary",
+            use_container_width=True,
+            key="cc_wafer_ppt_final_dl_btn",
+        )
 
 def _clean_md_html(raw_html):
     """移除 HTML 多行字串每行前導空白，徹底杜絕 Markdown CommonMark 因縮排 >= 4 空白誤判為程式碼區塊"""
