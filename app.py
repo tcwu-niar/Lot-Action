@@ -13810,15 +13810,16 @@ def _render_spc_and_map_thumbnail_png(
     target_val=None,
     ucl_val=None,
     lcl_val=None,
+    show_map=True,
 ):
-    """繪製單站『SPC 管制圖 + 5 點熱力 Wafer Map』高解析縮圖 PNG bytes，供嵌入製程整合進度總覽表格儲存格"""
+    """繪製單站『SPC 管制圖 (+ 選配 5 點熱力 Wafer Map)』高解析縮圖 PNG bytes，供嵌入簡報表格儲存格"""
     try:
         import numpy as np
         from PIL import Image as PILImage, ImageDraw
     except Exception:
         return None
 
-    valid_5 = bool(pts_5 and len(pts_5) == 5 and all(p is not None for p in pts_5))
+    valid_5 = bool(show_map and pts_5 and len(pts_5) == 5 and all(p is not None for p in pts_5))
     W = 540 if valid_5 else 340
     H = 176
     im = PILImage.new("RGB", (W, H), (255, 255, 255))
@@ -14611,6 +14612,8 @@ def _build_single_wafer_ppt_context(
     df_case_db=None,
     tool_dact_windows=None,
     df_route_all=None,
+    spc_specs_map=None,
+    spc_recs_map=None,
 ):
     """
     彙整單片 Wafer 之『工程履歷 | 證據、版本與結案追溯』上下文資料：
@@ -14636,6 +14639,7 @@ def _build_single_wafer_ppt_context(
     ucl_col = next((c for c in w_grp.columns if str(c).strip().lower() == "ucl"), None)
     lcl_col = next((c for c in w_grp.columns if str(c).strip().lower() == "lcl"), None)
     spc_r_col = next((c for c in w_grp.columns if str(c).strip().lower() in ("spc result", "spc_result")), None)
+    res_img_col_ctx = next((c for c in w_grp.columns if str(c).strip().lower() == "result"), None)
     dd_col = find_defect_desc_col(w_grp.columns)
     rw_col = find_rework_col(w_grp.columns)
     tech_col = find_tech_col(w_grp.columns)
@@ -14730,6 +14734,7 @@ def _build_single_wafer_ppt_context(
     def_cases_by_step = {}
     archived_recipe_by_step = {}
     prerework_only_issue_steps = set()
+    archived_imgs_by_step_ctx = {}
 
     for c_it in (wafer_cases or []):
         st_c = clean_step(c_it.get("step", ""))
@@ -14752,6 +14757,8 @@ def _build_single_wafer_ppt_context(
         if is_pre_issue:
             if st_c:
                 prerework_only_issue_steps.add(st_c)
+                for iu_ar in parse_result_image_urls(c_it.get("defect_img_url", "")):
+                    archived_imgs_by_step_ctx.setdefault(st_c, set()).add(iu_ar)
             if iss_rec_c:
                 if p_st_c and p_st_c not in archived_recipe_by_step:
                     archived_recipe_by_step[p_st_c] = iss_rec_c
@@ -14793,7 +14800,28 @@ def _build_single_wafer_ppt_context(
             after_proc_m = last_major_code
 
         desc_clean = re.sub(r"\s+", " ", str(r.get(desc_col, "")).strip())
+        cp_clean = re.sub(r"\s+", " ", str(r.get(cp_col, "")).strip())
         is_wc_flag = ("wafer check" in desc_clean.lower())
+        is_defect_or_check_flag = bool(
+            is_wc_flag
+            or ("check" in desc_clean.lower())
+            or ("defect" in desc_clean.lower())
+            or ("defect check" in cp_clean.lower())
+            or ("residue check" in cp_clean.lower())
+        )
+
+        raw_res_cell_ctx = str(r.get(res_img_col_ctx, "") if res_img_col_ctx else "").strip()
+        post_cos_here_ctx = rw_hist_ctx.get("post_rw_checkouts", {}).get(st_s, [])
+        if post_cos_here_ctx:
+            last_p_snap_ctx = post_cos_here_ctx[-1].get("stsnap") or {}
+            if last_p_snap_ctx.get("imgs"):
+                raw_res_cell_ctx = str(last_p_snap_ctx["imgs"]).strip()
+            elif last_p_snap_ctx.get("imgs_set") or (st_s in prerework_only_issue_steps and st_s not in def_cases_by_step):
+                raw_res_cell_ctx = ""
+            elif st_s in archived_imgs_by_step_ctx:
+                cur_u_ctx = parse_result_image_urls(raw_res_cell_ctx)
+                if cur_u_ctx and set(cur_u_ctx).issubset(archived_imgs_by_step_ctx[st_s]):
+                    raw_res_cell_ctx = ""
 
         rec_col_ctx = next((c for c in w_grp.columns if "recipe" in str(c).lower()), "Recipe")
         sr_meta = {
@@ -14804,12 +14832,13 @@ def _build_single_wafer_ppt_context(
             "raw_mod": raw_m,
             "is_me": is_me_flag,
             "is_wafer_check": is_wc_flag,
+            "is_defect_check": is_defect_or_check_flag,
             "section": _ppt_get_section_name(st_s, is_15_eff),
             "desc": desc_clean,
             "tool": canon_t or re.sub(r"\s+", " ", raw_t),
             "canon_tool": canon_t,
             "recipe": re.sub(r"\s+", " ", str(r.get(rec_col_ctx, "")).strip()),
-            "cp": re.sub(r"\s+", " ", str(r.get(cp_col, "")).strip()),
+            "cp": cp_clean,
             "owner": own_s,
             "fco_raw": fco_raw,
             "fco_u": fco_u,
@@ -14820,6 +14849,7 @@ def _build_single_wafer_ppt_context(
             "ucl": str(r.get(ucl_col, "") if ucl_col else "").strip(),
             "lcl": str(r.get(lcl_col, "") if lcl_col else "").strip(),
             "spc_result_raw": str(r.get(spc_r_col, "") if spc_r_col else "").strip(),
+            "result_raw": raw_res_cell_ctx,
             "defect_desc": str(r.get(dd_col, "") if dd_col else "").strip(),
             "rework_cnt": parse_rework_int(r.get(rw_col, "")) if rw_col else 0,
         }
@@ -14943,7 +14973,59 @@ def _build_single_wafer_ppt_context(
                     break
 
         owner_ln = _format_stage_owner_line(m_zh_me, sr["owner"], fallback_owner=lot_owner)
-        appr_ln = "[量測 Pass]" if pf_label == "Pass" else "[量測異常]"
+        # Wafer check / Defect check (或無數值 SPC 量測之檢驗站點) 核准欄顯示 [No defect] / [Defect detected]
+        is_check_station_row = bool(
+            sr.get("is_defect_check")
+            or def_hits
+            or (not is_spc_with_data and not ooc_hit and not _parse_first_float(sr.get("spc_data", "")))
+        )
+        if is_check_station_row and not (is_spc_with_data or ooc_hit):
+            appr_ln = "[No defect]" if pf_label == "Pass" else "[Defect detected]"
+        else:
+            appr_ln = "[量測 Pass]" if pf_label == "Pass" else "[量測異常]"
+
+        # 收集工程履歷第 6 欄縮圖：有量測 SPC 站點繪製純 SPC 趨勢圖 (不秀 Map)；Wafer check / Defect check 站點若有貼圖片則嵌入檢驗圖片
+        meas_thumbs = []
+        g_nm_m = str(sr.get("spc_group") or "").strip()
+        s_val_m = _parse_first_float(sr.get("spc_data", ""))
+        if g_nm_m and (s_val_m is not None or spc_recs_map):
+            m_key_m = (_find_matching_spc_group_key(spc_recs_map, g_nm_m) if spc_recs_map else None) or g_nm_m
+            g_series_m = (spc_recs_map or {}).get(m_key_m, [])
+            g_spec_m = (spc_specs_map or {}).get(m_key_m, {})
+            hit_rec_m = next((r for r in reversed(g_series_m) if str(r.get("wafer_id", "")).strip().upper() == wid_s.upper()), None)
+            avg_hit_m = s_val_m if s_val_m is not None else (hit_rec_m.get("avg") if hit_rec_m else None)
+            if avg_hit_m is not None:
+                tgt_m = g_spec_m.get("target") if g_spec_m.get("target") is not None else _parse_first_float(sr.get("target", ""))
+                ucl_m = g_spec_m.get("ucl") if g_spec_m.get("ucl") is not None else _parse_first_float(sr.get("ucl", ""))
+                lcl_m = g_spec_m.get("lcl") if g_spec_m.get("lcl") is not None else _parse_first_float(sr.get("lcl", ""))
+                th_spc_m = _render_spc_and_map_thumbnail_png(
+                    m_key_m,
+                    wid_s,
+                    g_series_m,
+                    pts_5=None,
+                    avg_val=avg_hit_m,
+                    target_val=tgt_m,
+                    ucl_val=ucl_m,
+                    lcl_val=lcl_m,
+                    show_map=False,
+                )
+                if th_spc_m is not None:
+                    meas_thumbs.append(th_spc_m)
+
+        cand_img_urls_m = []
+        for iu_m in parse_result_image_urls(sr.get("result_raw", "")):
+            if iu_m not in cand_img_urls_m:
+                cand_img_urls_m.append(iu_m)
+        for dh_it in def_hits:
+            for iu_d in parse_result_image_urls(dh_it.get("defect_img_url", "")):
+                if iu_d not in cand_img_urls_m:
+                    cand_img_urls_m.append(iu_d)
+        for iu_pick in cand_img_urls_m:
+            if len(meas_thumbs) >= 2:
+                break
+            prep_im_m = _prepare_normalized_ppt_image(iu_pick)
+            if prep_im_m is not None:
+                meas_thumbs.append(prep_im_m)
 
         if is_pre_next_sec_wc:
             gate_no, gate_sec_nm = boundary_wafer_check_steps[st_s]
@@ -14979,6 +15061,7 @@ def _build_single_wafer_ppt_context(
             "evd_is_muted": False,
             "owner_line": owner_ln,
             "appr_line": appr_ln,
+            "media_thumbs": meas_thumbs[:2],
         })
 
     # =====================================================================
@@ -15084,11 +15167,41 @@ def _build_single_wafer_ppt_context(
             "spc_group": str(c_it.get("spc_group", "")).strip(),
         })
 
+        issue_thumbs_c = []
+        is_archived_only_c = bool(c_it.get("archived") or c_it.get("is_prerework_issue") or is_pre_by_ft)
+        if is_archived_only_c:
+            if str(c_it.get("case_kind", "")).upper() == "OOC":
+                g_nm_ic = str(c_it.get("spc_group") or "").strip()
+                val_ic = _parse_first_float(c_it.get("spc_val", ""))
+                if g_nm_ic and val_ic is not None:
+                    mk_ic = (_find_matching_spc_group_key(spc_recs_map, g_nm_ic) if spc_recs_map else None) or g_nm_ic
+                    gs_ic = (spc_recs_map or {}).get(mk_ic, [])
+                    gsp_ic = (spc_specs_map or {}).get(mk_ic, {})
+                    th_ic = _render_spc_and_map_thumbnail_png(
+                        mk_ic,
+                        wid_s,
+                        gs_ic,
+                        pts_5=None,
+                        avg_val=val_ic,
+                        target_val=(gsp_ic.get("target") if gsp_ic.get("target") is not None else _parse_first_float(c_it.get("target_str", ""))),
+                        ucl_val=(gsp_ic.get("ucl") if gsp_ic.get("ucl") is not None else _parse_first_float(c_it.get("ucl_str", ""))),
+                        lcl_val=(gsp_ic.get("lcl") if gsp_ic.get("lcl") is not None else _parse_first_float(c_it.get("lcl_str", ""))),
+                        show_map=False,
+                    )
+                    if th_ic is not None:
+                        issue_thumbs_c.append(th_ic)
+            else:
+                for iu_ic in parse_result_image_urls(c_it.get("defect_img_url", ""))[:2]:
+                    pim_ic = _prepare_normalized_ppt_image(iu_ic)
+                    if pim_ic is not None:
+                        issue_thumbs_c.append(pim_ic)
+
         history_events.append({
             "kind": "ISSUE",
             "type_order": 2,
             "sort_ts": (sort_dt.timestamp() if sort_dt is not None else 0.0),
             "step_num": _ppt_step_to_int(c_it.get("step", "1")),
+            "media_thumbs": issue_thumbs_c[:2],
             "col_time": _fmt_hist_datetime_col(
                 sort_dt,
                 raw_fallback=raw_det_for_c,
@@ -16121,9 +16234,10 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
     """
     依最新指定『工程履歷 | 證據、版本與結案追溯』格式繪製投影片：
     1. History & Evidence 以上部分（主標題、副標題、4 個流程方塊）維持原表示方式與抓資料邏輯不變。
-    2. History & Evidence 表格（5 欄黑框格線：日期/時間、關聯 ID、事件/原值→新值、證據 ID/版本/原始資料連結、記錄/核准）：
-       僅列出：① 進入下一 Section 前 Wafer check、② 有 SPC Group 且有量測 Data、③ Issue 發生站點 (Defect/SPC OOC/EQP ALM)、④ Rework 回報；
-       數據與量測項目 & Criteria 上下分行，記錄欄標示 Stage Owner，單頁放不完自動分頁。
+    2. History & Evidence 表格（6 欄黑框格線：日期/時間、關聯 ID、事件/原值→新值、證據 ID/版本/原始資料連結、記錄/核准、SPC / 檢驗圖片）：
+       - 有量測之站點於第 6 欄自動嵌入純 SPC 管制圖（不含 Wafer Map）；
+       - Wafer check / Defect check 站點若有貼檢驗照片則自動嵌入圖片；
+       - Wafer check / Defect check 站點於『記錄 / 核准』欄標示 [No defect] 或 [Defect detected]，單頁放不完自動分頁。
     """
     NAVY = (21, 58, 85)
     TEAL = (0, 125, 131)
@@ -16141,15 +16255,19 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
     owner_show = custom_owner.strip() if str(custom_owner or "").strip() else "明道"
     events = ctx.get("history_events") or []
 
-    # 計算每筆紀錄預估列高以自動分頁（雙行量測/長連結每頁最多 6~7 列，確保不超出頁面底部 y=7.25"）
+    # 計算每筆紀錄預估列高以自動分頁（含 SPC 圖或檢驗照片之列自動加高至 0.80"，確保清晰不擠壓且不超出頁面底部 y=7.28"）
     AVAIL_TBL_H = 4.10
     ev_chunks = []
     cur_chunk = []
     cur_h_sum = 0.0
     for ev in events:
+        has_th = bool(ev.get("media_thumbs"))
         evd_total_len = len(str(ev.get("evd_line1", "")) + str(ev.get("evd_line2", "")) + str(ev.get("evd_text", "")))
         evt_total_len = len(str(ev.get("event_line1", "")) + str(ev.get("event_line2", "")))
-        est_rh = 0.66 if (evd_total_len > 56 or evt_total_len > 42) else 0.56
+        if has_th:
+            est_rh = 0.80
+        else:
+            est_rh = 0.64 if (evd_total_len > 52 or evt_total_len > 38) else 0.54
         if cur_chunk and (len(cur_chunk) >= 7 or (cur_h_sum + est_rh > AVAIL_TBL_H)):
             ev_chunks.append(cur_chunk)
             cur_chunk = [ev]
@@ -16242,22 +16360,30 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
         r_sec1.text = "History & Evidence"
         _ppt_set_run_font(r_sec1, font_size=15.0, bold=True, color=NAVY)
 
-        col_ws_1 = [1.50, 2.05, 2.75, 4.02, 2.05]  # 總寬 12.37 吋，對齊上方金色分隔線 (0.48 ~ 12.85)
+        col_ws_1 = [1.32, 1.78, 2.25, 3.05, 1.55, 2.42]  # 總寬 12.37 吋，對齊上方金色分隔線 (0.48 ~ 12.85)
+        col5_media_left_in = 0.48 + sum(col_ws_1[:5])
         n_ev = max(1, len(ev_chunk))
         hdr_h_1 = 0.40
-        if n_ev <= 3:
-            row_h_1 = 0.72
+
+        if not ev_chunk:
+            row_heights_1 = [0.72]
             f_cell = 9.5
-        elif n_ev <= 5:
-            row_h_1 = 0.62
-            f_cell = 9.2
         else:
-            row_h_1 = min(0.58, max(0.50, AVAIL_TBL_H / float(n_ev)))
-            f_cell = 8.9
+            if n_ev <= 3:
+                base_rh, media_rh, f_cell = 0.66, 0.88, 9.3
+            elif n_ev <= 5:
+                base_rh, media_rh, f_cell = 0.56, 0.80, 9.0
+            else:
+                base_rh, media_rh, f_cell = 0.50, 0.74, 8.7
+            row_heights_1 = [(media_rh if ev.get("media_thumbs") else base_rh) for ev in ev_chunk]
+            if sum(row_heights_1) > AVAIL_TBL_H + 0.04:
+                sc_h1 = AVAIL_TBL_H / float(sum(row_heights_1))
+                row_heights_1 = [rh * sc_h1 for rh in row_heights_1]
+
         tbl1_y = 2.78
 
         t_sh1 = slide.shapes.add_table(
-            1 + n_ev, 5, Inches(0.48), Inches(tbl1_y), Inches(sum(col_ws_1)), Inches(hdr_h_1 + n_ev * row_h_1)
+            1 + n_ev, 6, Inches(0.48), Inches(tbl1_y), Inches(sum(col_ws_1)), Inches(hdr_h_1 + sum(row_heights_1))
         )
         tbl1 = t_sh1.table
         t_pr1 = tbl1._tbl.tblPr
@@ -16269,23 +16395,31 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
             tbl1.columns[ci].width = Inches(cw)
         tbl1.rows[0].height = Inches(hdr_h_1)
 
-        hdr_txts_1 = ["日期 / 時間", "關聯 ID", "事件 / 原值 → 新值", "證據 ID / 版本 / 原始資料連結", "記錄 / 核准"]
+        hdr_txts_1 = ["日期 / 時間", "關聯 ID", "事件 / 原值 → 新值", "證據 ID / 版本 / 原始資料連結", "記錄 / 核准", "SPC / 檢驗圖片"]
         for ci, h_txt in enumerate(hdr_txts_1):
             hc = tbl1.cell(0, ci)
             hc.fill.solid()
             hc.fill.fore_color.rgb = RGBColor(*NAVY)
             _ppt_set_cell_border(hc, border_color="000000", border_width="9525")
-            _ppt_set_cell_text(hc, h_txt, font_size=10.3, bold=True, color=(255, 255, 255), align=PP_ALIGN.LEFT)
-            hc.margin_left = Inches(0.08)
+            _ppt_set_cell_text(
+                hc,
+                h_txt,
+                font_size=10.0,
+                bold=True,
+                color=(255, 255, 255),
+                align=(PP_ALIGN.CENTER if ci == 5 else PP_ALIGN.LEFT),
+            )
+            if ci != 5:
+                hc.margin_left = Inches(0.07)
 
         if not ev_chunk:
-            tbl1.rows[1].height = Inches(row_h_1)
-            for ci in range(5):
+            tbl1.rows[1].height = Inches(row_heights_1[0])
+            for ci in range(6):
                 ec1 = tbl1.cell(1, ci)
                 ec1.fill.solid()
                 ec1.fill.fore_color.rgb = RGBColor(255, 255, 255)
                 _ppt_set_cell_border(ec1, border_color="000000", border_width="9525")
-            tbl1.cell(1, 0).merge(tbl1.cell(1, 4))
+            tbl1.cell(1, 0).merge(tbl1.cell(1, 5))
             _ppt_set_cell_text(
                 tbl1.cell(1, 0),
                 "此晶圓目前尚無過關 Wafer Check、SPC 量測數據、Issue 或 Rework 紀錄",
@@ -16295,10 +16429,14 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                 align=PP_ALIGN.CENTER,
             )
         else:
+            pending_hist_thumbs = []
+            running_y_1 = tbl1_y + hdr_h_1
+
             for r_idx, ev in enumerate(ev_chunk, start=1):
-                tbl1.rows[r_idx].height = Inches(row_h_1)
+                this_rh_1 = row_heights_1[r_idx - 1]
+                tbl1.rows[r_idx].height = Inches(this_rh_1)
                 row_bg = (255, 255, 255) if (r_idx % 2 == 1) else ZEBRA_BG
-                for ci in range(5):
+                for ci in range(6):
                     dc_b = tbl1.cell(r_idx, ci)
                     dc_b.fill.solid()
                     dc_b.fill.fore_color.rgb = RGBColor(*row_bg)
@@ -16308,9 +16446,9 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
 
                 # Col 0: 日期 / 時間
                 _ppt_set_cell_text(tbl1.cell(r_idx, 0), ev["col_time"], font_size=f_cell, bold=True, color=NAVY, align=PP_ALIGN.LEFT)
-                tbl1.cell(r_idx, 0).margin_left = Inches(0.08)
+                tbl1.cell(r_idx, 0).margin_left = Inches(0.07)
 
-                # Col 1: 關聯 ID（Gate N + Step | Section 雙行 / Step__ Measurement / ISS & ACT / DACT-XX-01 / Step__ Rework）
+                # Col 1: 關聯 ID
                 if ev.get("id_mode") == "two_line":
                     _set_two_line_styled_cell(
                         tbl1.cell(r_idx, 1),
@@ -16340,9 +16478,9 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                         color=id_col_rgb,
                         align=PP_ALIGN.LEFT,
                     )
-                    tbl1.cell(r_idx, 1).margin_left = Inches(0.08)
+                    tbl1.cell(r_idx, 1).margin_left = Inches(0.07)
 
-                # Col 2: 事件 / 原值 → 新值（Issue / DACT 支援雙行：第 1 行『模組 | 發生日 --> 結案日』，第 2 行『簡述事件說明』）
+                # Col 2: 事件 / 原值 → 新值
                 if ev.get("is_fail_event"):
                     ev_col_rgb = RED_ACC if ev_kind != "REWORK" else ORANGE_RW
                 elif ev_kind == "REWORK":
@@ -16359,7 +16497,7 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                         line2_txt=ev.get("event_line2", ""),
                         line2_rgb=SLATE_SUB,
                         line2_bold=False,
-                        font_size=max(8.8, f_cell - 0.1),
+                        font_size=max(8.6, f_cell - 0.1),
                     )
                 else:
                     _ppt_set_cell_text(
@@ -16370,9 +16508,9 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                         color=ev_col_rgb,
                         align=PP_ALIGN.LEFT,
                     )
-                    tbl1.cell(r_idx, 2).margin_left = Inches(0.08)
+                    tbl1.cell(r_idx, 2).margin_left = Inches(0.07)
 
-                # Col 3: 證據 ID / 版本 / 原始資料連結（支援雙行：第 1 行數據或 EVD ID、第 2 行量測項目&Criteria 或連結）
+                # Col 3: 證據 ID / 版本 / 原始資料連結
                 if ev.get("evd_mode") == "two_line":
                     if ev_kind == "ISSUE":
                         l1_rgb = NAVY
@@ -16394,7 +16532,7 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                         line2_txt=ev.get("evd_line2", ""),
                         line2_rgb=l2_rgb,
                         line2_bold=False,
-                        font_size=max(8.8, f_cell - 0.1),
+                        font_size=max(8.6, f_cell - 0.1),
                         hyperlink_line2=ev.get("evd_url", ""),
                     )
                 elif ev.get("evd_mode") == "prefix_link":
@@ -16405,7 +16543,7 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                         prefix_rgb=NAVY,
                         main_rgb=(LINK_BLUE if ev.get("evd_url") else DARK),
                         prefix_bold=True,
-                        font_size=max(8.7, f_cell - 0.2),
+                        font_size=max(8.5, f_cell - 0.2),
                         hyperlink_url=ev.get("evd_url", ""),
                     )
                 else:
@@ -16417,11 +16555,11 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                         prefix_rgb=NAVY,
                         main_rgb=evd_fg,
                         prefix_bold=False,
-                        font_size=max(8.7, f_cell - 0.2),
+                        font_size=max(8.5, f_cell - 0.2),
                         hyperlink_url="",
                     )
 
-                # Col 4: 記錄 / 核准（統一標示該站點 Stage Owner）
+                # Col 4: 記錄 / 核准
                 appr_rgb = (
                     RED_ACC
                     if (ev.get("is_fail_event") and ev_kind != "REWORK")
@@ -16435,7 +16573,35 @@ def _draw_wafer_engineering_history_slides(prs, ctx, upd_date_str, custom_owner=
                     line2_txt=ev["appr_line"],
                     line2_rgb=appr_rgb,
                     line2_bold=False,
-                    font_size=max(8.7, f_cell - 0.2),
+                    font_size=max(8.5, f_cell - 0.2),
+                )
+
+                # Col 5: SPC / 檢驗圖片（有量測秀純 SPC 管制圖、Wafer check/Defect check 有貼圖則嵌入照片；無則顯示 —）
+                ev_thumbs = ev.get("media_thumbs") or []
+                if ev_thumbs:
+                    _ppt_set_cell_text(tbl1.cell(r_idx, 5), "", font_size=8.0, align=PP_ALIGN.CENTER)
+                    pending_hist_thumbs.append((running_y_1, this_rh_1, ev_thumbs))
+                else:
+                    _ppt_set_cell_text(
+                        tbl1.cell(r_idx, 5),
+                        "—",
+                        font_size=8.5,
+                        bold=False,
+                        color=GRAY_HINT,
+                        align=PP_ALIGN.CENTER,
+                    )
+
+                running_y_1 += this_rh_1
+
+            for row_t_y1, row_h_v1, th_list1 in pending_hist_thumbs:
+                _embed_thumbs_in_cell_bbox(
+                    slide,
+                    col5_media_left_in,
+                    row_t_y1,
+                    col_ws_1[5],
+                    row_h_v1,
+                    th_list1,
+                    has_top_text=False,
                 )
 
 def _classify_wafer_state_cat_fast(grp_df, fco_col):
@@ -16626,6 +16792,9 @@ def generate_wafer_integration_or_history_pptx_bytes(
             ),
         )
 
+        df_spc_hist, _ = fetch_route_data_via_csv("SPC Viewer")
+        spc_specs_hist, spc_recs_hist = build_spc_group_specs_and_records(df_route, df_spc_hist)
+
         hist_owner_eff = custom_owner.strip() if str(custom_owner or "").strip() else "明道"
         for target_w in hist_targets:
             tu = str(target_w).strip().upper()
@@ -16642,6 +16811,8 @@ def generate_wafer_integration_or_history_pptx_bytes(
                 df_case_db=df_case_db,
                 tool_dact_windows=tool_dact_windows,
                 df_route_all=df_route,
+                spc_specs_map=spc_specs_hist,
+                spc_recs_map=spc_recs_hist,
             )
             before_cnt = len(prs.slides)
             _draw_wafer_engineering_history_slides(prs, ctx_h, upd_date_str, custom_owner=hist_owner_eff)
@@ -16788,6 +16959,8 @@ def generate_wafer_integration_or_history_pptx_bytes(
                         df_case_db=df_case_db,
                         tool_dact_windows=tool_dact_windows,
                         df_route_all=df_route,
+                        spc_specs_map=spc_specs_ov,
+                        spc_recs_map=spc_recs_ov,
                     )
                     before_h_cnt = len(prs.slides)
                     _draw_wafer_engineering_history_slides(prs, ctx_h, upd_date_str, custom_owner=hist_owner_eff)
