@@ -6930,7 +6930,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
 
             if shipped_this_week:
                 sub_steps_sh = [clean_step(x) for x in w_grp[step_col] if "." in clean_step(x)]
-                is_15_eff_sh = is_15 and (len(sub_steps_sh) == 0)
+                has_sub_sh = len(sub_steps_sh) > 0
+                is_15_eff_sh = is_15 and (not has_sub_sh)
                 this_week_shipped_list.append({
                     "shuttle": shuttle,
                     "wid": wid_s,
@@ -6940,6 +6941,43 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                     "delta": max(0, denom - prev_num),
                     "x_prev": _ppt_step_to_x_pos("1" if is_new_ko else prev_step_str, is_15_eff_sh),
                     "ship_mmdd": f"{actual_ship_dt.month}/{actual_ship_dt.day}" if actual_ship_dt else "",
+                })
+                last_step_sh_clean = clean_step(last_row.get(step_col, "")) or str(denom)
+                last_num_sh = _ppt_step_to_int(last_step_sh_clean)
+                if has_sub_sh:
+                    sub_main_s0 = sub_steps_sh[0].split(".")[0]
+                    sub_tot_sh = len(sub_steps_sh)
+                    step_disp_sh = f"{last_num_sh}/92 ({sub_tot_sh}/{sub_tot_sh})" if _ppt_step_to_int(sub_main_s0) <= last_num_sh else f"{last_num_sh}/92"
+                else:
+                    step_disp_sh = f"{denom}/{denom}"
+                ship_status_lbl = f"Shipped (已出貨 {actual_ship_dt.month}/{actual_ship_dt.day})" if actual_ship_dt else "Shipped (已出貨)"
+                team_map_per_shuttle[shuttle][team]["wafers"].append({
+                    "wid": wid_s,
+                    "shuttle": shuttle,
+                    "tech": tech_disp_label,
+                    "kickoff_date": kickoff_date_str,
+                    "est_ship_date": est_ship_str,
+                    "step_disp": step_disp_sh,
+                    "curr_step": str(denom),
+                    "curr_num": denom + 1,
+                    "prev_step": prev_step_str,
+                    "prev_num": prev_num,
+                    "delta": max(0, denom - prev_num),
+                    "is_new_ko": is_new_ko,
+                    "status_disp": ship_status_lbl,
+                    "dot_rgb": (13, 110, 253),
+                    "pct": 100,
+                    "is_due_soon": False,
+                    "is_overdue": False,
+                    "delay_days": 0,
+                    "is_hold": False,
+                    "is_scrap": False,
+                    "is_shipped_this_week": True,
+                    "is_15": is_15_eff_sh,
+                    "section": "Shipped",
+                    "x_curr": 100.0,
+                    "x_prev": _ppt_step_to_x_pos("1" if is_new_ko else prev_step_str, is_15_eff_sh),
+                    "upcoming_flags": [],
                 })
             continue
 
@@ -7294,12 +7332,13 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
 
                 for w_rec in tb["wafers"]:
                     rr = curr_r
-                    is_due = w_rec.get("is_due_soon", False)
-                    is_ovd = w_rec.get("is_overdue", False)
+                    is_tw_ship_row = w_rec.get("is_shipped_this_week", False)
+                    is_due = False if is_tw_ship_row else w_rec.get("is_due_soon", False)
+                    is_ovd = False if is_tw_ship_row else w_rec.get("is_overdue", False)
                     is_hld = w_rec.get("is_hold", False)
                     row_bg = (255, 243, 205) if (is_due or is_ovd) else (255, 255, 255)
-                    row_txt_col = (204, 0, 0) if is_ovd else (33, 37, 41)
-                    is_row_bold = bool(is_due or is_ovd)
+                    row_txt_col = (13, 110, 253) if is_tw_ship_row else ((204, 0, 0) if is_ovd else (33, 37, 41))
+                    is_row_bold = bool(is_tw_ship_row or is_due or is_ovd)
 
                     for cc in range(n_cols):
                         c_cell = table.cell(rr, cc)
@@ -7326,8 +7365,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                         table.cell(rr, 10),
                         f"{w_rec['pct']}%",
                         font_size=8.0,
-                        bold=False,
-                        color=(33, 37, 41),
+                        bold=is_tw_ship_row,
+                        color=((13, 110, 253) if is_tw_ship_row else (33, 37, 41)),
                         align=PP_ALIGN.RIGHT,
                     )
                     progress_bars_to_draw.append((rr, w_rec["pct"]))
@@ -9234,7 +9273,7 @@ def show_weekly_report_dialog():
 
     wafer_scope = st.radio(
         "第 1 頁表格顯示範圍",
-        ["列出所有在製中 (WIP) Wafers (與 Overview 一致)", "僅列各組龍頭 Wafer"],
+        ["列出所有在製中 & 本週出貨 Wafers (與 Overview 一致)", "僅列各組龍頭 Wafer"],
         index=0,
     )
     only_lead = wafer_scope.startswith("僅列")
@@ -22598,6 +22637,8 @@ with all_tabs[4]:
                     '.overview-table td.due-soon-cell { background-color: #fff3cd !important; font-weight: bold !important; }'
                     '.overview-table td.overdue-cell { background-color: #fff3cd !important; color: #cc0000 !important; font-weight: bold !important; }'
                     '.overview-table td.overdue-cell span:not(.status-dot) { color: #cc0000 !important; }'
+                    '.overview-table td.shipped-week-cell { color: #0d6efd !important; font-weight: bold !important; }'
+                    '.overview-table td.shipped-week-cell span:not(.status-dot) { color: #0d6efd !important; }'
                     '.prog-wrapper { display: flex; align-items: center; width: 100%; min-width: 180px; }'
                     '.prog-container { background-color: #e9ecef; border-radius: 4px; flex-grow: 1; height: 16px; overflow: hidden; }'
                     '.prog-bar { background-color: #28a745; height: 100%; border-radius: 4px; transition: width 0.4s ease; }'
@@ -22714,6 +22755,21 @@ with all_tabs[4]:
                     if is_banked:
                         continue
                     is_shipped = (wip_idx == total_steps and not has_scrap)
+                    if is_shipped:
+                        is_due_soon = False
+                        is_overdue = False
+
+                    is_shipped_this_week_ov = False
+                    ship_mmdd_ov = ""
+                    if is_shipped and actual_ship_date_str:
+                        try:
+                            sh_d_ov = pd.to_datetime(actual_ship_date_str).date()
+                            ship_mmdd_ov = f"{sh_d_ov.month}/{sh_d_ov.day}"
+                            ov_iy, ov_iw, _ = today_tw.isocalendar()
+                            sh_iy, sh_iw, _ = sh_d_ov.isocalendar()
+                            is_shipped_this_week_ov = (ov_iy == sh_iy) and (ov_iw == sh_iw)
+                        except Exception:
+                            is_shipped_this_week_ov = False
 
                     if wip_idx < total_steps:
                         active_row = rows_rec[wip_idx]
@@ -22727,7 +22783,8 @@ with all_tabs[4]:
                             status_html = f'<span class="status-dot" style="background-color: #198754;"></span> INPR: {active_row.get(desc_col, "")}'
                     else:
                         raw_step = clean_step(rows_rec[-1].get(step_col, ""))
-                        status_html = '<span class="status-dot" style="background-color: #0d6efd;"></span> Shipped (已出貨)'
+                        ship_lbl_ov = f"Shipped (已出貨 {ship_mmdd_ov})" if ship_mmdd_ov else "Shipped (已出貨)"
+                        status_html = f'<span class="status-dot" style="background-color: #0d6efd;"></span> {ship_lbl_ov}'
 
                     wip_step_no = str(wip_idx + 1) if raw_step in ["", "nan", "NaN", "None"] else raw_step
                     cleaned_steps_all = [clean_step(r.get(step_col, "")) for r in rows_rec]
@@ -22774,7 +22831,12 @@ with all_tabs[4]:
                         "step": step_display,
                         "status": status_html,
                         "is_shipped": is_shipped,
-                        "prog_display": prog_display,
+                        "is_shipped_this_week": is_shipped_this_week_ov,
+                        "prog_display": (
+                            prog_display.replace('class="prog-text">', 'class="prog-text" style="color: #0d6efd; font-weight: bold;">')
+                            if is_shipped_this_week_ov
+                            else prog_display
+                        ),
                     }
 
                     if shuttle not in valid_shuttles:
@@ -22823,25 +22885,31 @@ with all_tabs[4]:
 
                 has_inpr_wafers = False
                 for shuttle, s_data in valid_shuttles.items():
-                    shuttle_inpr_count = sum(1 for t in s_data["teams"] for w in t["wafers"] if not w["is_shipped"])
-                    if shuttle_inpr_count == 0:
+                    shuttle_show_count = sum(
+                        1 for t in s_data["teams"] for w in t["wafers"]
+                        if (not w["is_shipped"]) or w.get("is_shipped_this_week")
+                    )
+                    if shuttle_show_count == 0:
                         continue
                     has_inpr_wafers = True
 
                     is_first_in_shuttle = True
                     for t_data in s_data["teams"]:
-                        inpr_wafers = [w for w in t_data["wafers"] if not w["is_shipped"]]
-                        team_rowspan = len(inpr_wafers)
+                        shown_wafers = [
+                            w for w in t_data["wafers"]
+                            if (not w["is_shipped"]) or w.get("is_shipped_this_week")
+                        ]
+                        team_rowspan = len(shown_wafers)
                         if team_rowspan == 0:
                             continue
 
                         is_first_in_team = True
                         shipped_count = sum(1 for w in t_data["wafers"] if w["is_shipped"])
 
-                        for w_data in inpr_wafers:
+                        for w_data in shown_wafers:
                             html_table += "<tr>"
                             if is_first_in_shuttle:
-                                html_table += f'<td class="merged-cell" rowspan="{shuttle_inpr_count}">{html_lib.escape(str(shuttle))}</td><td class="owner-team-cell" rowspan="{shuttle_inpr_count}">{html_lib.escape(str(s_data["owner"]))}</td>'
+                                html_table += f'<td class="merged-cell" rowspan="{shuttle_show_count}">{html_lib.escape(str(shuttle))}</td><td class="owner-team-cell" rowspan="{shuttle_show_count}">{html_lib.escape(str(s_data["owner"]))}</td>'
                                 is_first_in_shuttle = False
 
                             if is_first_in_team:
@@ -22851,7 +22919,14 @@ with all_tabs[4]:
                             tech_disp = html_lib.escape(w_data.get("tech", ""))
                             ko_disp = html_lib.escape(w_data["kickoff_date"])
                             est_disp = html_lib.escape(w_data["est_ship_date"])
-                            due_cls = ' class="overdue-cell"' if w_data.get("is_overdue") else (' class="due-soon-cell"' if w_data.get("is_due_soon") else "")
+                            if w_data.get("is_shipped_this_week"):
+                                due_cls = ' class="shipped-week-cell"'
+                            elif w_data.get("is_overdue"):
+                                due_cls = ' class="overdue-cell"'
+                            elif w_data.get("is_due_soon"):
+                                due_cls = ' class="due-soon-cell"'
+                            else:
+                                due_cls = ""
                             html_table += (
                                 f"<td{due_cls} style='white-space: nowrap;'>{html_lib.escape(w_data['id'])}</td>"
                                 f"<td{due_cls} style='white-space: nowrap;'>{tech_disp}</td>"
