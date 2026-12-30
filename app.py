@@ -6920,6 +6920,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                 "ko_date": kickoff_date_str,
                 "ko_sort": kickoff_date_str if kickoff_date_str else "9999-99-99",
                 "ship_date": actual_ship_date_str,
+                "ship_sort": actual_ship_date_str if actual_ship_date_str else "9999-99-99",
+                "ship_ts": actual_ship_dt.timestamp() if actual_ship_dt is not None else float("inf"),
                 "elapsed_days": elapsed_days_ppt,
                 "this_week": shipped_this_week,
                 "lot_sort": l_sort_sh,
@@ -8483,7 +8485,16 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     r_sh_ct.text = "📈 Shipped Wafers 經過時間"
     _ppt_set_run_font(r_sh_ct, font_size=10.5, bold=True, color=(33, 37, 41))
 
-    sh_chart_pts = [x for x in ppt_sorted_shipped if x.get("elapsed_days") is not None]
+    sh_chart_pts = sorted(
+        [x for x in ppt_sorted_shipped if x.get("elapsed_days") is not None],
+        key=lambda x: (
+            x.get("ship_sort", "9999-99-99"),
+            x.get("ship_ts", float("inf")),
+            x["lot_sort"],
+            x["wafer_seq"],
+            x["wid"],
+        ),
+    )
     if sh_chart_pts:
         avg_el_days = round(sum(x["elapsed_days"] for x in sh_chart_pts) / float(len(sh_chart_pts)), 1)
 
@@ -9329,6 +9340,11 @@ def render_shipped_wafers_fragment(all_shipped_data):
                 return int(m_n.group(1)) if m_n else 999999
 
             df_raw_sh["_KO_Sort"] = df_raw_sh["下線日期"].map(_ko_date_sort_key)
+            df_raw_sh["_Ship_Sort"] = df_raw_sh["出貨日"].map(_ko_date_sort_key)
+            if "_Ship_TS" in df_raw_sh.columns:
+                df_raw_sh["_Ship_TS_Num"] = pd.to_numeric(df_raw_sh["_Ship_TS"], errors="coerce").fillna(float("inf"))
+            else:
+                df_raw_sh["_Ship_TS_Num"] = float("inf")
             df_raw_sh["_Lot_Num_Key"] = df_raw_sh.apply(_lot_num_sort_key, axis=1)
             df_raw_sh["_Wafer_Seq_Key"] = df_raw_sh["ID (Wafer)"].map(_wafer_seq_sort_key)
 
@@ -9338,10 +9354,16 @@ def render_shipped_wafers_fragment(all_shipped_data):
                 na_position="last",
             ).reset_index(drop=True)
 
+            df_chart_sorted_sh = df_raw_sh.sort_values(
+                by=["_Ship_Sort", "_Ship_TS_Num", "_Lot_Num_Key", "_Wafer_Seq_Key", "ID (Wafer)"],
+                ascending=[True, True, True, True, True],
+                na_position="last",
+            ).reset_index(drop=True)
+
             drop_internal_cols = [
                 c for c in [
-                    "_Shuttle_Key", "_Lot_Tag", "_Lot_Sort", "_Ship_TS",
-                    "_KO_Sort", "_Lot_Num_Key", "_Wafer_Seq_Key"
+                    "_Shuttle_Key", "_Lot_Tag", "_Lot_Sort", "_Ship_TS", "_Ship_TS_Num",
+                    "_KO_Sort", "_Ship_Sort", "_Lot_Num_Key", "_Wafer_Seq_Key"
                 ]
                 if c in df_sorted_sh.columns
             ]
@@ -9369,7 +9391,7 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
             styled_shipped = df_shipped.style.apply(_style_this_week_shipped, axis=1)
 
-            # 左右並排：左側維持緊湊剛好包覆 8 欄的表格寬度，右側放置帶有圓點的折線圖 (依下線時間 + Lot 數字順序排序)
+            # 左右並排：左側表格依下線日期排序，右側折線圖依出貨日由早到晚排序（最新出貨在最右邊）
             panel_h = min(max(len(df_shipped) * 35 + 42, 310), 480)
             sh_tbl_col, sh_chart_col = st.columns([4.75, 5.25], gap="medium")
 
@@ -9389,7 +9411,7 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
             with sh_chart_col:
                 chart_rows = []
-                for _, r_sh in df_sorted_sh.iterrows():
+                for _, r_sh in df_chart_sorted_sh.iterrows():
                     el_val = r_sh.get("經過時間")
                     if pd.notna(el_val):
                         chart_rows.append({
