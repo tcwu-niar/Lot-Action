@@ -7295,7 +7295,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                     is_due = w_rec.get("is_due_soon", False)
                     is_ovd = w_rec.get("is_overdue", False)
                     is_hld = w_rec.get("is_hold", False)
-                    row_bg = (255, 243, 205) if (is_due or is_ovd) else (255, 255, 255)
+                    row_bg = (255, 243, 205) if (is_due or is_ovd) else ((248, 215, 218) if is_hld else (255, 255, 255))
                     row_txt_col = (204, 0, 0) if is_ovd else (33, 37, 41)
                     is_row_bold = bool(is_due or is_ovd)
 
