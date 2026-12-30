@@ -3195,47 +3195,60 @@ def build_process_flow_svgs():
     sb10.append("</svg>")
     svg_bump_10 = "".join(sb10)
 
-    # 6B. Bump Process - TSV1.5 版本 (With T-Pad, Step 93~106: 4 站)
+    # 6B. Bump Process - TSV1.5 / TSV2.0 版本 (With T-Pad, Step 93~106: 4 站 — T形加高 Cu Stud 凸出於 OX 表面)
     xb4 = [175, 425, 675, 925]
-    sb15 = [f'<svg viewBox="0 0 1190 250" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
-    sb15.append(timeline_row(48, [
-        (xb4[0], txt(xb4[0], 20, "Ti/Cu seed layer", sz=14)),
-        (xb4[1], txt(xb4[1], 20, "JSR Patterning", sz=14)),
-        (xb4[2], txt(xb4[2], 20, "Cu Stud + Sn/Ag Bump", sz=14)),
-        (xb4[3], txt(xb4[3], 20, "JSR Remove", sz=14))
+    sb15 = [f'<svg viewBox="0 0 1190 262" style="width:100%; min-width:820px; height:auto; display:block;">{defs}']
+    sb15.append(timeline_row(46, [
+        (xb4[0], txt(xb4[0], 18, "Ti/Cu seed layer", sz=14)),
+        (xb4[1], txt(xb4[1], 18, "JSR Patterning", sz=14)),
+        (xb4[2], txt(xb4[2], 18, "Cu Stud + Sn/Ag Bump", sz=14)),
+        (xb4[3], txt(xb4[3], 18, "JSR Remove", sz=14))
     ], x1=65, x2=1120))
     for i, cx in enumerate(xb4):
         x0 = cx - 85.0
         ox_segs = [(x0, 38.0), (x0 + 68.0, 34.0), (x0 + 132.0, 38.0)]
         for sx, sw_ox in ox_segs:
-            sb15.append(rct(sx, 104, sw_ox, 22, C_OX))
-        core_svg, _, _, _, _ = filled_tsv_core(cx, 126, has_glass=True, has_tpad=True, show_via_label=True)
+            sb15.append(rct(sx, 114, sw_ox, 22, C_OX))
+        core_svg, _, _, _, _ = filled_tsv_core(cx, 136, has_glass=True, has_tpad=True, show_via_label=True)
         sb15.append(core_svg)
         for sx, sw_ox in ox_segs:
-            sb15.append(txt(sx + sw_ox / 2.0, 115, "OX", sz=8.5, col="#fff"))
+            sb15.append(txt(sx + sw_ox / 2.0, 125, "OX", sz=8.5, col="#fff"))
+        # 保形 Ti/Cu seed layer 覆蓋於 OX 頂面 (y=111.2~114.0) 與凹槽側壁/底部 (y=123.2~126.0)
         sb15.append(poly([
-            (x0, 101.2), (x0 + 40.8, 101.2), (x0 + 40.8, 113.2), (x0 + 65.2, 113.2),
-            (x0 + 65.2, 101.2), (x0 + 104.8, 101.2), (x0 + 104.8, 113.2), (x0 + 129.2, 113.2),
-            (x0 + 129.2, 101.2), (x0 + 170, 101.2),
-            (x0 + 170, 104.0), (x0 + 132.0, 104.0), (x0 + 132.0, 116.0), (x0 + 102.0, 116.0),
-            (x0 + 102.0, 104.0), (x0 + 68.0, 104.0), (x0 + 68.0, 116.0), (x0 + 38.0, 116.0),
-            (x0 + 38.0, 104.0), (x0, 104.0)
+            (x0, 111.2), (x0 + 40.8, 111.2), (x0 + 40.8, 123.2), (x0 + 65.2, 123.2),
+            (x0 + 65.2, 111.2), (x0 + 104.8, 111.2), (x0 + 104.8, 123.2), (x0 + 129.2, 123.2),
+            (x0 + 129.2, 111.2), (x0 + 170, 111.2),
+            (x0 + 170, 114.0), (x0 + 132.0, 114.0), (x0 + 132.0, 126.0), (x0 + 102.0, 126.0),
+            (x0 + 102.0, 114.0), (x0 + 68.0, 114.0), (x0 + 68.0, 126.0), (x0 + 38.0, 126.0),
+            (x0 + 38.0, 114.0), (x0, 114.0)
         ], C_SEED, sw=0.7))
+        # JSR 光阻開口寬於 OX 凹槽，讓 Cu Stud 與 SnAg Bump 成型於兩側 OX 肩部上方
+        jsr_b_segs = [
+            (x0, 30.0, True),
+            (x0 + 75.0, 20.0, False),
+            (x0 + 140.0, 30.0, True),
+        ]
+        bump_slots_b = [(x0 + 30.0, x0 + 38.0), (x0 + 95.0, x0 + 102.0)]
         if i in [1, 2]:
             j_col = C_BLUE_TXT if i == 1 else "#000"
-            for sx, sw_j in ox_segs:
-                sb15.append(rct(sx, 78, sw_j, 23.2, C_PR))
-                sb15.append(txt(sx + sw_j / 2.0, 89.6, "JSR", sz=8.5, col=j_col))
+            for sx, sw_j, show_j_lbl in jsr_b_segs:
+                sb15.append(rct(sx, 72.0, sw_j, 39.2, C_PR))
+                if show_j_lbl:
+                    sb15.append(txt(sx + sw_j / 2.0, 91.6, "JSR", sz=8.2, col=j_col))
         if i in [2, 3]:
-            for ox_l in [x0 + 38.0, x0 + 102.0]:
-                sb15.append(rct(ox_l + 2.8, 105.0, 24.4, 8.2, C_STUD))
-                sb15.append(txt(ox_l + 15.0, 109.1, "Cu", sz=7.8, col=C_BLUE_TXT))
+            for b_l, ox_l in bump_slots_b:
+                b_r = b_l + 45.0
+                c_l, c_r = ox_l + 2.8, ox_l + 27.2
+                # T 形加高 Cu Stud：填滿 OX 凹槽 (y=123.2) 並向上長高至 OX 表面上方 (y=102.0)，兩側延伸至 JSR 開口寬度
                 sb15.append(poly([
-                    (ox_l, 78.0), (ox_l + 30.0, 78.0), (ox_l + 30.0, 101.2),
-                    (ox_l + 27.2, 101.2), (ox_l + 27.2, 105.0),
-                    (ox_l + 2.8, 105.0), (ox_l + 2.8, 101.2), (ox_l, 101.2)
-                ], C_SN, sw=1.0))
-                sb15.append(txt(ox_l + 15.0, 91.0, "SnAg", sz=8.2, col=C_BLUE_TXT))
+                    (b_l, 102.0), (b_r, 102.0), (b_r, 111.2),
+                    (c_r, 111.2), (c_r, 123.2), (c_l, 123.2),
+                    (c_l, 111.2), (b_l, 111.2)
+                ], C_STUD, sw=1.0))
+                sb15.append(txt((b_l + b_r) / 2.0, 112.2, "Cu", sz=8.2, col=C_BLUE_TXT))
+                # 平底寬厚矩形 SnAg Bump 疊於 Cu Stud 平頂上方 (y=72.0~102.0)
+                sb15.append(rct(b_l, 72.0, 45.0, 30.0, C_SN, sw=1.0))
+                sb15.append(txt(b_l + 22.5, 87.0, "SnAg", sz=8.5, col=C_BLUE_TXT))
     sb15.append("</svg>")
     svg_bump_15 = "".join(sb15)
 
@@ -3268,46 +3281,55 @@ def build_process_flow_svgs():
     sd10.append("</svg>")
     svg_dicing_10 = "".join(sd10)
 
-    # 7B. Dicing Process - TSV1.5 版本 (With T-Pad, Step 107~116: 5 站)
-    sd15 = [f'<svg viewBox="0 0 1190 265" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
-    sd15.append(timeline_row(48, [
-        (xs5[0], txt(xs5[0], 20, "Cu/Ti seed layer Etch", sz=14)),
-        (xs5[1], txt(xs5[1], 20, "Bump cover by PR", sz=14)),
-        (xs5[2], txt(xs5[2], 20, "Dicing tape lamination", sz=13.5)),
-        (xs5[3], txt(xs5[3], 20, "Laser Debond &amp; Wash", sz=13.5)),
-        (xs5[4], txt(xs5[4], 20, "Dicing &amp; Pick-up Chip-let", sz=13.5))
+    # 7B. Dicing Process - TSV1.5 / TSV2.0 版本 (With T-Pad, Step 107~116: 5 站 — 對齊 T 形加高 Cu Stud + PR 與 SnAg 平頂切齊)
+    sd15 = [f'<svg viewBox="0 0 1190 278" style="width:100%; min-width:860px; height:auto; display:block;">{defs}']
+    sd15.append(timeline_row(46, [
+        (xs5[0], txt(xs5[0], 18, "Cu/Ti seed layer Etch", sz=14)),
+        (xs5[1], txt(xs5[1], 18, "Bump cover by PR", sz=14)),
+        (xs5[2], txt(xs5[2], 18, "Dicing tape lamination", sz=13.5)),
+        (xs5[3], txt(xs5[3], 18, "Laser Debond &amp; Wash", sz=13.5)),
+        (xs5[4], txt(xs5[4], 18, "Dicing &amp; Pick-up Chip-let", sz=13.5))
     ]))
     for i, cx in enumerate(xs5):
         has_gls = (i < 3)
         x0 = cx - 85.0
         ox_segs = [(x0, 38.0), (x0 + 68.0, 34.0), (x0 + 132.0, 38.0)]
+        bump_slots_d = [(x0 + 30.0, x0 + 38.0), (x0 + 95.0, x0 + 102.0)]
+        # PR 保護層與 SnAg Bump 頂面 (y=82.0) 平齊填滿間隙，中央標示 PR
         if i in [1, 2, 3]:
-            sd15.append(rct(x0, 84, 170, 26, C_PR))
-            sd15.append(txt(cx, 96, "PR", sz=8.8, col=C_BLUE_TXT))
+            pr_tcol_d = C_BLUE_TXT if i == 1 else "#000"
+            sd15.append(rct(x0, 82.0, 170, 42.0, C_PR))
+            sd15.append(txt(x0 + 85.0, 102.5, "PR", sz=8.5, col=pr_tcol_d))
         if i in [2, 3]:
-            sd15.append(rct(x0, 64, 170, 20, C_TAPE))
-            sd15.append(txt(cx, 74, "Blue Tape", sz=9.5, col=C_BLUE_TXT))
+            sd15.append(rct(x0, 62.0, 170, 20.0, C_TAPE))
+            sd15.append(txt(cx, 72.0, "Blue Tape", sz=9.5, col=C_BLUE_TXT))
         for sx, sw_ox in ox_segs:
-            sd15.append(rct(sx, 110, sw_ox, 22, C_OX))
-        core_svg, _, _, _, _ = filled_tsv_core(cx, 132, has_glass=has_gls, has_tpad=True, show_via_label=True)
+            sd15.append(rct(sx, 124, sw_ox, 22, C_OX))
+        core_svg, _, _, _, _ = filled_tsv_core(cx, 146, has_glass=has_gls, has_tpad=True, show_via_label=True)
         sd15.append(core_svg)
         for sx, sw_ox in ox_segs:
-            sd15.append(txt(sx + sw_ox / 2.0, 121, "OX", sz=8.5, col="#fff"))
-        for ox_l in [x0 + 38.0, x0 + 102.0]:
+            sd15.append(txt(sx + sw_ox / 2.0, 135, "OX", sz=8.5, col="#fff"))
+        cu_sn_tcol_d = C_BLUE_TXT if i == 0 else "#000"
+        for b_l, ox_l in bump_slots_d:
+            b_r = b_l + 45.0
+            c_l, c_r = ox_l + 2.8, ox_l + 27.2
+            ox_r = ox_l + 30.0
+            # Seedlayer Etch 後僅保留在 T 形 Cu Stud 下方的保形 Ti/Cu seed layer
             sd15.append(poly([
-                (ox_l - 3.0, 107.5), (ox_l + 2.8, 107.5), (ox_l + 2.8, 119.2),
-                (ox_l + 27.2, 119.2), (ox_l + 27.2, 107.5), (ox_l + 33.0, 107.5),
-                (ox_l + 33.0, 110.0), (ox_l + 30.0, 110.0), (ox_l + 30.0, 122.0),
-                (ox_l, 122.0), (ox_l, 110.0), (ox_l - 3.0, 110.0)
+                (b_l, 121.2), (c_l, 121.2), (c_l, 133.2), (c_r, 133.2),
+                (c_r, 121.2), (b_r, 121.2), (b_r, 124.0), (ox_r, 124.0),
+                (ox_r, 136.0), (ox_l, 136.0), (ox_l, 124.0), (b_l, 124.0)
             ], C_SEED, sw=0.7))
-            sd15.append(rct(ox_l + 2.8, 111.0, 24.4, 8.2, C_STUD))
-            sd15.append(txt(ox_l + 15.0, 115.1, "Cu", sz=7.8, col=C_BLUE_TXT))
+            # T 形加高 Cu Stud 延伸至 OX 頂面上方 (y=112.0~133.2)
             sd15.append(poly([
-                (ox_l - 3.0, 88.0), (ox_l + 33.0, 88.0), (ox_l + 33.0, 107.5),
-                (ox_l + 27.2, 107.5), (ox_l + 27.2, 111.0),
-                (ox_l + 2.8, 111.0), (ox_l + 2.8, 107.5), (ox_l - 3.0, 107.5)
-            ], C_SN, sw=1.0))
-            sd15.append(txt(ox_l + 15.0, 98.5, "SnAg", sz=8.2, col=C_BLUE_TXT))
+                (b_l, 112.0), (b_r, 112.0), (b_r, 121.2),
+                (c_r, 121.2), (c_r, 133.2), (c_l, 133.2),
+                (c_l, 121.2), (b_l, 121.2)
+            ], C_STUD, sw=1.0))
+            sd15.append(txt((b_l + b_r) / 2.0, 122.2, "Cu", sz=8.2, col=cu_sn_tcol_d))
+            # 平底寬厚 SnAg Bump 疊於 Cu Stud 平頂上方 (y=82.0~112.0)
+            sd15.append(rct(b_l, 82.0, 45.0, 30.0, C_SN, sw=1.0))
+            sd15.append(txt(b_l + 22.5, 97.0, "SnAg", sz=8.5, col=cu_sn_tcol_d))
     sd15.append("</svg>")
     svg_dicing_15 = "".join(sd15)
 
