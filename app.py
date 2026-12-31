@@ -5059,6 +5059,64 @@ def mask_prerework_residual_on_display_route(display_route_in, wafer_id, df_logs
 
     return df_out
 
+def resolve_wafer_history_query(df_r, wafer_col_name, raw_query):
+    """
+    支援以『完整 Wafer ID (如 Lot4-11F0)』或『- 後方代碼 (如 11F0 / -11F0)』及部分後綴搜尋對應晶圓：
+    回傳 (matched_wids_list, match_mode)
+    """
+    q_s = str(raw_query or "").strip()
+    if not q_s or df_r is None or df_r.empty or not wafer_col_name or wafer_col_name not in df_r.columns:
+        return [], "none"
+
+    seen_u = {}
+    for raw_w in df_r[wafer_col_name].tolist():
+        ws = str(raw_w).strip()
+        if ws and ws.upper() not in ("NAN", "NONE"):
+            wu = ws.upper()
+            if wu not in seen_u:
+                seen_u[wu] = ws
+    all_wids = sorted(seen_u.values(), key=_wafer_lot_sort_tuple)
+    if not all_wids:
+        return [], "none"
+
+    q_ns = re.sub(r"\s+", "", q_s.upper())
+    q_tail = q_ns.lstrip("-")
+
+    # 1. 完整 Wafer ID 精準匹配（不分大小寫與空白）
+    exact_full = [w for w in all_wids if re.sub(r"\s+", "", w.upper()) == q_ns]
+    if exact_full:
+        return exact_full, "exact_full"
+
+    # 2. `-` 後面的代碼精準匹配（例如輸入 "11F0"、"11f0" 或 "-11F0" 對應 "Lot4-11F0"）
+    if q_tail:
+        exact_suffix = []
+        for w in all_wids:
+            w_ns = re.sub(r"\s+", "", w.upper())
+            if "-" in w_ns:
+                tail_first = w_ns.split("-", 1)[1]
+                tail_last = w_ns.rsplit("-", 1)[-1]
+                if q_tail in (tail_first, tail_last):
+                    exact_suffix.append(w)
+        if exact_suffix:
+            return exact_suffix, "exact_suffix"
+
+        # 3. `-` 後方代碼部分吻合（至少 2 碼，例如只輸入前/後幾碼）
+        if len(q_tail) >= 2 and "-" not in q_ns and not q_ns.startswith("LOT"):
+            partial_suffix = [
+                w for w in all_wids
+                if "-" in w and q_tail in re.sub(r"\s+", "", w.split("-", 1)[1].upper())
+            ]
+            if partial_suffix:
+                return partial_suffix, "partial_suffix"
+
+        # 4. 一般子字串匹配（例如輸入 "Lot4" 或 "4-11F" 可列出對應候選晶圓）
+        if len(q_ns) >= 2:
+            sub_matches = [w for w in all_wids if q_ns in re.sub(r"\s+", "", w.upper())]
+            if sub_matches:
+                return sub_matches, "partial_wid"
+
+    return [], "none"
+
 @optional_fragment
 def render_wafer_history_fragment(search_id, display_route_show, wip_row_idx, has_scrap, wip_is_hold, original_display_route, display_route, hn_col_main, df_logs):
     col_cfg = {"Result": st.column_config.ImageColumn("Result (預覽圖片)", help="當輪檢驗圖片（若已重工過貨，僅顯示最新一輪圖片；重工前舊異常圖片請點選該列於下方歷史輪次檢視）")}
@@ -6734,7 +6792,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                         if nt_s not in active_notes:
                             active_notes.append(nt_s)
                     agg_note = " / ".join(active_notes)
-            case_down_map[phys_tk] = {"state": shared_st, "had_downtime": shared_hd, "note": agg_note}
+            first_tn = next((e["tname"] for e in entries if e.get("tname")), "")
+            case_down_map[phys_tk] = {"state": shared_st, "had_downtime": shared_hd, "note": agg_note, "tname": first_tn}
 
     log_hold_map = build_log_hold_note_map(df_logs) if (df_logs is not None and not df_logs.empty) else {}
 
@@ -8175,17 +8234,35 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
 
     _build_s2_summary_table(
         s2_l_tbl_left,
-        [1.26, 2.42, 2.27],
+        [1.14, 2.12, 1.96],
         ["Wafer ID", "前進步數", "目前 Section"],
         proc_table_rows[:12],
     )
 
-    # 右下: 下週需注意機況 標題 + 3 欄原生表格 (表格左緣精準對齊「下週需注意機況:」文字起始位置)
-    s2_r_box_left = 6.66
-    s2_r_tbl_left = s2_r_box_left + s2_txt_margin_l + _PPT_BULLET_TEXT_INDENT_IN  # 7.00 in
-    tb_s2_rh = s2.shapes.add_textbox(Inches(s2_r_box_left), Inches(hdr_y_s2), Inches(6.48), Inches(0.30))
+    # 右下: 下週需注意機況 標題 + 4 欄原生表格 (新增「機台名稱」欄，表格左緣精準對齊標題文字起始位置)
+    s2_r_box_left = 5.82
+    s2_r_tbl_left = s2_r_box_left + s2_txt_margin_l + _PPT_BULLET_TEXT_INDENT_IN  # 6.16 in
+    tb_s2_rh = s2.shapes.add_textbox(Inches(s2_r_box_left), Inches(hdr_y_s2), Inches(7.35), Inches(0.30))
     tb_s2_rh.text_frame.margin_left = Inches(s2_txt_margin_l)
     _ppt_add_bullet_header(tb_s2_rh.text_frame, True, "下週需注意機況:", font_size=13.0)
+
+    std_tool_names_by_tid = {}
+    for _, c_tid_m, c_tname_m in CASE_CENTER_TOOLS:
+        std_tool_names_by_tid.setdefault(c_tid_m.upper(), []).append(c_tname_m)
+
+    def _resolve_watch_tool_display_name(tid_val):
+        tu = str(tid_val or "").strip().upper()
+        if tu == "SE-003":
+            return "Sputter-Ti/Al & Cu"
+        if tu == "SE-003-CU":
+            return "Sputter-Cu"
+        if tu == "SE-003-TI":
+            return "Sputter-Ti/Al"
+        names_lst = std_tool_names_by_tid.get(tu, [])
+        if names_lst:
+            return " / ".join(dict.fromkeys(names_lst))
+        c_custom_n = str(case_down_map.get(tu, {}).get("tname", "")).strip()
+        return c_custom_n if c_custom_n else "—"
 
     st_rank_map = {"DACT": 0, "PM": 1, "UP": 2}
     watch_items = sorted(
@@ -8211,6 +8288,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
         st_v = wi["state"]
         is_dact = (st_v == "DACT")
         is_pm = (st_v == "PM")
+        t_disp_name = _resolve_watch_tool_display_name(wi["tool"])
         w_str = ", ".join(wi["wafers"])
         note_str = wi.get("note", "") if (is_dact or is_pm) else ""
         if w_str and note_str:
@@ -8228,6 +8306,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
             "bg": row_bg_rgb,
             "cells": [
                 {"text": wi["tool"], "bold": True, "color": txt_col_rgb, "align": PP_ALIGN.CENTER},
+                {"text": t_disp_name, "bold": False, "color": txt_col_rgb, "align": PP_ALIGN.CENTER},
                 {"text": st_v, "bold": True, "color": st_col_rgb, "align": PP_ALIGN.CENTER},
                 {"text": detail_txt, "color": txt_col_rgb, "align": PP_ALIGN.LEFT},
             ],
@@ -8235,8 +8314,8 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
 
     _build_s2_summary_table(
         s2_r_tbl_left,
-        [1.22, 1.02, 3.90],
-        ["機台", "機台狀態", "對應 Wafer / 備註"],
+        [0.98, 1.34, 0.84, 3.84],
+        ["機台", "機台名稱", "機台狀態", "對應 Wafer / 備註"],
         watch_table_rows,
     )
 
@@ -21854,7 +21933,11 @@ with all_tabs[1]:
 
     col_input1, col_input2 = st.columns([3, 1], vertical_alignment="bottom")
     with col_input1: 
-        search_id = st.text_input("Please Key in Wafer ID", key="search_wafer_id_history")
+        search_id_raw = st.text_input(
+            "Please Key in Wafer ID",
+            placeholder="例如: Lot4-11F0 或直接輸入 - 後面代碼 (如 11F0)",
+            key="search_wafer_id_history",
+        )
     with col_input2:
         if st.button("Refresh Data", use_container_width=True, key="history_refresh"):
             clear_all_caches_and_overrides()
@@ -21865,11 +21948,39 @@ with all_tabs[1]:
     if df_logs.empty and log_status != "Connected":
         st.warning(f"⚠️ 歷史紀錄分頁 (`wafer_status`) 讀取異常：{log_status}")
     
+    search_query_clean = str(search_id_raw or "").strip()
     if df_route.empty:
         st.error(f"⚠️ 無法連線讀取雲端母表：{route_status}")
-    elif search_id:
+    elif search_query_clean:
+        wafer_col_list = [c for c in df_route.columns if "Wafer" in c or "wafer" in c]
+        actual_string_col = wafer_col_list[0] if wafer_col_list else None
+        if actual_string_col:
+            matched_wids_hist, match_mode_hist = resolve_wafer_history_query(df_route, actual_string_col, search_query_clean)
+        else:
+            matched_wids_hist, match_mode_hist = [search_query_clean], "exact_full"
+
+        if len(matched_wids_hist) > 1:
+            search_id = st.radio(
+                f"🔎 搜尋「{search_query_clean}」共對應到 {len(matched_wids_hist)} 片晶圓，請點選要檢視的 Wafer ID：",
+                options=matched_wids_hist,
+                index=0,
+                horizontal=True,
+                key=f"hist_multi_match_pick_{re.sub(r'[^A-Za-z0-9_-]', '_', search_query_clean.upper())}",
+            )
+        elif len(matched_wids_hist) == 1:
+            search_id = matched_wids_hist[0]
+            if match_mode_hist != "exact_full":
+                st.markdown(
+                    f"<div style='font-size:13px; color:#0b7285; background:#e7f5ff; border:1px solid #a5d8ff; "
+                    f"border-radius:6px; padding:5px 12px; margin-bottom:8px; display:inline-block;'>"
+                    f"🔎 已依輸入代碼「<b>{html_lib.escape(search_query_clean)}</b>」自動對應晶圓：<b>{html_lib.escape(search_id)}</b></div>",
+                    unsafe_allow_html=True,
+                )
+        else:
+            search_id = search_query_clean
+
         df_cc_h_chk, _ = fetch_route_data_via_csv("case_center")
-        _hist_sig = (id(df_route), id(df_logs), id(df_cc_h_chk), str(search_id).strip().upper())
+        _hist_sig = (id(df_route), id(df_logs), id(df_cc_h_chk), str(search_id).strip().upper(), bool(matched_wids_hist))
         _hist_cached = st.session_state.get("_tab2_hist_cache")
         if _hist_cached and _hist_cached.get("sig") == _hist_sig:
             _h_found = _hist_cached["found"]
@@ -21883,10 +21994,11 @@ with all_tabs[1]:
                 hn_col_main = _hist_cached["hn_col_main"]
                 rw_banner_html = _hist_cached["rw_banner_html"]
         else:
-            wafer_col_list = [c for c in df_route.columns if "Wafer" in c or "wafer" in c]
-            if wafer_col_list:
-                actual_string_col = wafer_col_list[0]
-                filtered_route = df_route[df_route[actual_string_col].astype(str).str.strip().str.upper() == search_id.strip().upper()]
+            if actual_string_col:
+                if matched_wids_hist:
+                    filtered_route = df_route[df_route[actual_string_col].astype(str).str.strip().str.upper() == search_id.strip().upper()]
+                else:
+                    filtered_route = df_route.iloc[0:0]
             else:
                 filtered_route = df_route
 
@@ -22032,7 +22144,7 @@ with all_tabs[1]:
                 df_logs,
             )
         else:
-            st.warning(f"找不到 Wafer ID `{search_id}` 的歷史資料。")
+            st.warning(f"找不到符合 `{search_query_clean}` 的 Wafer ID 歷史資料（可輸入完整編號如 `Lot4-11F0` 或 `-` 後代碼如 `11F0`）。")
     else:
         st.info("請先於上方搜尋欄輸入特定 Wafer ID 並從表格中選擇特定站點。")
 
