@@ -1952,12 +1952,12 @@ def get_total_target_steps(tech_str, w_group=None, step_col="Step"):
 def normalize_tech_category(tech_str, is_15):
     t_raw = str(tech_str).strip()
     t_up = t_raw.upper().replace(" ", "")
-    if "1.5" in t_up and "2.0" in t_up:
-        return "TSV1.5+TSV2.0"
+    if "2.0" in t_up and "1.5" not in t_up:
+        return "TSV2.0"
+    if "1.5" in t_up and "2.0" not in t_up:
+        return "TSV1.5"
     if "2.0" in t_up:
         return "TSV2.0"
-    if "1.5" in t_up:
-        return "TSV1.5"
     if "1.0" in t_up:
         return "TSV1.0"
     if t_raw:
@@ -6304,10 +6304,7 @@ def build_et3aei_bias_records(records_by_group):
     return build_spc_bias_records(records_by_group, "BSTSV_ET3AEI")
 
 def _ppt_format_tech_label(tech_str, is_15):
-    cat = normalize_tech_category(tech_str, is_15)
-    if cat == "TSV1.5+TSV2.0":
-        return "TSV1.5 + TSV2.0"
-    return cat
+    return normalize_tech_category(tech_str, is_15)
 
 def _ppt_add_arrow_ends(line_format, head=False, tail=True):
     ln = line_format._get_or_add_ln()
@@ -6909,7 +6906,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
             tail_w = wid_s.split("-", 1)[1] if "-" in wid_s else wid_s
             m_wseq = re.match(r"(\d+)", tail_w)
             w_seq_sh = int(m_wseq.group(1)) if m_wseq else 999999
-            tech_raw_disp = str(tech_raw).strip() if str(tech_raw).strip() else tech_disp_label
+            tech_raw_disp = tech_disp_label if ("+" in str(tech_raw)) else (str(tech_raw).strip() if str(tech_raw).strip() else tech_disp_label)
 
             ppt_all_shipped_list.append({
                 "shuttle": shuttle,
@@ -7448,30 +7445,32 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     tf_s1_l.word_wrap = True
 
     _ppt_add_bullet_header(tf_s1_l, True, "Ship:")
-    ship_by_tech = {"TSV1.5": [], "TSV1.5 + TSV2.0": []}
+    ship_by_tech = {"TSV1.5": [], "TSV2.0": []}
     for sw in this_week_shipped_list:
         t_list_s = ship_by_tech.setdefault(sw["tech"], [])
         if sw["wid"] not in t_list_s:
             t_list_s.append(sw["wid"])
-    for t_cat in ["TSV1.5", "TSV1.5 + TSV2.0"]:
+    for t_cat in ["TSV1.5", "TSV2.0"]:
         items_s = ship_by_tech.get(t_cat, [])
         val_s = "、".join(items_s) if items_s else "NA"
         _ppt_add_sub_line(tf_s1_l, f"{t_cat}  ➔  {val_s}", color=(0, 0, 0))
     for extra_t, extra_items in ship_by_tech.items():
-        if extra_t not in ["TSV1.5", "TSV1.5 + TSV2.0"] and extra_items:
+        if extra_t not in ["TSV1.5", "TSV2.0"] and extra_items:
             _ppt_add_sub_line(tf_s1_l, f"{extra_t}  ➔  {'、'.join(extra_items)}", color=(0, 0, 0))
 
     _ppt_add_bullet_header(tf_s1_l, False, "Kick-off:")
-    ko_by_tech = {}
+    ko_by_tech = {"TSV1.5": [], "TSV2.0": []}
     for kw in this_week_kickoff_list:
         t_list_k = ko_by_tech.setdefault(kw["tech"], [])
         if kw["wid"] not in t_list_k:
             t_list_k.append(kw["wid"])
-    if ko_by_tech:
-        for kt, k_items in ko_by_tech.items():
-            _ppt_add_sub_line(tf_s1_l, f"{kt}  ➔  {'、'.join(k_items)}", color=(0, 0, 0))
-    else:
-        _ppt_add_sub_line(tf_s1_l, "TSV1.5 + TSV2.0  ➔  NA", color=(0, 0, 0))
+    for t_cat_k in ["TSV1.5", "TSV2.0"]:
+        items_k = ko_by_tech.get(t_cat_k, [])
+        val_k = "、".join(items_k) if items_k else "NA"
+        _ppt_add_sub_line(tf_s1_l, f"{t_cat_k}  ➔  {val_k}", color=(0, 0, 0))
+    for extra_kt, extra_k_items in ko_by_tech.items():
+        if extra_kt not in ["TSV1.5", "TSV2.0"] and extra_k_items:
+            _ppt_add_sub_line(tf_s1_l, f"{extra_kt}  ➔  {'、'.join(extra_k_items)}", color=(0, 0, 0))
 
     _ppt_add_bullet_header(tf_s1_l, False, "Next Week:")
     _ppt_add_sub_line(tf_s1_l, "自行填寫", color=(150, 150, 150))
@@ -9647,11 +9646,11 @@ def render_shipped_wafers_fragment(all_shipped_data):
 
 @optional_fragment
 def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
-    tech_filter_options = ["All Tech.", "TSV1.0", "TSV1.5", "TSV1.5+TSV2.0", "TSV2.0"]
+    tech_filter_options = ["All Tech.", "TSV1.0", "TSV1.5", "TSV2.0"]
     if ksr_records:
         for r in ksr_records:
             tc_v = r.get("Tech_Cat", "")
-            if tc_v and tc_v not in tech_filter_options:
+            if tc_v and "+" not in tc_v and tc_v not in tech_filter_options:
                 tech_filter_options.append(tc_v)
 
     h_col1, h_col2, h_col_tech, h_col_sh = st.columns([1.8, 3.6, 1.2, 1.5], vertical_alignment="bottom")
@@ -9846,7 +9845,7 @@ def render_ksr_chart_fragment(ksr_records, has_wafer_col, S_POS, pf_svgs):
             ("83", S_POS["dice_s"]),
             ("92", S_POS["end"]),
         ]
-    elif selected_tech_opt in ["TSV1.5", "TSV1.5+TSV2.0", "TSV2.0"]:
+    elif selected_tech_opt in ["TSV1.5", "TSV2.0"]:
         boundaries = [
             ("1", S_POS["fs_s"]),
             ("19", S_POS["w2w_s"]),
@@ -22699,8 +22698,10 @@ with all_tabs[4]:
                     total_steps = len(rows_rec)
                     has_scrap, is_banked, wip_idx = False, False, total_steps
 
-                    tech_val_str = next((str(r.get(tech_col, "")).strip() for r in rows_rec if tech_col and str(r.get(tech_col, "")).strip()), "")
-                    target_denom = get_total_target_steps(tech_val_str, w_group, step_col)
+                    tech_val_raw = next((str(r.get(tech_col, "")).strip() for r in rows_rec if tech_col and str(r.get(tech_col, "")).strip()), "")
+                    is_15_ov = is_tsv15_wafer(tech_val_raw, w_group, step_col)
+                    tech_val_str = normalize_tech_category(tech_val_raw, is_15_ov) if tech_val_raw else ""
+                    target_denom = get_total_target_steps(tech_val_raw, w_group, step_col)
 
                     last_row = rows_rec[-1]
                     last_step_no = clean_step(last_row.get(step_col, ""))
