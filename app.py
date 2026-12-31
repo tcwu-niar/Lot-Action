@@ -6747,7 +6747,38 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
     desc_col = next((c for c in df_route.columns if ("step description" in str(c).lower() or ("description" in str(c).lower() and "defect" not in str(c).lower()))), "Step description")
     tool_col = next((c for c in df_route.columns if "tool" in str(c).lower()), "Process Tool")
     mod_col = next((c for c in df_route.columns if "module" in str(c).lower()), "Module")
+    qtime_col = next((c for c in df_route.columns if str(c).strip().lower() in ("q time", "q-time", "q_time", "qtime")), "Q Time")
     hold_note_col = find_mother_record_col(df_route.columns) or "Hold Note"
+
+    def _row_has_qtime(row_obj):
+        qv = str(row_obj.get(qtime_col, "")).strip() if qtime_col else ""
+        if qv and qv.upper() not in ("NAN", "NONE", "FALSE", "0", "NO", "NA", "N/A", "-"):
+            return True
+        return False
+
+    non_me_canon_tools_desc = []
+    seen_nm_t = set()
+    for mod_k, tid_k, _ in sorted(CASE_CENTER_TOOLS, key=lambda x: len(x[1]), reverse=True):
+        if mod_k.upper() != "ME" and tid_k.upper() not in seen_nm_t:
+            seen_nm_t.add(tid_k.upper())
+            non_me_canon_tools_desc.append(tid_k)
+
+    def _extract_hold_note_tools(note_text):
+        s_nt = str(note_text or "").strip()
+        if not s_nt:
+            return []
+        s_up = s_nt.upper()
+        found_t = []
+        for tid_cand in non_me_canon_tools_desc:
+            t_up_c = tid_cand.upper()
+            if re.search(rf"(?<![A-Z0-9-]){re.escape(t_up_c)}(?![A-Z0-9-])", s_up):
+                found_t.append(tid_cand)
+        for m_se in re.finditer(r"(SE-\d{3}(?:-\d{2})?)", s_up):
+            se_tok = m_se.group(1)
+            canon_se = _match_route_tool_to_canonical(se_tok)
+            if canon_se and canon_se.upper() not in me_tools_upper and all(canon_se.upper() != x.upper() for x in found_t):
+                found_t.append(canon_se)
+        return found_t
 
     me_tools_upper = {tid.upper() for mod_k, tid, _ in CASE_CENTER_TOOLS if mod_k.upper() == "ME"} | {
         "SE-044", "MUTI-METER", "MULTIMETER"
@@ -7062,6 +7093,7 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
             curr_tool_canon = "" if curr_is_me else raw_curr_tool
 
             next_tool_canon = ""
+            next_proc_idx = None
             for nxt_i in range(wip_idx + 1, total_rows):
                 nxt_row = w_grp.iloc[nxt_i]
                 cand_fco = str(nxt_row.get(fco_col, "")).strip().upper()
@@ -7072,9 +7104,39 @@ def generate_weekly_pptx_bytes(df_route, df_logs, df_case=None, df_spc=None, cut
                     continue
                 if nt != curr_tool_canon:
                     next_tool_canon = nt
+                    next_proc_idx = nxt_i
                     break
 
-            for watch_t, role_lbl in [(curr_tool_canon, "當站"), (next_tool_canon, "下一站")]:
+            watch_candidates = []
+            if curr_tool_canon:
+                watch_candidates.append((curr_tool_canon, "當站"))
+            if next_tool_canon:
+                watch_candidates.append((next_tool_canon, "下一站"))
+
+            # 納入連續 Q-Time 區間內的所有非量測製程機台（支援當站已在 Q-Time 區間，或下一站即將進入連續 Q-Time 區間）
+            qtime_scan_start = None
+            if _row_has_qtime(act_row):
+                qtime_scan_start = wip_idx
+            elif next_proc_idx is not None and _row_has_qtime(w_grp.iloc[next_proc_idx]):
+                qtime_scan_start = next_proc_idx
+
+            if qtime_scan_start is not None:
+                for qt_i in range(qtime_scan_start, total_rows):
+                    qt_row = w_grp.iloc[qt_i]
+                    if qt_i != wip_idx and str(qt_row.get(fco_col, "")).strip().upper() == "SKIP":
+                        continue
+                    if not _row_has_qtime(qt_row):
+                        break
+                    qt_tool = _match_route_tool_to_canonical(qt_row.get(tool_col, ""))
+                    if qt_tool and not _is_me_station(qt_row, qt_tool):
+                        watch_candidates.append((qt_tool, "Q-Time區間"))
+
+            # 納入 Hold Note 內明確提及的製程機台編號（例如 "[ECP] Wait SE-048電鍍測試" -> SE-048）
+            if hold_reason:
+                for hn_tool in _extract_hold_note_tools(hold_reason):
+                    watch_candidates.append((hn_tool, "Hold備註提及"))
+
+            for watch_t, role_lbl in watch_candidates:
                 if not watch_t:
                     continue
                 c_info = case_down_map.get(watch_t.upper(), {})
